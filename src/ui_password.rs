@@ -226,7 +226,7 @@ impl Viewer {
             }
             return;
         }
-        self.export_with(|dir, default_name| sys::save_file_dialog(dir, Some(default_name)));
+        self.export_with(|dir, default_name| sys::save_file_dialog(dir, Some(default_name), "Esporta PDF protetto"));
     }
 
     /// `start_export` with the destination picked by `choose(initial_dir, default_name)`,
