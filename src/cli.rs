@@ -94,18 +94,22 @@ pub fn run(args: &[String]) -> Option<i32> {
         "--help" | "-h" => {
             println!(
                 "pdfrs - visualizzatore PDF nativo (motore PDF scritto da zero)\n\n\
-                 USO:\n  pdfrs [file.pdf]                         apre l'interfaccia grafica\n  \
+                 USO:\n  pdfrs [file.pdf ...]                     apre l'interfaccia grafica, un PDF per scheda\n  \
                  pdfrs --info <file.pdf>                  struttura del documento\n  \
                  pdfrs --text <file.pdf> [--page N]       estrae il testo\n  \
                  pdfrs --render-png <file.pdf> [--page N | --pages A-B | --pages all]\n                    \
                  [--scale S | --width PX] [--out file.png | --out-dir dir]\n  \
                  pdfrs --bench [file.pdf ...] [--scale S] [--threads N]\n  \
-                 pdfrs --snap out.png [--scene iron|catalogo|tecniche|onda|zoom] [--settle] [--size WxH]\n                    \
+                 pdfrs --snap out.png [--scene iron|domino|catalogo|tecniche|onda|zoom|tabs] [--settle] [--size WxH]\n                    \
                  istantanea PNG dell'interfaccia senza finestra (strumenti headless di Rune)\n\n\
                  TASTIERA:\n  \
                  Ctrl+O apri   Ctrl+G vai alla pagina   Ctrl+B miniature   Alt+1..4 PDF di benchmark\n  \
                  + / - zoom   Ctrl+0 100%   W adatta larghezza   P adatta pagina   Ctrl+rotella zoom sul puntatore\n  \
                  frecce, PagSu/PagGiu, Spazio, Home/Fine scorrimento e navigazione\n\n\
+                 SCHEDE:\n  \
+                 Ctrl+T nuova scheda   Ctrl+W chiudi scheda   Ctrl+1..9 vai alla scheda 1..9\n  \
+                 Ctrl+Tab / Ctrl+PagGiu scheda successiva   Ctrl+Maiusc+Tab / Ctrl+PagSu scheda precedente\n  \
+                 clic centrale su una scheda per chiuderla   trascina uno o più PDF nella finestra per aprirli\n\n\
                  AMBIENTE:\n  \
                  PDFRS_BENCH_DIR  cartella dei PDF di benchmark    PDFRS_TRACE=1  HUD anche su stderr\n"
             );

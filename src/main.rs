@@ -5,6 +5,7 @@ mod engine;
 mod pdf;
 mod png;
 mod sys;
+mod tab;
 #[cfg(test)]
 mod tests;
 mod ui;
