@@ -21,7 +21,7 @@ use rune::{
 use super::{font_num, font_ui, hex, Palette, Viewer, BENCH_LABELS, SIDEBAR_W, STATUSBAR_H, TABBAR_H, TOOLBAR_H};
 use crate::app_state::{
     file_name, format_size, is_protected_error, load_cover, local_utc_offset, pages_label, parent_folder,
-    path_hash, path_key, relative_time, unix_now, Cover, CoverResult, RecentDoc, Store, ThumbLoader,
+    path_hash, path_key, relative_time, resolve_stored_path, unix_now, Cover, CoverResult, RecentDoc, Store, ThumbLoader,
 };
 use crate::split::SplitView;
 use crate::tab::TabSet;
@@ -204,14 +204,17 @@ impl Home {
         }
     }
 
-    /// Adds a document to the recent list, stamped with this screen's clock.
-    fn record(&mut self, path: &str, pages: usize, file_size: u64) {
+    /// Adds a document to the recent list, stamped with this screen's clock and resolved to an
+    /// absolute path so launches from another working directory still locate it.
+    fn record(&mut self, path: &str, pages: usize, file_size: u64) -> String {
+        let abs = resolve_stored_path(path);
         if self.frozen_clock {
             let now = self.now;
-            self.store.update(|st| st.record_open_at(path, pages, file_size, now));
+            self.store.update(|st| st.record_open_at(&abs, pages, file_size, now));
         } else {
-            self.store.record_open(path, pages, file_size);
+            self.store.record_open(&abs, pages, file_size);
         }
+        abs
     }
 
     fn refresh_clock(&mut self) -> bool {
@@ -240,6 +243,27 @@ pub(super) fn launch(s: &mut Viewer) {
         s.home.screen = Screen::Tour(0);
     } else {
         show(s);
+    }
+}
+
+/// Records any successfully installed document (focused or background tab) into recents,
+/// invalidating stale cover cache entries and resuming saved page when opened from a card.
+pub(super) fn on_document_installed(s: &mut Viewer, tab_id: u64) {
+    let Some(doc) = s.tabs.get(tab_id).and_then(|t| t.doc.clone()) else { return };
+    let abs = s.home.record(&doc.path, doc.page_count(), doc.pdf.file_size as u64);
+    if !matches!(s.home.covers.get(&path_key(&abs)), Some(CoverSlot::Ready(_))) {
+        s.home.covers.remove(&path_key(&abs));
+    }
+    if tab_id == s.tab().id {
+        s.home.recorded = doc.generation;
+        s.home.tracked_page = s.tab().current;
+        if let Some(op) = s.home.opening.take() {
+            if path_key(&resolve_stored_path(&op.path)) == path_key(&abs) {
+                if let Some(page) = op.resume.filter(|p| *p < doc.page_count()) {
+                    s.goto_page(page);
+                }
+            }
+        }
     }
 }
 
@@ -373,18 +397,17 @@ pub(super) fn poll(s: &mut Viewer, _t: f64, _tx: &mut Tx) -> bool {
         }
     }
 
-    // A document came up: remember it, and resume where a card's document was left.
+    // A document came up (fallback if installed outside finish_open), or the active page changed.
     if let Some(doc) = s.tab().doc.clone() {
         if s.home.recorded != doc.generation {
             s.home.recorded = doc.generation;
             s.home.tracked_page = s.tab().current;
-            s.home.record(&doc.path, doc.page_count(), doc.pdf.file_size as u64);
-            // Its cover may predate the file's last change.
-            if !matches!(s.home.covers.get(&path_key(&doc.path)), Some(CoverSlot::Ready(_))) {
-                s.home.covers.remove(&path_key(&doc.path));
+            let abs = s.home.record(&doc.path, doc.page_count(), doc.pdf.file_size as u64);
+            if !matches!(s.home.covers.get(&path_key(&abs)), Some(CoverSlot::Ready(_))) {
+                s.home.covers.remove(&path_key(&abs));
             }
             if let Some(op) = s.home.opening.take() {
-                if path_key(&op.path) == path_key(&doc.path) {
+                if path_key(&resolve_stored_path(&op.path)) == path_key(&abs) {
                     if let Some(page) = op.resume.filter(|p| *p < doc.page_count()) {
                         s.goto_page(page);
                         changed = true;
@@ -394,7 +417,8 @@ pub(super) fn poll(s: &mut Viewer, _t: f64, _tx: &mut Tx) -> bool {
         } else if s.home.screen == Screen::Document && s.tab().loading.is_none() && s.tab().current != s.home.tracked_page {
             let cur = s.tab().current;
             s.home.tracked_page = cur;
-            s.home.store.update_last_page(&doc.path, cur);
+            let abs = resolve_stored_path(&doc.path);
+            s.home.store.update_last_page(&abs, cur);
         }
     }
 
@@ -1643,4 +1667,26 @@ pub(super) fn scene_home(s: &mut Viewer) {
     h.covers.insert(path_key(&protected), CoverSlot::Protected);
     h.covers.insert(path_key(&loading), CoverSlot::Loading);
     show(s);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::tiny_pdf_file;
+
+    #[test]
+    fn background_opens_are_recorded_in_recents_without_focus() {
+        let a = tiny_pdf_file("home-bg-a", 2);
+        let b = tiny_pdf_file("home-bg-b", 3);
+        let mut v = super::super::init();
+        v.sync = true;
+        scene_reset(&mut v);
+        v.open_paths(&[a.clone(), b.clone()]);
+        // Never switched to tab 1 (`b`), yet returning straight to Home has both PDFs recorded.
+        show(&mut v);
+        let keys: Vec<String> = v.home.store.state().recent.iter().map(|r| path_key(&r.path)).collect();
+        assert!(keys.contains(&path_key(&resolve_stored_path(&a))), "focused tab recorded: {keys:?}");
+        assert!(keys.contains(&path_key(&resolve_stored_path(&b))), "background tab recorded: {keys:?}");
+        assert!(v.home.store.state().recent.iter().all(|r| std::path::Path::new(&r.path).is_absolute()));
+    }
 }

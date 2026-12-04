@@ -179,6 +179,8 @@ pub struct DocTab {
     pub old: Vec<OldTile>,
     pub old_until: f64,
     pub vis: (usize, usize),
+    /// Range of pages currently visible (or prefetched) in the thumbnail rail.
+    pub thumb_vis: (usize, usize),
     pub missing_visible: usize,
     pub current: usize,
     pub page_edit: TextEdit,
@@ -223,6 +225,7 @@ impl DocTab {
             old: Vec::new(),
             old_until: 0.0,
             vis: (0, 0),
+            thumb_vis: (0, 0),
             missing_visible: 0,
             current: 0,
             page_edit: TextEdit::new("1"),
@@ -598,9 +601,23 @@ impl DocTab {
     }
 
     /// Drops the preview of the page farthest from the current one; returns the bytes freed.
-    pub fn evict_far_preview(&mut self) -> usize {
+    /// When `spare_visible` is set, pages inside the viewport range (`vis`) or thumbnail rail
+    /// range (`thumb_vis`) are never evicted.
+    pub fn evict_far_preview(&mut self, spare_visible: bool) -> usize {
         let current = self.current;
-        let victim = self.previews.iter().enumerate().filter(|(_, p)| p.is_some()).max_by_key(|(i, _)| i.abs_diff(current)).map(|(i, _)| i);
+        let vis = self.vis;
+        let tvis = self.thumb_vis;
+        let victim = self
+            .previews
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| {
+                p.is_some()
+                    && (!spare_visible
+                        || !((*i >= vis.0 && *i < vis.1) || (*i >= tvis.0 && *i < tvis.1)))
+            })
+            .max_by_key(|(i, _)| i.abs_diff(current))
+            .map(|(i, _)| i);
         let Some(i) = victim else {
             return 0;
         };
@@ -681,6 +698,7 @@ impl DocTab {
             }
             last += 1;
         }
+        let mut thumb_vis = (0usize, 0usize);
         if pane.sidebar && !self.thumbs.is_empty() {
             let ty = pane.thumbs_y;
             let th = pane.thumbs_h.max(pane.vh);
@@ -692,12 +710,14 @@ impl DocTab {
                 }
                 i += 1;
             }
+            thumb_vis = (a, i);
         }
         self.missing_visible = missing_visible;
         if missing_visible == 0 || pane.now > self.old_until {
             self.old.clear();
         }
         self.vis = (first, last);
+        self.thumb_vis = thumb_vis;
         let cur_changed = current != self.current;
         self.current = current;
         if cur_changed {
@@ -1072,15 +1092,16 @@ impl TabSet {
         }
     }
 
-    /// Keeps the page previews of all the tabs within `budget` bytes, taking them from the
-    /// tabs not in `shown` only (they are rendered again on demand).
+    /// Keeps the page previews of all the tabs within `budget` bytes: background tabs pay first,
+    /// and once they are empty, visible tabs evict previews outside their visible page and
+    /// thumbnail ranges (farthest from `current` first).
     pub fn enforce_preview_budget(&mut self, budget: usize, shown: &[u64]) {
         let mut total = self.preview_bytes();
         while total > budget {
-            let Some(i) = self.coldest(shown, |t| t.preview_bytes > 0) else {
-                break;
+            let freed = match self.coldest(shown, |t| t.preview_bytes > 0) {
+                Some(i) => self.tabs[i].evict_far_preview(false),
+                None => self.tabs.iter_mut().filter(|t| shown.contains(&t.id)).map(|t| t.evict_far_preview(true)).find(|freed| *freed > 0).unwrap_or(0),
             };
-            let freed = self.tabs[i].evict_far_preview();
             if freed == 0 {
                 break;
             }
@@ -1596,6 +1617,26 @@ mod tests {
         t.accept_preview(0, 100, 100, vec![0u8; 40_000]);
         assert_eq!(t.preview_bytes, 240_000);
         assert!(!t.accept_preview(99, 1, 1, vec![0u8; 4]), "no such page");
+    }
+
+    #[test]
+    fn visible_tab_evicts_offscreen_previews_when_over_budget() {
+        let mut tabs = TabSet::new();
+        load(&mut tabs, &tiny_pdf_file("tabs-previews-long", 20), true);
+        let shown = [tabs.active().id];
+        let t = tabs.active_mut();
+        for page in 0..20 {
+            assert!(t.accept_preview(page, 100, 100, vec![0u8; 40_000]));
+        }
+        t.current = 10;
+        t.vis = (9, 12);
+        t.thumb_vis = (8, 13);
+        // Zero budget: every preview outside vis (9..12) and thumb_vis (8..13) is evicted;
+        // pages 8..13 stay protected.
+        tabs.enforce_preview_budget(0, &shown);
+        let kept: Vec<usize> = tabs.active().previews.iter().enumerate().filter(|(_, p)| p.is_some()).map(|(i, _)| i).collect();
+        assert_eq!(kept, vec![8, 9, 10, 11, 12]);
+        assert_eq!(tabs.active().preview_bytes, 5 * 40_000);
     }
 
     #[test]

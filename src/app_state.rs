@@ -78,6 +78,34 @@ pub fn path_key(path: &str) -> String {
     }
 }
 
+/// Resolves a relative document path to a stable absolute path for persistence in the recent
+/// list, stripping the Windows `\\?\` verbatim prefix when `canonicalize` adds one.
+pub fn resolve_stored_path(path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    let clean_verbatim = |s: String| -> String {
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            s
+        }
+    };
+    let p = Path::new(path);
+    if p.is_absolute() {
+        return clean_verbatim(path.to_string());
+    }
+    if let Ok(canon) = fs::canonicalize(p) {
+        return clean_verbatim(canon.to_string_lossy().to_string());
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        return clean_verbatim(cwd.join(p).to_string_lossy().to_string());
+    }
+    path.to_string()
+}
+
 /// Last component of `path`, accepting both separators whatever the platform.
 pub fn file_name(path: &str) -> String {
     let trimmed = path.trim_end_matches(['/', '\\']);
@@ -1619,5 +1647,16 @@ mod tests {
         let off = local_utc_offset();
         assert!((-14 * 3600..=14 * 3600).contains(&off), "{off}");
         assert_eq!(off % 60, 0);
+    }
+
+    #[test]
+    fn relative_paths_resolve_to_absolute_for_recents() {
+        let resolved = resolve_stored_path("Cargo.toml");
+        assert!(Path::new(&resolved).is_absolute(), "expected absolute path, got {resolved}");
+        assert!(!resolved.starts_with(r"\\?\"), "verbatim prefix stripped: {resolved}");
+        assert!(resolved.ends_with("Cargo.toml"), "{resolved}");
+        // Synthetic absolute paths pass through without touching disk.
+        let abs = if cfg!(windows) { r"C:\nonexistent\doc.pdf" } else { "/nonexistent/doc.pdf" };
+        assert_eq!(resolve_stored_path(abs), abs);
     }
 }

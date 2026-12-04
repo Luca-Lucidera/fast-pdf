@@ -327,14 +327,46 @@ impl Viewer {
     }
 
     /// Re-opens `path` in tab `tab_id` with `password` (used by the unlock prompt).
-    fn unlock_tab_with(&mut self, tab_id: u64, path: &str, password: String) {
-        if let Some(opening) = self.tabs.reload_tab(tab_id, path) {
-            self.start_with(opening, path, Some(password));
+    fn unlock_tab_with(&mut self, tab_id: u64, path: &str, password: String) -> Option<u64> {
+        let opening = if let Some(opening) = self.tabs.reload_tab(tab_id, path) {
+            opening
         } else {
             let opening = self.tabs.open_in_active(path, self.rail_y());
             let rail = self.rail_y();
             self.split.reconcile(&mut self.tabs, rail);
-            self.start_with(opening, path, Some(password));
+            opening
+        };
+        let gen = match opening {
+            Opening::Load { generation, .. } => Some(generation),
+            Opening::Existing(_) => None,
+        };
+        self.start_with(opening, path, Some(password));
+        gen
+    }
+
+    /// Reloads the saved signed PDF into the originating tab (when still showing `origin_gen`),
+    /// and explicitly reloads any already-open copy of `path` so overwriting a file never leaves
+    /// stale pixels on screen or clobbers an unrelated active tab.
+    fn reload_signed_output(&mut self, origin_tab: u64, origin_gen: u64, path: &str) {
+        let existing_id = self.tabs.find_path(path).and_then(|idx| self.tabs.iter().nth(idx).map(|t| t.id));
+        let origin_alive = self.tabs.get(origin_tab).is_some_and(|t| t.generation == origin_gen);
+        match (origin_alive, existing_id) {
+            (_, Some(target_id)) => {
+                if let Some(opening) = self.tabs.reload_tab(target_id, path) {
+                    self.start(opening, path);
+                }
+                if origin_alive && target_id != origin_tab && self.tab().id == origin_tab {
+                    self.switch_tab_id(target_id);
+                }
+            }
+            (true, None) => {
+                if let Some(opening) = self.tabs.reload_tab(origin_tab, path) {
+                    self.start(opening, path);
+                }
+            }
+            (false, None) => {
+                self.open_path(path);
+            }
         }
     }
 
@@ -434,7 +466,10 @@ impl Viewer {
             return false;
         };
         if ok {
-            self.pw.document_opened();
+            if let Some(tab_id) = id {
+                self.pw.document_opened(tab_id, generation);
+                home::on_document_installed(self, tab_id);
+            }
         }
         if let Some(garbage) = garbage {
             self.discard(garbage);
@@ -487,8 +522,13 @@ impl Viewer {
     }
 
     fn close_tab(&mut self, index: usize) {
+        let closed_id = self.tabs.iter().nth(index).map(|t| t.id);
         let rail = self.rail_y();
         let garbage = self.split.close_tab(&mut self.tabs, index, rail);
+        if let Some(id) = closed_id {
+            self.pw.tab_closed(id);
+            self.sign.clear_tab(id);
+        }
         self.after_split(garbage);
     }
 

@@ -8,6 +8,7 @@
 //! design tokens while keeping `ui.rs` free of the feature's details. `ui.rs` only calls the
 //! `pub(super)` entry points below.
 
+use std::collections::VecDeque;
 use std::sync::mpsc;
 
 use rune::{col, el, row, spacer, text, text_input, Color, Cursor, El, TextEdit, Tx};
@@ -29,6 +30,7 @@ fn file_name(path: &str) -> String {
 /// The unlock prompt of one encrypted file.
 struct Prompt {
     tab_id: u64,
+    generation: u64,
     path: String,
     name: String,
     /// The last attempt was rejected.
@@ -55,6 +57,7 @@ enum ExportEvent {
 
 /// State of the "Proteggi" dialog (the password fields live in [`PasswordUi`]).
 struct ExportForm {
+    tab_id: u64,
     /// Name of the document being protected.
     name: String,
     algo: EncryptionAlgo,
@@ -75,7 +78,7 @@ impl ExportForm {
 
 /// Everything the password feature adds to the viewer state.
 pub(super) struct PasswordUi {
-    prompt: Option<Prompt>,
+    prompts: VecDeque<Prompt>,
     export: Option<ExportForm>,
     unlock: TextEdit,
     user: TextEdit,
@@ -87,24 +90,38 @@ pub(super) struct PasswordUi {
 
 impl Default for PasswordUi {
     fn default() -> Self {
-        PasswordUi { prompt: None, export: None, unlock: secure_edit(), user: secure_edit(), confirm: secure_edit(), owner: secure_edit(), reveal: false }
+        PasswordUi { prompts: VecDeque::new(), export: None, unlock: secure_edit(), user: secure_edit(), confirm: secure_edit(), owner: secure_edit(), reveal: false }
     }
 }
 
 impl PasswordUi {
     /// True while a modal is on screen: global keyboard shortcuts are suspended.
     pub(super) fn is_open(&self) -> bool {
-        self.prompt.is_some() || self.export.is_some()
+        !self.prompts.is_empty() || self.export.is_some()
     }
 
-    /// A document was installed: the prompt is done, and so is an idle export dialog (it
-    /// belonged to the previous document).
-    pub(super) fn document_opened(&mut self) {
-        if self.prompt.take().is_some() {
+    /// A document was installed in `tab_id` (as `generation`): resolve only a matching prompt
+    /// (leaving prompts queued for other tabs untouched) and close an idle export dialog only if
+    /// it belonged to that tab.
+    pub(super) fn document_opened(&mut self, tab_id: u64, generation: u64) {
+        let front_resolved = self.prompts.front().is_some_and(|p| p.tab_id == tab_id || p.generation == generation);
+        self.prompts.retain(|p| p.tab_id != tab_id && p.generation != generation);
+        if front_resolved {
             self.unlock = secure_edit();
+            self.set_reveal(false);
         }
-        if self.export.as_ref().is_some_and(|f| !f.busy()) {
+        if self.export.as_ref().is_some_and(|f| !f.busy() && f.tab_id == tab_id) {
             self.close_export();
+        }
+    }
+
+    /// A tab was closed: drop any queued unlock prompts waiting on it.
+    pub(super) fn tab_closed(&mut self, tab_id: u64) {
+        let front_removed = self.prompts.front().is_some_and(|p| p.tab_id == tab_id);
+        self.prompts.retain(|p| p.tab_id != tab_id);
+        if front_removed {
+            self.unlock = secure_edit();
+            self.set_reveal(false);
         }
     }
 
@@ -140,49 +157,60 @@ fn owner_edit(s: &mut Viewer) -> &mut TextEdit {
 
 impl Viewer {
     /// Handles a failed open. Returns true when the failure is a missing or wrong password,
-    /// in which case the unlock prompt is shown (or updated) instead of an error.
+    /// in which case the unlock prompt is queued (or updated) instead of an error.
     pub(super) fn password_needed(&mut self, generation: u64, err: &OpenError) -> bool {
         let wrong = match err {
             OpenError::PasswordRequired => false,
             OpenError::WrongPassword => true,
             _ => {
-                self.pw.prompt = None;
+                let front_removed = self.pw.prompts.front().is_some_and(|p| p.generation == generation);
+                self.pw.prompts.retain(|p| p.generation != generation);
+                if front_removed {
+                    self.pw.unlock = secure_edit();
+                    self.pw.set_reveal(false);
+                }
                 return false;
             }
         };
         let Some((tab_id, path)) = self.tabs.loading_target(generation) else { return false };
         self.tabs.pause_load(generation);
-        match &mut self.pw.prompt {
-            Some(p) if p.path == path => {
-                p.tab_id = tab_id;
-                p.wrong = wrong;
-                p.busy = false;
+        if let Some(pos) = self.pw.prompts.iter().position(|p| p.tab_id == tab_id && p.path == path) {
+            let p = &mut self.pw.prompts[pos];
+            p.generation = generation;
+            p.wrong = wrong;
+            p.busy = false;
+            // A rejected password that cannot be read back is retyped from scratch.
+            if pos == 0 && !self.pw.reveal {
+                self.pw.unlock = secure_edit();
             }
-            _ => {
+        } else {
+            let was_empty = self.pw.prompts.is_empty();
+            self.pw.prompts.push_back(Prompt { tab_id, generation, name: file_name(&path), path, wrong, busy: false });
+            if was_empty {
                 self.pw.set_reveal(false);
-                self.pw.prompt = Some(Prompt { tab_id, name: file_name(&path), path, wrong, busy: false });
+                self.pw.unlock = secure_edit();
             }
-        }
-        // A rejected password that cannot be read back is retyped from scratch.
-        if !self.pw.reveal {
-            self.pw.unlock = secure_edit();
         }
         true
     }
 
     fn submit_unlock(&mut self) {
-        let Some(p) = &mut self.pw.prompt else { return };
+        let Some(p) = self.pw.prompts.front_mut() else { return };
         if p.busy {
             return;
         }
         p.busy = true;
         p.wrong = false;
         let (tab_id, path, password) = (p.tab_id, p.path.clone(), self.pw.unlock.text.clone());
-        self.unlock_tab_with(tab_id, &path, password);
+        if let Some(gen) = self.unlock_tab_with(tab_id, &path, password) {
+            if let Some(p) = self.pw.prompts.front_mut().filter(|p| p.tab_id == tab_id && p.path == path) {
+                p.generation = gen;
+            }
+        }
     }
 
     fn cancel_unlock(&mut self) {
-        let prompt = self.pw.prompt.take();
+        let prompt = self.pw.prompts.pop_front();
         self.pw.unlock = secure_edit();
         self.pw.set_reveal(false);
         if let Some(p) = prompt {
@@ -204,10 +232,20 @@ impl Viewer {
         if self.pw.is_open() {
             return;
         }
+        let tab_id = self.tab().id;
         let name = doc.name.clone();
         self.pw.set_reveal(false);
-        self.pw.export =
-            Some(ExportForm { name, algo: EncryptionAlgo::Aes256, allow_print: true, allow_copy: true, allow_modify: true, invalid: None, status: ExportStatus::Idle, rx: None });
+        self.pw.export = Some(ExportForm {
+            tab_id,
+            name,
+            algo: EncryptionAlgo::Aes256,
+            allow_print: true,
+            allow_copy: true,
+            allow_modify: true,
+            invalid: None,
+            status: ExportStatus::Idle,
+            rx: None,
+        });
     }
 
     fn close_protect(&mut self) {
@@ -621,7 +659,7 @@ fn size_label(bytes: u64) -> String {
 
 /// The modal layer (scrim + dialog) drawn over the whole window, when a modal is open.
 pub(super) fn overlay(s: &Viewer, p: &Palette) -> Option<El> {
-    let dialog = match (&s.pw.prompt, &s.pw.export) {
+    let dialog = match (s.pw.prompts.front(), &s.pw.export) {
         (Some(prompt), _) => unlock_dialog(s, p, prompt),
         (None, Some(form)) => export_dialog(s, p, form),
         (None, None) => return None,
@@ -635,7 +673,8 @@ pub(super) fn overlay(s: &Viewer, p: &Palette) -> Option<El> {
 
 pub(super) fn scene_password(s: &mut Viewer) {
     s.open_bench_here(0);
-    s.pw.prompt = Some(Prompt { tab_id: s.tab().id, path: "Contratto-riservato-2026.pdf".into(), name: "Contratto-riservato-2026.pdf".into(), wrong: true, busy: false });
+    s.pw.prompts.clear();
+    s.pw.prompts.push_back(Prompt { tab_id: s.tab().id, generation: s.tab().generation, path: "Contratto-riservato-2026.pdf".into(), name: "Contratto-riservato-2026.pdf".into(), wrong: true, busy: false });
     s.pw.unlock = TextEdit::new("segreta").secure();
 }
 
@@ -690,20 +729,20 @@ mod tests {
         let mut v = viewer();
 
         v.open_path(&path);
-        let prompt = v.pw.prompt.as_ref().expect("the prompt opens by itself");
+        let prompt = v.pw.prompts.front().expect("the prompt opens by itself");
         assert_eq!((prompt.name.as_str(), prompt.wrong, prompt.busy), ("riservato.pdf", false, false));
         assert!(v.tab().error.is_none() && v.tab().loading.is_none(), "a locked document is not an error");
         assert!(v.pw.is_open());
 
         type_into(&mut v.pw.unlock, "sbagliata");
         v.submit_unlock();
-        let prompt = v.pw.prompt.as_ref().expect("still asking");
+        let prompt = v.pw.prompts.front().expect("still asking");
         assert!(prompt.wrong && !prompt.busy, "the inline error is shown");
         assert!(v.pw.unlock.text.is_empty(), "the rejected password is cleared");
 
         type_into(&mut v.pw.unlock, "apriti");
         v.submit_unlock();
-        assert!(v.pw.prompt.is_none() && !v.pw.is_open(), "the prompt closes once unlocked");
+        assert!(v.pw.prompts.is_empty() && !v.pw.is_open(), "the prompt closes once unlocked");
         let doc = v.tab().doc.as_ref().expect("document installed");
         assert_eq!((doc.path.as_str(), doc.page_count()), (path.as_str(), 2));
         assert!(doc.pdf.display_list(0, true).text.contains(PAGE1_TEXT));
@@ -713,11 +752,53 @@ mod tests {
         v.close_tab(v.tabs.active_index());
         v.open_path(&path);
         v.cancel_unlock();
-        assert!(v.pw.prompt.is_none() && v.tab().error.is_none());
+        assert!(v.pw.prompts.is_empty() && v.tab().error.is_none());
         v.open_path(&path);
         type_into(&mut v.pw.unlock, "padrone");
         v.submit_unlock();
-        assert!(v.pw.prompt.is_none() && v.tab().doc.as_ref().unwrap().pdf.doc.encryption().unwrap().owner_authenticated);
+        assert!(v.pw.prompts.is_empty() && v.tab().doc.as_ref().unwrap().pdf.doc.encryption().unwrap().owner_authenticated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queued_prompts_survive_plain_opens_and_multiple_locked_files() {
+        let dir = temp_dir("queue");
+        let locked_a = {
+            let plain = Pdf::from_bytes(sample_pdf()).unwrap();
+            let opts = EncryptOptions { user_password: "uno".into(), owner_password: "o1".into(), permissions: PdfPermissions::default(), algorithm: EncryptionAlgo::Aes256 };
+            let p = dir.join("uno.pdf");
+            std::fs::write(&p, write_encrypted(&plain.doc, &opts, &mut test_rng(1)).unwrap()).unwrap();
+            p.to_string_lossy().to_string()
+        };
+        let locked_b = {
+            let plain = Pdf::from_bytes(sample_pdf()).unwrap();
+            let opts = EncryptOptions { user_password: "due".into(), owner_password: "o2".into(), permissions: PdfPermissions::default(), algorithm: EncryptionAlgo::Aes256 };
+            let p = dir.join("due.pdf");
+            std::fs::write(&p, write_encrypted(&plain.doc, &opts, &mut test_rng(2)).unwrap()).unwrap();
+            p.to_string_lossy().to_string()
+        };
+        let plain_path = dir.join("libero.pdf");
+        std::fs::write(&plain_path, sample_pdf()).unwrap();
+        let plain_str = plain_path.to_string_lossy().to_string();
+
+        let mut v = viewer();
+        v.open_paths(&[locked_a.clone(), plain_str.clone(), locked_b.clone()]);
+        // The plain PDF opened in the background without dismissing locked_a's prompt,
+        // and locked_b was queued behind locked_a without overwriting it.
+        assert_eq!(v.pw.prompts.len(), 2);
+        assert_eq!(v.pw.prompts.front().unwrap().name, "uno.pdf");
+        assert!(v.tabs.find_path(&plain_str).and_then(|i| v.tabs.iter().nth(i)).and_then(|t| t.doc.as_ref()).is_some());
+
+        type_into(&mut v.pw.unlock, "uno");
+        v.submit_unlock();
+        assert_eq!(v.pw.prompts.len(), 1);
+        assert_eq!(v.pw.prompts.front().unwrap().name, "due.pdf");
+
+        type_into(&mut v.pw.unlock, "due");
+        v.submit_unlock();
+        assert!(v.pw.prompts.is_empty());
+        assert!(v.tabs.find_path(&locked_a).and_then(|i| v.tabs.iter().nth(i)).and_then(|t| t.doc.as_ref()).is_some());
+        assert!(v.tabs.find_path(&locked_b).and_then(|i| v.tabs.iter().nth(i)).and_then(|t| t.doc.as_ref()).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -727,12 +808,12 @@ mod tests {
         let path = write_protected(&dir, "", "padrone");
         let mut v = viewer();
         v.open_path(&path);
-        assert!(v.pw.prompt.is_none(), "an empty user password unlocks transparently");
+        assert!(v.pw.prompts.is_empty(), "an empty user password unlocks transparently");
         assert_eq!(v.tab().doc.as_ref().map(|d| d.page_count()), Some(2));
 
         let missing = dir.join("non-esiste.pdf").to_string_lossy().to_string();
         v.open_path(&missing);
-        assert!(v.pw.prompt.is_none() && v.tab().error.is_some(), "other failures are plain errors");
+        assert!(v.pw.prompts.is_empty() && v.tab().error.is_some(), "other failures are plain errors");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
