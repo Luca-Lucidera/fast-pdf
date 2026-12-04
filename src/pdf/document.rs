@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+use super::ccitt;
 use super::filters::{self, PredictorParams};
 use super::geom::Matrix;
 use super::inflate;
@@ -588,7 +589,8 @@ impl Document {
     }
 
     /// Applies the stream's filter chain. A trailing image codec (DCTDecode, JPXDecode,
-    /// CCITTFaxDecode, JBIG2Decode) is left encoded for the image decoder.
+    /// JBIG2Decode) is left encoded for the image decoder; CCITTFaxDecode is decoded here to
+    /// packed 1-bit scan lines.
     pub fn decode_stream(&self, s: &Stream) -> Vec<u8> {
         let raw = self.raw_stream(s);
         let filter = s.dict.get("Filter").or_else(|| s.dict.get("F")).map(|f| self.resolve(f)).unwrap_or(Obj::Null);
@@ -627,12 +629,51 @@ impl Document {
                 "ASCII85Decode" | "A85" => filters::ascii85_decode(input),
                 "ASCIIHexDecode" | "AHx" => filters::ascii_hex_decode(input),
                 "RunLengthDecode" | "RL" => filters::run_length_decode(input),
+                "CCITTFaxDecode" | "CCF" => {
+                    let cp = self.ccitt_params(p.as_deref());
+                    let max_rows = self
+                        .get_int(&s.dict, "Height")
+                        .or_else(|| self.get_int(&s.dict, "H"))
+                        .filter(|&h| h > 0)
+                        .map(|h| h as usize);
+                    ccitt::decode(input, &cp, max_rows)
+                }
                 "Crypt" => input.to_vec(),
                 _ => return cur.unwrap_or_else(|| raw.to_vec()),
             };
             cur = Some(out);
         }
         cur.unwrap_or_default()
+    }
+
+    fn ccitt_params(&self, d: Option<&Dict>) -> ccitt::CcittParams {
+        let mut p = ccitt::CcittParams::default();
+        let Some(d) = d else { return p };
+        if let Some(v) = self.get_int(d, "K") {
+            p.k = v;
+        }
+        if let Some(v) = self.get(d, "EndOfLine").as_bool() {
+            p.end_of_line = v;
+        }
+        if let Some(v) = self.get(d, "EncodedByteAlign").as_bool() {
+            p.encoded_byte_align = v;
+        }
+        if let Some(v) = self.get_int(d, "Columns") {
+            p.columns = v.clamp(1, 1 << 20) as usize;
+        }
+        if let Some(v) = self.get_int(d, "Rows") {
+            p.rows = v.clamp(0, 1 << 20) as usize;
+        }
+        if let Some(v) = self.get(d, "EndOfBlock").as_bool() {
+            p.end_of_block = v;
+        }
+        if let Some(v) = self.get(d, "BlackIs1").as_bool() {
+            p.black_is_1 = v;
+        }
+        if let Some(v) = self.get_int(d, "DamagedRowsBeforeError") {
+            p.damaged_rows_before_error = v.max(0) as usize;
+        }
+        p
     }
 
     pub fn stream_bytes(&self, s: &Stream) -> Vec<u8> {

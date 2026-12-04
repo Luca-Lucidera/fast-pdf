@@ -5,9 +5,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::color::{default_cmyk, ColorSpace, CsCache};
+use super::color::{default_cmyk, parse_icc, ColorSpace, CsCache, IccProfile};
 use super::document::Document;
 use super::jpeg;
+use super::jpx;
 use super::object::{Dict, Obj, Stream};
 
 /// Decoded image. `alpha_only` pixmaps hold one coverage byte per pixel (stencils); others hold
@@ -26,6 +27,8 @@ pub struct ImageSource {
     pub height: usize,
     stream: Arc<Stream>,
     dct: bool,
+    jpx: bool,
+    ccitt: bool,
     unsupported: bool,
     color_transform: Option<bool>,
     bpc: u32,
@@ -42,6 +45,12 @@ struct Samples {
     h: usize,
     n: usize,
     data: Vec<u8>,
+    /// Optional alpha channel decoded directly from the image container (e.g. JP2 `cdef`).
+    alpha: Option<Vec<u8>>,
+    alpha_premultiplied: bool,
+    /// Implicit colour space & optional ICC profile from JP2 container when PDF omits `/ColorSpace`.
+    jpx_cs: Option<jpx::JpxColorSpace>,
+    jpx_icc: Option<Vec<u8>>,
     /// Levels already applied by the decoder (DCT-domain scaling).
     level_done: u8,
 }
@@ -65,7 +74,9 @@ impl ImageSource {
         let filters = filter_names(doc, d);
         let last = filters.last().map(|s| s.as_str()).unwrap_or("");
         let dct = matches!(last, "DCTDecode" | "DCT");
-        let unsupported = matches!(last, "JPXDecode" | "CCITTFaxDecode" | "CCF" | "JBIG2Decode");
+        let jpx = last == "JPXDecode";
+        let ccitt = matches!(last, "CCITTFaxDecode" | "CCF");
+        let unsupported = last == "JBIG2Decode";
         let mut color_transform = None;
         if dct {
             let parms = d.get("DecodeParms").or_else(|| d.get("DP")).map(|p| doc.resolve(p));
@@ -93,7 +104,7 @@ impl ImageSource {
                 _ => {}
             }
         }
-        ImageSource { id, width, height, stream: stream.clone(), dct, unsupported, color_transform, bpc, stencil, cs, decode, smask, mask, color_key }
+        ImageSource { id, width, height, stream: stream.clone(), dct, jpx, ccitt, unsupported, color_transform, bpc, stencil, cs, decode, smask, mask, color_key }
     }
 
     /// Largest sample grid among the image and its masks (drives mip level selection).
@@ -114,13 +125,18 @@ impl ImageSource {
             let ds = doc.decode_stream(&self.stream);
             let shift = level.min(3) as u32;
             let j = jpeg::decode(&ds, shift, self.color_transform).ok()?;
-            return Some(Samples { w: j.width, h: j.height, n: j.ncomp, data: j.data, level_done: shift as u8 });
+            return Some(Samples { w: j.width, h: j.height, n: j.ncomp, data: j.data, alpha: None, alpha_premultiplied: false, jpx_cs: None, jpx_icc: None, level_done: shift as u8 });
+        }
+        if self.jpx {
+            let ds = doc.decode_stream(&self.stream);
+            let j = jpx::decode(&ds).ok()?;
+            return Some(Samples { w: j.width, h: j.height, n: j.ncomp, data: j.data, alpha: j.alpha, alpha_premultiplied: j.alpha_premultiplied, jpx_cs: Some(j.color_space), jpx_icc: j.icc_profile, level_done: 0 });
         }
         let raw = doc.stream_bytes(&self.stream);
         let n = if self.stencil { 1 } else { self.cs.as_ref().map(|c| c.ncomp()).unwrap_or(1).max(1) };
         let indexed = matches!(self.cs.as_deref(), Some(ColorSpace::Indexed { .. }));
         let data = unpack(&raw, self.width, self.height, n, self.bpc, indexed);
-        Some(Samples { w: self.width, h: self.height, n, data, level_done: 0 })
+        Some(Samples { w: self.width, h: self.height, n, data, alpha: None, alpha_premultiplied: false, jpx_cs: None, jpx_icc: None, level_done: 0 })
     }
 
     /// Timing breakdown for diagnostics: (description, stream/entropy decode ms, total decode ms).
@@ -131,7 +147,7 @@ impl ImageSource {
         let t = std::time::Instant::now();
         let pm = self.decode(doc, 0);
         let b = t.elapsed().as_secs_f64() * 1000.0;
-        let kind = if self.dct { "DCT" } else { "Flate" };
+        let kind = if self.dct { "DCT" } else if self.jpx { "JPX" } else if self.ccitt { "CCITT" } else { "Flate" };
         let n = s.as_ref().map(|s| s.n).unwrap_or(0);
         (format!("{kind} {}x{} n={n} bpc={} mask={} -> {}x{}", self.width, self.height, self.bpc, self.smask.is_some() || self.mask.is_some(), pm.w, pm.h), a, b)
     }
@@ -183,15 +199,27 @@ impl ImageSource {
         };
         let level = own_level(self.width, self.height);
         let Some(s) = self.samples(doc, level) else { return empty() };
-        let Samples { mut w, mut h, n, data: mut samples, level_done } = s;
-        // Colour space: must agree with the sample layout.
+        let Samples { mut w, mut h, n, data: mut samples, alpha: jpx_alpha, alpha_premultiplied, jpx_cs, jpx_icc, level_done } = s;
+        // Colour space: must agree with the sample layout (ISO 32000 allows JPXDecode to omit /ColorSpace).
         let cs: Arc<ColorSpace> = match &self.cs {
             Some(cs) if cs.ncomp() == n => cs.clone(),
-            _ => Arc::new(match n {
-                1 => ColorSpace::Gray,
-                3 => ColorSpace::Rgb(None),
-                _ => ColorSpace::Cmyk(default_cmyk()),
-            }),
+            _ => {
+                let icc_cs = jpx_icc.as_deref().and_then(parse_icc).and_then(|prof| match (n, prof) {
+                    (3, IccProfile::Rgb(x)) => Some(ColorSpace::Rgb(x)),
+                    (4, IccProfile::Cmyk(l)) => Some(ColorSpace::Cmyk(l)),
+                    _ => None,
+                });
+                Arc::new(icc_cs.unwrap_or_else(|| match jpx_cs {
+                    Some(jpx::JpxColorSpace::Gray) if n == 1 => ColorSpace::Gray,
+                    Some(jpx::JpxColorSpace::Rgb) if n == 3 => ColorSpace::Rgb(None),
+                    Some(jpx::JpxColorSpace::Cmyk) if n == 4 => ColorSpace::Cmyk(default_cmyk()),
+                    _ => match n {
+                        1 => ColorSpace::Gray,
+                        3 => ColorSpace::Rgb(None),
+                        _ => ColorSpace::Cmyk(default_cmyk()),
+                    },
+                }))
+            }
         };
         let indexed = matches!(&*cs, ColorSpace::Indexed { .. });
         // Colour-key mask (raw sample ranges).
@@ -248,6 +276,15 @@ impl ImageSource {
             }
         }
         let mut has_alpha = alpha.is_some();
+        if let Some(ja) = &jpx_alpha {
+            for (px, &a) in rgba.chunks_exact_mut(4).zip(ja) {
+                px[3] = if has_alpha { ((px[3] as u32 * a as u32 + 127) / 255) as u8 } else { a };
+            }
+            if alpha_premultiplied {
+                unpremultiply(&mut rgba);
+            }
+            has_alpha = true;
+        }
         // Remaining mip levels.
         let mut lv = level_done;
         while lv < level && (w > 1 || h > 1) {
@@ -534,5 +571,101 @@ mod tests {
         let up = resize(&[0, 255], 2, 1, 1, 4, 1);
         assert_eq!(up.len(), 4);
         assert!(up[0] < up[1] && up[1] < up[2] && up[2] <= up[3]);
+    }
+
+    fn build_minimal_pdf(img_dict: &str, img_bytes: &[u8], content: &str) -> Vec<u8> {
+        let mut pdf = Vec::new();
+        let mut offs = vec![0usize];
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let push_obj = |pdf: &mut Vec<u8>, offs: &mut Vec<usize>, num: usize, body: &[u8]| {
+            offs.push(pdf.len());
+            pdf.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        };
+        push_obj(&mut pdf, &mut offs, 1, b"<< /Type /Catalog /Pages 2 0 R >>");
+        push_obj(&mut pdf, &mut offs, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        push_obj(&mut pdf, &mut offs, 3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>");
+        let mut img_obj = Vec::new();
+        img_obj.extend_from_slice(format!("<< /Type /XObject /Subtype /Image {img_dict} /Length {} >>\nstream\n", img_bytes.len()).as_bytes());
+        img_obj.extend_from_slice(img_bytes);
+        img_obj.extend_from_slice(b"\nendstream");
+        push_obj(&mut pdf, &mut offs, 4, &img_obj);
+        let c_obj = format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len());
+        push_obj(&mut pdf, &mut offs, 5, c_obj.as_bytes());
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offs.len()).as_bytes());
+        for &o in &offs[1..] {
+            pdf.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", offs.len()).as_bytes());
+        pdf
+    }
+
+    #[test]
+    fn ccitt_stencil_image_mask_polarity() {
+        // Group 4 2x2: row 0 = 1W + 1B, row 1 = 1B + 1W (encoded with Horiz + V(0) + EOFB).
+        // Row 0: H(1W=000111, 1B=010) -> 001 000111 010
+        // Row 1: ref has change at 1 (W->B). H(0W=00110101, 1B=010), V(0) to 2 (1) -> 001 00110101 010 1
+        // EOFB: 000000000001 000000000001
+        // Bits: 00100011 10100010 01101010 10100000 00000010 00000000 00100000
+        let g4 = [0b0010_0011, 0b1010_0010, 0b0110_1010, 0b1010_0000, 0b0000_0010, 0b0000_0000, 0b0010_0000];
+        let pdf_bytes = build_minimal_pdf(
+            "/Width 2 /Height 2 /BitsPerComponent 1 /ImageMask true /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 2 >>",
+            &g4,
+            "1 0 0 rg 8 0 0 8 0 0 cm /Im0 Do",
+        );
+        let pdf = crate::pdf::Pdf::from_bytes(pdf_bytes).expect("pdf opens");
+        let dl = pdf.display_list(0, false);
+        let (w, h, rgba) = crate::pdf::render::render_page(&pdf, &dl, 1.0);
+        assert_eq!((w, h), (8, 8));
+        // Top-left (1,1) is white -> transparent -> page background white (255,255,255).
+        let px = |x: usize, y: usize| -> [u8; 3] {
+            let o = (y * w + x) * 4;
+            [rgba[o], rgba[o + 1], rgba[o + 2]]
+        };
+        assert_eq!(px(1, 1), [255, 255, 255], "top-left should be transparent white");
+        // Top-right (6,1) is black in CCITT -> painted red (255,0,0).
+        assert_eq!(px(6, 1), [255, 0, 0], "top-right should paint fill colour");
+        // Bottom-left (1,6) is black in CCITT -> painted red (255,0,0).
+        assert_eq!(px(1, 6), [255, 0, 0], "bottom-left should paint fill colour");
+        // Bottom-right (6,6) is white -> transparent white.
+        assert_eq!(px(6, 6), [255, 255, 255], "bottom-right should be transparent white");
+    }
+
+    #[test]
+    fn jpx_implicit_colorspace_omitted_in_pdf() {
+        // Minimal 1x1 lossless RGB J2K (constant pixel = (200, 50, 100), no /ColorSpace in PDF dict).
+        // Empty tile packets produce centered value 0 -> +128 -> gray (128,128,128), valid 3-comp RGB.
+        let mut j2k = Vec::new();
+        j2k.extend_from_slice(&[0xFF, 0x4F]); // SOC
+        // SIZ: 1x1, 3 comps 8-bit unsigned
+        j2k.extend_from_slice(&[0xFF, 0x51, 0x00, 47, 0x00, 0x00]);
+        j2k.extend_from_slice(&1u32.to_be_bytes());
+        j2k.extend_from_slice(&1u32.to_be_bytes());
+        j2k.extend_from_slice(&0u32.to_be_bytes());
+        j2k.extend_from_slice(&0u32.to_be_bytes());
+        j2k.extend_from_slice(&1u32.to_be_bytes());
+        j2k.extend_from_slice(&1u32.to_be_bytes());
+        j2k.extend_from_slice(&0u32.to_be_bytes());
+        j2k.extend_from_slice(&0u32.to_be_bytes());
+        j2k.extend_from_slice(&3u16.to_be_bytes());
+        j2k.extend_from_slice(&[7, 1, 1, 7, 1, 1, 7, 1, 1]);
+        // COD: NL=0, 1 layer, MCT=0, 5/3
+        j2k.extend_from_slice(&[0xFF, 0x52, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x04, 0x04, 0x00, 0x01]);
+        // QCD: reversible, G=1, exp=8
+        j2k.extend_from_slice(&[0xFF, 0x5C, 0x00, 0x04, 0x20, 0x40]);
+        // SOT + SOD + 3 empty packets (0x00, 0x00, 0x00) + EOC
+        let psot = (12 + 2 + 3) as u32;
+        j2k.extend_from_slice(&[0xFF, 0x90, 0x00, 0x0A, 0x00, 0x00]);
+        j2k.extend_from_slice(&psot.to_be_bytes());
+        j2k.extend_from_slice(&[0x00, 0x01, 0xFF, 0x93, 0x00, 0x00, 0x00, 0xFF, 0xD9]);
+
+        let pdf_bytes = build_minimal_pdf("/Width 1 /Height 1 /Filter /JPXDecode", &j2k, "8 0 0 8 0 0 cm /Im0 Do");
+        let pdf = crate::pdf::Pdf::from_bytes(pdf_bytes).expect("pdf opens");
+        let dl = pdf.display_list(0, false);
+        let (w, h, rgba) = crate::pdf::render::render_page(&pdf, &dl, 1.0);
+        assert_eq!((w, h), (8, 8));
+        assert_eq!(&rgba[0..4], &[128, 128, 128, 255]);
     }
 }
