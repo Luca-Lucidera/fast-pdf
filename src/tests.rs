@@ -433,3 +433,50 @@ fn document_caches_can_be_trimmed_and_rebuilt() {
     assert!(spent.is_some(), "after a trim the page is interpreted again");
     assert_eq!(first.items.len(), again.items.len());
 }
+
+/// Writes the two-page sample protected with `user` / `owner` to a temporary file.
+fn protected_sample(tag: &str, user: &str, owner: &str) -> (std::path::PathBuf, String) {
+    use crate::pdf::writer::{fixtures, write_encrypted, EncryptOptions, EncryptionAlgo, PdfPermissions};
+    let plain = Pdf::from_bytes(fixtures::sample_pdf()).unwrap();
+    let opts = EncryptOptions { user_password: user.into(), owner_password: owner.into(), permissions: PdfPermissions::default(), algorithm: EncryptionAlgo::Aes256 };
+    let dir = std::env::temp_dir().join(format!("fast-pdf-engine-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("protetto.pdf");
+    std::fs::write(&path, write_encrypted(&plain.doc, &opts, &mut fixtures::test_rng(9)).unwrap()).unwrap();
+    (dir, path.to_string_lossy().to_string())
+}
+
+#[test]
+fn engine_reports_password_errors_and_opens_with_the_password() {
+    use crate::pdf::document::OpenError;
+    let (dir, path) = protected_sample("async", "utente", "padrone");
+    let engine = Engine::new(1);
+    engine.open(path.clone(), 1);
+    engine.open_with_password(path.clone(), Some("sbagliata".into()), 2);
+    engine.open_with_password(path.clone(), Some("utente".into()), 3);
+    engine.open_with_password(path.clone(), Some("padrone".into()), 4);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut seen = [false; 4];
+    while Instant::now() < deadline && seen != [true; 4] {
+        for msg in engine.drain() {
+            let Msg::Opened { generation, result } = msg else { panic!("unexpected message") };
+            match (generation, result) {
+                (1, Err(OpenError::PasswordRequired)) => seen[0] = true,
+                (2, Err(OpenError::WrongPassword)) => seen[1] = true,
+                (3, Ok(d)) => seen[2] = d.page_count() == 2 && !d.pdf.doc.encryption().unwrap().owner_authenticated,
+                (4, Ok(d)) => seen[3] = d.pdf.doc.encryption().unwrap().owner_authenticated,
+                (g, r) => panic!("unexpected result for generation {g}: {:?}", r.map(|_| ()).map_err(|e| e.to_string())),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(seen, [true; 4]);
+
+    // The decrypted document renders through the regular job pipeline.
+    let doc = DocState::open_with_password(&path, Some("utente"), 5).unwrap();
+    assert!(DocState::open(&path, 6).is_err(), "the password-less API reports the lock as an error");
+    let Some(Msg::Preview { w, h, data, .. }) = Engine::run_inline(&doc, JobKey::Preview { page: 0 }) else { panic!("no preview") };
+    assert_eq!(data.len(), (w * h * 4) as usize);
+    assert!(data.chunks_exact(4).any(|p| p[0] > 200 && p[1] < 90), "the red rectangle of the sample page is visible");
+    let _ = std::fs::remove_dir_all(&dir);
+}
