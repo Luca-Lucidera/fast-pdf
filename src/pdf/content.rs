@@ -827,7 +827,7 @@ fn dash_array(o: Option<&Obj>) -> Vec<f32> {
     }
 }
 
-fn skip_inline_image(lx: &mut Lexer) {
+pub(super) fn skip_inline_image(lx: &mut Lexer) {
     // Dictionary part up to ID.
     loop {
         match lx.next() {
