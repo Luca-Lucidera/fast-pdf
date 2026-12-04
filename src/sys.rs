@@ -1,5 +1,6 @@
-//! Raw Win32 FFI (no external crates): process memory counters, native Open File dialog,
-//! Monitor #1 (`DISPLAY1`) work-area query, and Windows SDK `dxcompiler.dll` discovery.
+//! Raw Win32 FFI (no external crates): process memory counters, native Open / Save File
+//! dialogs, local calendar date, the system CSPRNG (`BCryptGenRandom`), Monitor #1 (`DISPLAY1`)
+//! work-area query, and Windows SDK `dxcompiler.dll` discovery.
 
 use std::path::{Path, PathBuf};
 
@@ -68,15 +69,80 @@ mod win {
         sz_device: [u16; 32],
     }
 
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct SystemTime {
+        wYear: u16,
+        wMonth: u16,
+        wDayOfWeek: u16,
+        wDay: u16,
+        wHour: u16,
+        wMinute: u16,
+        wSecond: u16,
+        wMilliseconds: u16,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> isize;
         fn K32GetProcessMemoryInfo(process: isize, counters: *mut ProcessMemoryCounters, cb: u32) -> i32;
+        fn GetLocalTime(time: *mut SystemTime);
     }
 
     #[link(name = "comdlg32")]
     extern "system" {
         fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+        fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> i32;
+    }
+
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(algorithm: *mut c_void, buffer: *mut u8, len: u32, flags: u32) -> i32;
+    }
+
+    #[link(name = "normaliz")]
+    extern "system" {
+        fn NormalizeString(norm_form: i32, src: *const u16, src_len: i32, dst: *mut u16, dst_len: i32) -> i32;
+    }
+
+    /// Full Unicode NFKC normalization via Windows `Normaliz.dll` (`NormalizationKC = 5`).
+    pub fn nfkc(s: &str) -> Option<String> {
+        const NORMALIZATION_KC: i32 = 5;
+        if s.is_empty() {
+            return Some(String::new());
+        }
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        let src_len = i32::try_from(wide.len()).ok()?;
+        // SAFETY: `wide` is live for the duration of the call; null dst with len 0 queries required size.
+        let est = unsafe { NormalizeString(NORMALIZATION_KC, wide.as_ptr(), src_len, std::ptr::null_mut(), 0) };
+        if est <= 0 {
+            return None;
+        }
+        let mut cap = est as usize + 8;
+        for _ in 0..4 {
+            let mut buf = vec![0u16; cap];
+            // SAFETY: `buf` is live and writable for `cap` u16 elements.
+            let n = unsafe { NormalizeString(NORMALIZATION_KC, wide.as_ptr(), src_len, buf.as_mut_ptr(), cap as i32) };
+            if n > 0 {
+                return String::from_utf16(&buf[..n as usize]).ok();
+            }
+            cap = cap.saturating_mul(2).max((-n).max(1) as usize + 16);
+        }
+        None
+    }
+
+    /// Fills `buf` from the system-preferred CSPRNG. Returns false if the call failed.
+    pub fn os_random(buf: &mut [u8]) -> bool {
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x2;
+        for chunk in buf.chunks_mut(1 << 30) {
+            // SAFETY: the pointer and length describe a live, writable buffer; a null algorithm
+            // handle is what BCRYPT_USE_SYSTEM_PREFERRED_RNG requires.
+            let status = unsafe { BCryptGenRandom(std::ptr::null_mut(), chunk.as_mut_ptr(), chunk.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+            if status < 0 {
+                return false;
+            }
+        }
+        true
     }
 
     #[link(name = "user32")]
@@ -174,10 +240,91 @@ mod win {
             Some(String::from_utf16_lossy(&file[..len]))
         }
     }
+
+    /// Native "Save As" dialog for a PDF. `default_name` pre-fills the file name; the `.pdf`
+    /// extension is appended when the user leaves it out, and overwriting asks for confirmation.
+    pub fn save_file_dialog(initial_dir: Option<&str>, default_name: Option<&str>, title: &str) -> Option<String> {
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+        let filter: Vec<u16> = "PDF (*.pdf)\0*.pdf\0Tutti i file (*.*)\0*.*\0\0".encode_utf16().collect();
+        let title = wide(title);
+        let ext = wide("pdf");
+        let dir = initial_dir.map(wide);
+        let mut file = vec![0u16; 4096];
+        if let Some(default_name) = default_name {
+            // Characters that are not valid in a file name would make the dialog refuse to open.
+            let valid = |c: &char| !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && !c.is_control();
+            let name: Vec<u16> = default_name.chars().filter(valid).collect::<String>().encode_utf16().collect();
+            let n = name.len().min(file.len() - 1);
+            file[..n].copy_from_slice(&name[..n]);
+        }
+        // SAFETY: all pointers reference live, NUL-terminated buffers for the duration of the call.
+        unsafe {
+            let mut ofn: OpenFileNameW = std::mem::zeroed();
+            ofn.lStructSize = std::mem::size_of::<OpenFileNameW>() as u32;
+            ofn.lpstrFilter = filter.as_ptr();
+            ofn.nFilterIndex = 1;
+            ofn.lpstrFile = file.as_mut_ptr();
+            ofn.nMaxFile = file.len() as u32;
+            ofn.lpstrTitle = title.as_ptr();
+            ofn.lpstrDefExt = ext.as_ptr();
+            if let Some(d) = &dir {
+                ofn.lpstrInitialDir = d.as_ptr();
+            }
+            // OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_OVERWRITEPROMPT
+            ofn.Flags = 0x0008_0000 | 0x0000_0800 | 0x0000_0008 | 0x0000_0004 | 0x0000_0002;
+            if GetSaveFileNameW(&mut ofn) == 0 {
+                return None;
+            }
+        }
+        let len = file.iter().position(|c| *c == 0).unwrap_or(0);
+        if len == 0 {
+            None
+        } else {
+            Some(String::from_utf16_lossy(&file[..len]))
+        }
+    }
+
+    /// Local calendar date `(year, month, day)`.
+    pub fn local_date() -> Option<(i32, u32, u32)> {
+        // SAFETY: plain out-parameter call.
+        let t = unsafe {
+            let mut t: SystemTime = std::mem::zeroed();
+            GetLocalTime(&mut t);
+            t
+        };
+        (t.wYear >= 1601 && (1..=12).contains(&t.wMonth) && (1..=31).contains(&t.wDay)).then_some((t.wYear as i32, t.wMonth as u32, t.wDay as u32))
+    }
 }
 
 #[cfg(windows)]
-pub use win::{display1_work_area, memory, open_file_dialog};
+pub use win::{display1_work_area, local_date, memory, nfkc, open_file_dialog, save_file_dialog};
+
+#[cfg(windows)]
+use win::os_random;
+
+#[cfg(not(windows))]
+fn os_random(buf: &mut [u8]) -> bool {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(buf)).is_ok()
+}
+
+/// Fills `buf` with cryptographically secure random bytes: Win32 `BCryptGenRandom` with the
+/// system-preferred RNG (`/dev/urandom` elsewhere).
+pub fn random_bytes(buf: &mut [u8]) {
+    if os_random(buf) {
+        return;
+    }
+    // Last resort when the OS source is unavailable: `RandomState` keys are seeded from OS
+    // entropy by the standard library, mixed here with the clock and a counter.
+    use std::hash::{BuildHasher, Hasher};
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    for (i, chunk) in buf.chunks_mut(8).enumerate() {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(nanos);
+        h.write_usize(i);
+        chunk.copy_from_slice(&h.finish().to_le_bytes()[..chunk.len()]);
+    }
+}
 
 #[cfg(not(windows))]
 pub fn display1_work_area() -> Option<(i32, i32, i32, i32)> {
@@ -192,6 +339,21 @@ pub fn memory() -> (usize, usize) {
 #[cfg(not(windows))]
 pub fn open_file_dialog(_initial_dir: Option<&str>) -> Option<String> {
     None
+}
+
+#[cfg(not(windows))]
+pub fn save_file_dialog(_initial_dir: Option<&str>, _default_name: Option<&str>, _title: &str) -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn local_date() -> Option<(i32, u32, u32)> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn nfkc(s: &str) -> Option<String> {
+    Some(s.to_string())
 }
 
 /// (working set, peak working set) in megabytes.

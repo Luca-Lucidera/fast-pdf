@@ -503,6 +503,13 @@ impl ImageCache {
         self.inner.lock().unwrap().bytes
     }
 
+    /// Drops every decoded image; decodes still in flight are left alone and land normally.
+    pub fn clear(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.map.retain(|_, e| e.bytes == 0);
+        g.bytes = 0;
+    }
+
     /// True when the image is decoded (or being decoded) at `level`.
     pub fn contains(&self, id: u64, level: u8) -> bool {
         self.inner.lock().unwrap().map.contains_key(&(id, level))

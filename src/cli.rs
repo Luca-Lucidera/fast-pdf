@@ -1,10 +1,12 @@
-//! Command-line modes: `--info`, `--text`, `--render-png`, `--bench`.
+//! Command-line modes: `--info`, `--text`, `--render-png`, `--encrypt`, `--bench`.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+use crate::pdf::document::OpenError;
 use crate::pdf::geom::IRect;
 use crate::pdf::render::{predecode, render_page};
+use crate::pdf::writer::{export_encrypted, EncryptOptions, EncryptionAlgo, PdfPermissions};
 use crate::pdf::Pdf;
 use crate::{png, sys};
 
@@ -80,6 +82,9 @@ impl Args {
     fn num<T: std::str::FromStr>(&self, k: &str) -> Option<T> {
         self.get(k).and_then(|v| v.parse().ok())
     }
+    fn has(&self, k: &str) -> bool {
+        self.flags.iter().any(|(n, _)| n == k)
+    }
 }
 
 fn ms(t: Instant) -> f64 {
@@ -88,32 +93,57 @@ fn ms(t: Instant) -> f64 {
 
 /// Runs a CLI mode if one was requested. Returns the process exit code, or `None` to start the UI.
 pub fn run(args: &[String]) -> Option<i32> {
-    let mode = args.iter().find(|a| matches!(a.as_str(), "--info" | "--text" | "--render-png" | "--bench" | "--profile-images" | "--help" | "-h"))?;
-    let a = Args::parse(args, &["page", "pages", "scale", "width", "out", "out-dir", "threads", "info", "text", "render-png", "repeat", "profile-images"]);
+    let mode = args.iter().find(|a| matches!(a.as_str(), "--info" | "--text" | "--render-png" | "--encrypt" | "--bench" | "--profile-images" | "--help" | "-h"))?;
+    let a = Args::parse(
+        args,
+        &["page", "pages", "scale", "width", "out", "out-dir", "threads", "info", "text", "render-png", "repeat", "profile-images", "password", "encrypt", "user-password", "owner-password", "algo"],
+    );
     let code = match mode.as_str() {
         "--help" | "-h" => {
             println!(
                 "pdfrs - visualizzatore PDF nativo (motore PDF scritto da zero)\n\n\
-                 USO:\n  pdfrs [file.pdf]                         apre l'interfaccia grafica\n  \
+                 USO:\n  pdfrs [file.pdf ...]                     apre l'interfaccia grafica (un PDF per scheda); senza file mostra\n                                           \
+                 la Home con gli ultimi aperti (al primo avvio, il tour di benvenuto)\n  \
                  pdfrs --info <file.pdf>                  struttura del documento\n  \
                  pdfrs --text <file.pdf> [--page N]       estrae il testo\n  \
                  pdfrs --render-png <file.pdf> [--page N | --pages A-B | --pages all]\n                    \
                  [--scale S | --width PX] [--out file.png | --out-dir dir]\n  \
+                 pdfrs --encrypt <in.pdf> --out <out.pdf> --user-password <pw> [--owner-password <pw>]\n                    \
+                 [--algo aes256|aes128] [--no-print] [--no-copy] [--no-modify] [--no-annotate]\n                    \
+                 esporta una copia protetta da password (AES-256 se non indicato)\n  \
                  pdfrs --bench [file.pdf ...] [--scale S] [--threads N]\n  \
-                 pdfrs --snap out.png [--scene iron|catalogo|tecniche|onda|zoom] [--settle] [--size WxH]\n                    \
+                 pdfrs --snap out.png [--scene iron|domino|catalogo|tecniche|onda|zoom|tabs|split|password|proteggi|firma|firma-crea|firma-digita|home|home-empty|onboarding] [--settle] [--size WxH]\n                    \
                  istantanea PNG dell'interfaccia senza finestra (strumenti headless di Rune)\n\n\
+                 PDF PROTETTI:\n  \
+                 --password <pw>  password (utente o proprietario) per --info, --text, --render-png, --encrypt;\n                   \
+                 senza la password corretta il comando termina con codice 3\n\n\
                  TASTIERA:\n  \
                  Ctrl+O apri   Ctrl+G vai alla pagina   Ctrl+B miniature   Alt+1..4 PDF di benchmark\n  \
+                 Alt+Home torna alla Home   nella Home: Ctrl+F cerca nei recenti, Esc torna al documento\n  \
                  + / - zoom   Ctrl+0 100%   W adatta larghezza   P adatta pagina   Ctrl+rotella zoom sul puntatore\n  \
-                 frecce, PagSu/PagGiu, Spazio, Home/Fine scorrimento e navigazione\n\n\
+                 frecce, PagSu/PagGiu, Spazio, Home/Fine scorrimento e navigazione\n  \
+                 modalit\u{e0} Firma: Canc/Backspace rimuove la firma selezionata   Esc annulla il posizionamento\n\n\
+                 SCHEDE:\n  \
+                 Ctrl+T nuova scheda   Ctrl+W chiudi scheda   Ctrl+1..9 vai alla scheda 1..9\n  \
+                 Ctrl+Tab / Ctrl+PagGiu scheda successiva   Ctrl+Maiusc+Tab / Ctrl+PagSu scheda precedente\n  \
+                 clic centrale su una scheda per chiuderla   trascina uno o pi\u{f9} PDF nella finestra per aprirli\n\n\
+                 VISTA DIVISA:\n  \
+                 Ctrl+\\ affianca (sinistra | destra)   Ctrl+Maiusc+\\ impila (sopra / sotto)   di nuovo per il pannello singolo\n  \
+                 Ctrl+Alt+Sinistra / Ctrl+Alt+Destra (o Alt+Maiusc+frecce) fuoco al pannello di sinistra / destra;\n  \
+                 con un solo pannello agganciano la scheda attiva a quel lato\n  \
+                 trascina una scheda sull'area di lavoro per agganciarla a Sinistra / Destra (Sopra / Sotto vicino ai bordi)\n  \
+                 trascina il divisore per ridimensionare, doppio clic per 50/50   clic o rotella in un pannello per dargli il fuoco\n\n\
                  AMBIENTE:\n  \
-                 PDFRS_BENCH_DIR  cartella dei PDF di benchmark    PDFRS_TRACE=1  HUD anche su stderr\n"
+                 PDFRS_BENCH_DIR  cartella dei PDF di benchmark    PDFRS_TRACE=1  HUD anche su stderr\n  \
+                 PDFRS_STATE_DIR  cartella di stato e anteprime (predefinita: %LOCALAPPDATA%\\fast-pdf)\n  \
+                 PDFRS_SIGNATURES  file della libreria delle firme    PDFRS_SIGN_SAVE_AS  salva il PDF firmato senza finestra di dialogo\n"
             );
             0
         }
         "--info" => info(&a),
         "--text" => text(&a),
         "--render-png" => render_png(&a),
+        "--encrypt" => encrypt(&a),
         "--profile-images" => profile_images(&a),
         _ => bench(&a),
     };
@@ -129,11 +159,56 @@ fn open(a: &Args, flag: &str) -> Result<(String, Pdf), i32> {
         eprintln!("errore: manca il percorso del PDF");
         return Err(2);
     };
-    match Pdf::open(&path) {
+    match Pdf::open_with_password(&path, a.get("password")) {
         Ok(p) => Ok((path, p)),
+        Err(e @ (OpenError::PasswordRequired | OpenError::WrongPassword)) => {
+            eprintln!("errore: {e} (indica la password con --password <pw>)");
+            Err(3)
+        }
         Err(e) => {
             eprintln!("errore: {e}");
             Err(1)
+        }
+    }
+}
+
+/// `--encrypt`: exports a password-protected copy of a document.
+fn encrypt(a: &Args) -> i32 {
+    let Some(out) = a.get("out").map(|s| s.to_string()) else {
+        eprintln!("errore: manca il file di destinazione (--out <out.pdf>)");
+        return 2;
+    };
+    let user_password = a.get("user-password").unwrap_or("").to_string();
+    let owner_password = a.get("owner-password").unwrap_or("").to_string();
+    if user_password.is_empty() && owner_password.is_empty() {
+        eprintln!("errore: manca --user-password <pw> (oppure --owner-password <pw> per limitare solo i permessi)");
+        return 2;
+    }
+    let algorithm = match a.get("algo") {
+        None => EncryptionAlgo::Aes256,
+        Some(name) => match EncryptionAlgo::parse(name) {
+            Some(algo) => algo,
+            None => {
+                eprintln!("errore: algoritmo sconosciuto \"{name}\" (valori ammessi: aes256, aes128)");
+                return 2;
+            }
+        },
+    };
+    let permissions = PdfPermissions { allow_print: !a.has("no-print"), allow_copy: !a.has("no-copy"), allow_modify: !a.has("no-modify"), allow_annotations: !a.has("no-annotate") };
+    let (path, pdf) = match open(a, "encrypt") {
+        Ok(v) => v,
+        Err(c) => return c,
+    };
+    let t = Instant::now();
+    let opts = EncryptOptions { user_password, owner_password, permissions, algorithm };
+    match export_encrypted(&pdf.doc, &out, &opts) {
+        Ok(size) => {
+            println!("{path} -> {out}: {} pagine, {:.1} KB, {}, {:.1} ms", pdf.page_count(), size as f64 / 1024.0, algorithm.label(), ms(t));
+            0
+        }
+        Err(e) => {
+            eprintln!("errore: {e}");
+            1
         }
     }
 }
@@ -149,6 +224,12 @@ fn info(a: &Args) -> i32 {
     println!("versione:  {}{}", pdf.doc.version, if pdf.doc.rebuilt { " (xref ricostruita)" } else { "" });
     println!("oggetti:   {}", pdf.doc.object_count());
     println!("pagine:    {}", pdf.page_count());
+    if let Some(h) = pdf.doc.encryption() {
+        let p = PdfPermissions::from_flags(h.permissions);
+        let yn = |b: bool| if b { "sì" } else { "no" };
+        println!("cifratura: {}, aperto con la password {}", h.describe(), if h.owner_authenticated { "proprietario" } else { "utente" });
+        println!("permessi:  stampa {}, copia {}, modifica {}, annotazioni {}", yn(p.allow_print), yn(p.allow_copy), yn(p.allow_modify), yn(p.allow_annotations));
+    }
     for key in ["Title", "Author", "Creator", "Producer"] {
         if let Some(v) = pdf.doc.info_string(key) {
             println!("{key:<10} {v}");
