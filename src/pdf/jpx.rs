@@ -7,12 +7,36 @@
 //! scalar derived/expounded dequantization, reversible 5/3 and irreversible 9/7 DWT, RCT and ICT
 //! multi-component transforms, component subsampling, and grayscale/RGB/sYCC/CMYK/alpha images.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JpxColorSpace {
     Gray,
     Rgb,
     Cmyk,
     Unknown,
+}
+
+/// Aggregate byte budget for JPX plane and output allocations.
+pub const MAX_DECODED_BYTES: usize = 128 << 20;
+
+#[derive(Clone, Copy, Debug)]
+pub struct DecodeOptions {
+    /// Apply JP2 container colour conversions (such as sYCC -> sRGB) when PDF omits `/ColorSpace`.
+    pub use_container_cs: bool,
+    /// Preserve raw integer indices and skip JP2 `pclr`/`cmap` expansion for PDF `/Indexed` images.
+    pub indexed: bool,
+    /// PDF `/SMaskInData` value (`0`: ignore opacity, `1`: straight opacity, `2`: preblended opacity).
+    pub smask_in_data: u8,
+    /// Expected number of colour components from an explicit PDF `/ColorSpace` (if any).
+    pub expected_color_comps: Option<usize>,
+}
+
+impl Default for DecodeOptions {
+    fn default() -> Self {
+        DecodeOptions { use_container_cs: true, indexed: false, smask_in_data: 0, expected_color_comps: None }
+    }
 }
 
 pub struct JpxImage {
@@ -27,6 +51,8 @@ pub struct JpxImage {
     pub alpha: Option<Vec<u8>>,
     /// True if `alpha` is premultiplied (`cdef` type 2).
     pub alpha_premultiplied: bool,
+    /// True if premultiplication was already undone inside `jpx::decode` (e.g. before sYCC -> sRGB).
+    pub unpremultiplied: bool,
     /// Optional embedded ICC profile bytes from JP2 `colr` (method 2 or 3).
     pub icc_profile: Option<Vec<u8>>,
 }
@@ -86,7 +112,7 @@ struct Jp2Palette {
     ne: usize,
     npc: usize,
     depths: Vec<(bool, u8)>,
-    entries: Vec<i32>,
+    entries: Vec<i64>,
 }
 
 fn parse_jp2<'a>(data: &'a [u8]) -> Result<(&'a [u8], Jp2Meta), String> {
@@ -97,6 +123,7 @@ fn parse_jp2<'a>(data: &'a [u8]) -> Result<(&'a [u8], Jp2Meta), String> {
         let mut lbox = u32_be(data, p) as u64;
         let tbox = &data[p + 4..p + 8];
         let mut hdr = 8usize;
+        let rem = (data.len() - p) as u64;
         if lbox == 1 {
             if p + 16 > data.len() {
                 break;
@@ -104,12 +131,12 @@ fn parse_jp2<'a>(data: &'a [u8]) -> Result<(&'a [u8], Jp2Meta), String> {
             lbox = u64_be(data, p + 8);
             hdr = 16;
         } else if lbox == 0 {
-            lbox = (data.len() - p) as u64;
+            lbox = rem;
         }
         if lbox < hdr as u64 {
             break;
         }
-        let end = (p as u64 + lbox).min(data.len() as u64) as usize;
+        let end = p + lbox.min(rem) as usize;
         let payload = &data[p + hdr..end];
         match tbox {
             b"jp2h" => parse_jp2h(payload, &mut meta),
@@ -135,6 +162,7 @@ fn parse_jp2h(data: &[u8], meta: &mut Jp2Meta) {
         let mut lbox = u32_be(data, p) as u64;
         let tbox = &data[p + 4..p + 8];
         let mut hdr = 8usize;
+        let rem = (data.len() - p) as u64;
         if lbox == 1 {
             if p + 16 > data.len() {
                 break;
@@ -142,12 +170,12 @@ fn parse_jp2h(data: &[u8], meta: &mut Jp2Meta) {
             lbox = u64_be(data, p + 8);
             hdr = 16;
         } else if lbox == 0 {
-            lbox = (data.len() - p) as u64;
+            lbox = rem;
         }
         if lbox < hdr as u64 {
             break;
         }
-        let end = (p as u64 + lbox).min(data.len() as u64) as usize;
+        let end = p + lbox.min(rem) as usize;
         let body = &data[p + hdr..end];
         match tbox {
             b"colr" if body.len() >= 3 => {
@@ -161,35 +189,46 @@ fn parse_jp2h(data: &[u8], meta: &mut Jp2Meta) {
             b"pclr" if body.len() >= 3 => {
                 let ne = u16_be(body, 0) as usize;
                 let npc = body[2] as usize;
-                if body.len() >= 3 + npc {
+                // ITU-T T.800 §I.5.3.4: NE in 1..=1024, NPC in 1..=255, B^i bit depth in 1..=38.
+                if (1..=1024).contains(&ne) && npc >= 1 && body.len() >= 3 + npc {
                     let mut depths = Vec::with_capacity(npc);
+                    let mut valid = true;
                     for i in 0..npc {
                         let b = body[3 + i];
-                        depths.push(((b & 0x80) != 0, (b & 0x7F) + 1));
-                    }
-                    let mut off = 3 + npc;
-                    let mut entries = Vec::with_capacity(ne * npc);
-                    'outer: for _ in 0..ne {
-                        for &(signed, bits) in &depths {
-                            let nbytes = ((bits as usize) + 7) / 8;
-                            if off + nbytes > body.len() {
-                                break 'outer;
-                            }
-                            let mut v = 0u32;
-                            for k in 0..nbytes {
-                                v = (v << 8) | body[off + k] as u32;
-                            }
-                            off += nbytes;
-                            let val = if signed && bits < 32 && (v & (1u32 << (bits - 1))) != 0 {
-                                (v | (!0u32 << bits)) as i32
-                            } else {
-                                v as i32
-                            };
-                            entries.push(val);
+                        let bits = (b & 0x7F) + 1;
+                        if bits > 38 {
+                            valid = false;
+                            break;
                         }
+                        depths.push(((b & 0x80) != 0, bits));
                     }
-                    if entries.len() == ne * npc {
-                        meta.palette = Some(Jp2Palette { ne, npc, depths, entries });
+                    if valid {
+                        let mut off = 3 + npc;
+                        let mut entries = Vec::with_capacity(ne * npc);
+                        'outer: for _ in 0..ne {
+                            for &(signed, bits) in &depths {
+                                let nbytes = ((bits as usize) + 7) / 8;
+                                if off + nbytes > body.len() {
+                                    break 'outer;
+                                }
+                                let mut v = 0u64;
+                                for k in 0..nbytes {
+                                    v = (v << 8) | body[off + k] as u64;
+                                }
+                                off += nbytes;
+                                let mask = (1u64 << bits) - 1;
+                                let v = v & mask;
+                                let val = if signed && (v & (1u64 << (bits - 1))) != 0 {
+                                    (v | (!0u64 << bits)) as i64
+                                } else {
+                                    v as i64
+                                };
+                                entries.push(val);
+                            }
+                        }
+                        if entries.len() == ne * npc {
+                            meta.palette = Some(Jp2Palette { ne, npc, depths, entries });
+                        }
                     }
                 }
             }
@@ -331,25 +370,52 @@ struct CodingParams {
     prog_order: u8,
     num_layers: u16,
     mct: u8,
-    comp_coding: Vec<CompCoding>,
-    comp_quant: Vec<CompQuant>,
-    roi_shift: Vec<u8>,
+    default_coding: Arc<CompCoding>,
+    comp_coding: HashMap<usize, Arc<CompCoding>>,
+    default_quant: Arc<CompQuant>,
+    comp_quant: HashMap<usize, Arc<CompQuant>>,
+    roi_shift: HashMap<usize, u8>,
     pocs: Vec<PocEntry>,
 }
 
 impl CodingParams {
-    fn new(ncomp: usize) -> Self {
+    fn new() -> Self {
         CodingParams {
             use_sop: false,
             use_eph: false,
             prog_order: 0,
             num_layers: 1,
             mct: 0,
-            comp_coding: vec![CompCoding::default(); ncomp],
-            comp_quant: vec![CompQuant::default(); ncomp],
-            roi_shift: vec![0; ncomp],
+            default_coding: Arc::new(CompCoding::default()),
+            comp_coding: HashMap::new(),
+            default_quant: Arc::new(CompQuant::default()),
+            comp_quant: HashMap::new(),
+            roi_shift: HashMap::new(),
             pocs: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn coding(&self, c: usize) -> &CompCoding {
+        self.comp_coding.get(&c).unwrap_or(&self.default_coding)
+    }
+
+    #[inline]
+    fn quant(&self, c: usize) -> &CompQuant {
+        self.comp_quant.get(&c).unwrap_or(&self.default_quant)
+    }
+
+    #[inline]
+    fn roi(&self, c: usize) -> u8 {
+        self.roi_shift.get(&c).copied().unwrap_or(0)
+    }
+
+    fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<CodingParams>()
+            + self.comp_coding.len() * 64
+            + self.comp_quant.len() * 64
+            + self.roi_shift.len() * 16
+            + self.pocs.len() * std::mem::size_of::<PocEntry>()
     }
 }
 
@@ -374,6 +440,9 @@ fn parse_spcod(seg: &[u8], has_precincts: bool) -> Result<CompCoding, String> {
     Ok(CompCoding { decomp_levels: nl, cblk_w_exp, cblk_h_exp, cblk_style, transform, precinct_sizes })
 }
 
+/// Max subbands for max decomposition levels (NL <= 32 => 1 + 3*32 = 97).
+const MAX_QUANT_ENTRIES: usize = 97;
+
 fn parse_qcd(seg: &[u8]) -> Result<CompQuant, String> {
     if seg.is_empty() {
         return Err("empty QCD/QCC".into());
@@ -384,11 +453,28 @@ fn parse_qcd(seg: &[u8]) -> Result<CompQuant, String> {
     let mut entries = Vec::new();
     match quant_style {
         0 => {
+            let count = seg.len() - 1;
+            if count > MAX_QUANT_ENTRIES {
+                return Err("excessive QCD/QCC entries".into());
+            }
+            entries.reserve(count);
             for &b in &seg[1..] {
                 entries.push(QuantEntry { exp: b >> 3, mant: 0 });
             }
         }
-        1 | 2 => {
+        1 => {
+            if seg.len() < 3 || seg.len() > 3 {
+                return Err("invalid scalar-derived QCD/QCC length".into());
+            }
+            let v = u16_be(seg, 1);
+            entries.push(QuantEntry { exp: (v >> 11) as u8, mant: v & 0x07FF });
+        }
+        2 => {
+            let count = (seg.len() - 1) / 2;
+            if count > MAX_QUANT_ENTRIES {
+                return Err("excessive QCD/QCC entries".into());
+            }
+            entries.reserve(count);
             let mut o = 1usize;
             while o + 2 <= seg.len() {
                 let v = u16_be(seg, o);
@@ -401,7 +487,23 @@ fn parse_qcd(seg: &[u8]) -> Result<CompQuant, String> {
     Ok(CompQuant { quant_style, guard_bits, entries })
 }
 
-fn apply_header_marker(mk: u16, seg: &[u8], ncomp: usize, cp: &mut CodingParams, ppt_chunks: Option<&mut Vec<(u8, Vec<u8>)>>, ppm_chunks: Option<&mut Vec<(u8, Vec<u8>)>>) -> Result<(), String> {
+fn charge_meta(retained: &mut usize, bytes: usize, msg: &str) -> Result<(), String> {
+    *retained = retained.checked_add(bytes).ok_or_else(|| msg.to_string())?;
+    if *retained > MAX_DECODED_BYTES {
+        return Err(msg.to_string());
+    }
+    Ok(())
+}
+
+fn apply_header_marker(
+    mk: u16,
+    seg: &[u8],
+    ncomp: usize,
+    cp: &mut CodingParams,
+    ppt_chunks: Option<&mut Vec<(u8, Vec<u8>)>>,
+    ppm_chunks: Option<&mut Vec<(u8, Vec<u8>)>>,
+    retained_meta_bytes: &mut usize,
+) -> Result<(), String> {
     match mk {
         0xFF52 => {
             // COD
@@ -414,10 +516,9 @@ fn apply_header_marker(mk: u16, seg: &[u8], ncomp: usize, cp: &mut CodingParams,
             cp.prog_order = seg[1];
             cp.num_layers = u16_be(seg, 2).max(1);
             cp.mct = seg[4];
-            let cc = parse_spcod(&seg[5..], (scod & 0x01) != 0)?;
-            for slot in &mut cp.comp_coding {
-                *slot = cc.clone();
-            }
+            let cc = Arc::new(parse_spcod(&seg[5..], (scod & 0x01) != 0)?);
+            cp.default_coding = cc;
+            cp.comp_coding.clear();
         }
         0xFF53 => {
             // COC
@@ -433,17 +534,16 @@ fn apply_header_marker(mk: u16, seg: &[u8], ncomp: usize, cp: &mut CodingParams,
                 (u16_be(seg, 0) as usize, 2usize)
             };
             let scoc = seg[off];
-            let cc = parse_spcod(&seg[off + 1..], (scoc & 0x01) != 0)?;
-            if c < cp.comp_coding.len() {
-                cp.comp_coding[c] = cc;
+            let cc = Arc::new(parse_spcod(&seg[off + 1..], (scoc & 0x01) != 0)?);
+            if c < ncomp {
+                cp.comp_coding.insert(c, cc);
             }
         }
         0xFF5C => {
             // QCD
-            let q = parse_qcd(seg)?;
-            for slot in &mut cp.comp_quant {
-                *slot = q.clone();
-            }
+            let q = Arc::new(parse_qcd(seg)?);
+            cp.default_quant = q;
+            cp.comp_quant.clear();
         }
         0xFF5D => {
             // QCC
@@ -458,9 +558,9 @@ fn apply_header_marker(mk: u16, seg: &[u8], ncomp: usize, cp: &mut CodingParams,
                 }
                 (u16_be(seg, 0) as usize, 2usize)
             };
-            let q = parse_qcd(&seg[off..])?;
-            if c < cp.comp_quant.len() {
-                cp.comp_quant[c] = q;
+            let q = Arc::new(parse_qcd(&seg[off..])?);
+            if c < ncomp {
+                cp.comp_quant.insert(c, q);
             }
         }
         0xFF5E => {
@@ -478,14 +578,17 @@ fn apply_header_marker(mk: u16, seg: &[u8], ncomp: usize, cp: &mut CodingParams,
             };
             let srgn = seg[off];
             let shift = seg[off + 1];
-            if srgn == 0 && c < cp.roi_shift.len() {
-                cp.roi_shift[c] = shift;
+            if srgn == 0 && c < ncomp {
+                cp.roi_shift.insert(c, shift);
             }
         }
         0xFF5F => {
             // POC
             let c_bytes = if ncomp < 257 { 1 } else { 2 };
             let step = 1 + c_bytes + 2 + 1 + c_bytes + 1;
+            let n_entries = seg.len() / step;
+            let poc_bytes = n_entries.checked_mul(std::mem::size_of::<PocEntry>()).ok_or_else(|| "J2K POC metadata overflow".to_string())?;
+            charge_meta(retained_meta_bytes, poc_bytes, "J2K POC metadata exceeds decode memory budget")?;
             let mut o = 0usize;
             while o + step <= seg.len() {
                 let r_start = seg[o];
@@ -507,6 +610,10 @@ fn apply_header_marker(mk: u16, seg: &[u8], ncomp: usize, cp: &mut CodingParams,
             // PPM
             if let Some(chunks) = ppm_chunks {
                 if !seg.is_empty() {
+                    let bytes = std::mem::size_of::<(u8, Vec<u8>)>()
+                        .checked_add(seg.len() - 1)
+                        .ok_or_else(|| "J2K PPM metadata overflow".to_string())?;
+                    charge_meta(retained_meta_bytes, bytes, "J2K PPM metadata exceeds decode memory budget")?;
                     chunks.push((seg[0], seg[1..].to_vec()));
                 }
             }
@@ -515,6 +622,10 @@ fn apply_header_marker(mk: u16, seg: &[u8], ncomp: usize, cp: &mut CodingParams,
             // PPT
             if let Some(chunks) = ppt_chunks {
                 if !seg.is_empty() {
+                    let bytes = std::mem::size_of::<(u8, Vec<u8>)>()
+                        .checked_add(seg.len() - 1)
+                        .ok_or_else(|| "J2K PPT metadata overflow".to_string())?;
+                    charge_meta(retained_meta_bytes, bytes, "J2K PPT metadata exceeds decode memory budget")?;
                     chunks.push((seg[0], seg[1..].to_vec()));
                 }
             }
@@ -1032,11 +1143,11 @@ fn sc_context(flags: &[u8], stride: usize, x: usize, y: usize, vsc: bool) -> (us
 /// - `flags[(y + 1) * (w + 2) + (x + 1)]`: contains `FLAG_SIG`, `FLAG_SIGN`, `FLAG_VISITED`.
 /// - `last_pass_kind`: `0` = cleanup, `1` = sigprop, `2` = magref.
 /// - `end_bp`: lowest bit-plane index decoded.
-fn decode_codeblock(cb: &CodeBlock, band: BandType, mb: u32, cblk_style: u8) -> (Vec<u32>, Vec<u8>, u8, u32) {
+fn decode_codeblock(cb: &CodeBlock, band: BandType, mb: u32, cblk_style: u8) -> (Vec<u64>, Vec<u8>, u8, u32) {
     let w = cb.w;
     let h = cb.h;
     let stride = w + 2;
-    let mut mags = vec![0u32; w * h];
+    let mut mags = vec![0u64; w * h];
     let mut flags = vec![0u8; stride * (h + 2)];
     if cb.total_passes == 0 || cb.segs.is_empty() || cb.zbp >= mb {
         return (mags, flags, 0, 0);
@@ -1062,7 +1173,7 @@ fn decode_codeblock(cb: &CodeBlock, band: BandType, mb: u32, cblk_style: u8) -> 
                 if bp < 0 {
                     break;
                 }
-                let bit_val = 1u32 << (bp as u32);
+                let bit_val = 1u64.checked_shl(bp as u32).unwrap_or(0);
                 last_pass_kind = pass_kind;
                 end_bp = bp as u32;
                 match pass_kind {
@@ -1130,7 +1241,7 @@ fn decode_codeblock(cb: &CodeBlock, band: BandType, mb: u32, cblk_style: u8) -> 
                 if bp < 0 {
                     break;
                 }
-                let bit_val = 1u32 << (bp as u32);
+                let bit_val = 1u64.checked_shl(bp as u32).unwrap_or(0);
                 last_pass_kind = pass_kind;
                 end_bp = bp as u32;
                 match pass_kind {
@@ -1510,12 +1621,49 @@ struct TileComp {
     resolutions: Vec<Resolution>,
 }
 
-fn build_tile_comp(tx0: i64, ty0: i64, tx1: i64, ty1: i64, cs: &CompSiz, cc: &CompCoding) -> TileComp {
+const MAX_TILE_CBLKS: usize = 1 << 18;
+const MAX_TILE_PRECINCTS: usize = 1 << 18;
+const MAX_TILE_STRUCT_BYTES: usize = 32 << 20;
+const MAX_CBLK_PASSES: u32 = 256;
+
+fn charge_budget(budget: &mut usize, bytes: usize, msg: &str) -> Result<(), String> {
+    *budget = budget.checked_sub(bytes).ok_or_else(|| msg.to_string())?;
+    Ok(())
+}
+
+fn tag_tree_bytes(w: usize, h: usize) -> Option<usize> {
+    let (mut cw, mut ch) = (w.max(1), h.max(1));
+    let mut total = 0usize;
+    loop {
+        let nodes = cw.checked_mul(ch)?.checked_mul(std::mem::size_of::<TagNode>())?;
+        total = total.checked_add(std::mem::size_of::<(usize, usize, Vec<TagNode>)>())?.checked_add(nodes)?;
+        if cw == 1 && ch == 1 {
+            break;
+        }
+        cw = (cw + 1) / 2;
+        ch = (ch + 1) / 2;
+    }
+    Some(total)
+}
+
+fn build_tile_comp(
+    tx0: i64,
+    ty0: i64,
+    tx1: i64,
+    ty1: i64,
+    cs: &CompSiz,
+    cc: &CompCoding,
+    cblk_budget: &mut usize,
+    prec_budget: &mut usize,
+    struct_budget: &mut usize,
+) -> Result<TileComp, String> {
     let tcx0 = ceil_div(tx0, cs.dx as i64);
     let tcy0 = ceil_div(ty0, cs.dy as i64);
     let tcx1 = ceil_div(tx1, cs.dx as i64);
     let tcy1 = ceil_div(ty1, cs.dy as i64);
     let nl = cc.decomp_levels as usize;
+    let res_bytes = (nl + 1).checked_mul(std::mem::size_of::<Resolution>()).ok_or_else(|| "J2K resolution budget overflow".to_string())?;
+    charge_budget(struct_budget, res_bytes, "J2K tile structural metadata exceeds budget")?;
     let mut resolutions = Vec::with_capacity(nl + 1);
 
     for r in 0..=nl {
@@ -1533,6 +1681,7 @@ fn build_tile_comp(tx0: i64, ty0: i64, tx1: i64, ty1: i64, cs: &CompSiz, cc: &Co
         } else {
             (0, 0)
         };
+        let nprec = num_px.checked_mul(num_py).ok_or_else(|| "J2K precinct count overflow".to_string())?;
 
         let band_specs: &[(BandType, i64, i64)] = if r == 0 {
             &[(BandType::Ll, 0, 0)]
@@ -1540,6 +1689,8 @@ fn build_tile_comp(tx0: i64, ty0: i64, tx1: i64, ty1: i64, cs: &CompSiz, cc: &Co
             &[(BandType::Hl, 1, 0), (BandType::Lh, 0, 1), (BandType::Hh, 1, 1)]
         };
 
+        let sb_bytes = band_specs.len().checked_mul(std::mem::size_of::<Subband>()).ok_or_else(|| "J2K subband budget overflow".to_string())?;
+        charge_budget(struct_budget, sb_bytes, "J2K tile structural metadata exceeds budget")?;
         let mut subbands = Vec::with_capacity(band_specs.len());
         let nb = if r == 0 { nl } else { nl - r + 1 };
         let b_denom = 1i64 << nb;
@@ -1572,7 +1723,15 @@ fn build_tile_comp(tx0: i64, ty0: i64, tx1: i64, ty1: i64, cs: &CompSiz, cc: &Co
             };
             let cb_nx = (cbx1 - cbx0).max(0) as usize;
             let cb_ny = (cby1 - cby0).max(0) as usize;
-            let mut cblks = Vec::with_capacity(cb_nx * cb_ny);
+            let ncblks = cb_nx.checked_mul(cb_ny).ok_or_else(|| "J2K code-block count overflow".to_string())?;
+            *cblk_budget = cblk_budget.checked_sub(ncblks).ok_or_else(|| "J2K tile code-block budget exceeded".to_string())?;
+            *prec_budget = prec_budget.checked_sub(nprec).ok_or_else(|| "J2K tile precinct budget exceeded".to_string())?;
+            let cblk_bytes = ncblks.checked_mul(std::mem::size_of::<CodeBlock>()).ok_or_else(|| "J2K code-block budget overflow".to_string())?;
+            let prec_bytes = nprec.checked_mul(std::mem::size_of::<PrecinctBand>()).ok_or_else(|| "J2K precinct budget overflow".to_string())?;
+            charge_budget(struct_budget, cblk_bytes, "J2K tile structural metadata exceeds budget")?;
+            charge_budget(struct_budget, prec_bytes, "J2K tile structural metadata exceeds budget")?;
+
+            let mut cblks = Vec::with_capacity(ncblks);
             for cy in cby0..cby1 {
                 let sy0 = (cy * cb_h_nom).max(tby0);
                 let sy1 = ((cy + 1) * cb_h_nom).min(tby1);
@@ -1583,7 +1742,7 @@ fn build_tile_comp(tx0: i64, ty0: i64, tx1: i64, ty1: i64, cs: &CompSiz, cc: &Co
                 }
             }
 
-            let mut precincts = Vec::with_capacity(num_px * num_py);
+            let mut precincts = Vec::with_capacity(nprec);
             let prx_base = floor_div(trx0, 1i64 << ppx);
             let pry_base = floor_div(try0, 1i64 << ppy);
             for py in 0..num_py {
@@ -1605,6 +1764,8 @@ fn build_tile_comp(tx0: i64, ty0: i64, tx1: i64, ty1: i64, cs: &CompSiz, cc: &Co
                         let pcby1 = (ceil_div(iy1, cb_h_nom) - cby0).clamp(0, cb_ny as i64) as usize;
                         let pw = pcbx1.saturating_sub(pcbx0);
                         let ph = pcby1.saturating_sub(pcby0);
+                        let tt_bytes = tag_tree_bytes(pw, ph).and_then(|b| b.checked_mul(2)).ok_or_else(|| "J2K tag tree budget overflow".to_string())?;
+                        charge_budget(struct_budget, tt_bytes, "J2K tile structural metadata exceeds budget")?;
                         precincts.push(PrecinctBand {
                             cb_x0: pcbx0,
                             cb_y0: pcby0,
@@ -1614,6 +1775,8 @@ fn build_tile_comp(tx0: i64, ty0: i64, tx1: i64, ty1: i64, cs: &CompSiz, cc: &Co
                             zbp_tree: TagTree::new(pw, ph),
                         });
                     } else {
+                        let tt_bytes = tag_tree_bytes(1, 1).and_then(|b| b.checked_mul(2)).ok_or_else(|| "J2K tag tree budget overflow".to_string())?;
+                        charge_budget(struct_budget, tt_bytes, "J2K tile structural metadata exceeds budget")?;
                         precincts.push(PrecinctBand { cb_x0: 0, cb_y0: 0, cb_w: 0, cb_h: 0, inc_tree: TagTree::new(1, 1), zbp_tree: TagTree::new(1, 1) });
                     }
                 }
@@ -1625,7 +1788,7 @@ fn build_tile_comp(tx0: i64, ty0: i64, tx1: i64, ty1: i64, cs: &CompSiz, cc: &Co
         resolutions.push(Resolution { trx0, try0, ppx, ppy, num_px, num_py, subbands });
     }
 
-    TileComp { tcx0, tcy0, tcx1, tcy1, resolutions }
+    Ok(TileComp { tcx0, tcy0, tcx1, tcy1, resolutions })
 }
 
 /// Splits `new_passes` starting at `first_pass` into terminated segment chunks according to `cblk_style`.
@@ -1668,7 +1831,8 @@ fn decode_packet(
     body_data: &[u8],
     body_pos: &mut usize,
     separate_hdr: bool,
-) -> bool {
+    seg_budget: &mut usize,
+) -> Result<bool, String> {
     if !separate_hdr {
         // Optional SOP marker (`0xFF91 0x0004 Nsop`).
         if cp.use_sop && *body_pos + 6 <= body_data.len() && body_data[*body_pos] == 0xFF && body_data[*body_pos + 1] == 0x91 {
@@ -1677,18 +1841,18 @@ fn decode_packet(
         *hdr_pos = *body_pos;
     }
     if *hdr_pos >= hdr_data.len() {
-        return false;
+        return Ok(false);
     }
 
-    let cblk_style = cp.comp_coding[c].cblk_style;
+    let cblk_style = cp.coding(c).cblk_style;
     let res = &mut tcomps[c].resolutions[r];
     if p_idx >= res.num_px * res.num_py {
-        return true;
+        return Ok(true);
     }
 
     let mut pr = PktBitReader::new(hdr_data, *hdr_pos);
     let Some(non_empty) = pr.read_bit() else {
-        return false;
+        return Ok(false);
     };
     if non_empty == 0 {
         pr.byte_align();
@@ -1699,11 +1863,12 @@ fn decode_packet(
         if !separate_hdr {
             *body_pos = *hdr_pos;
         }
-        return true;
+        return Ok(true);
     }
 
-    // Collect (subband_idx, cblk_idx, seg_specs: Vec<(passes, raw, byte_len)>)
-    let mut contributions: Vec<(usize, usize, Vec<(u32, bool, usize)>)> = Vec::new();
+    // Collect (subband_idx, cblk_idx, first_pass, seg_specs: Vec<(passes, raw, byte_len)>)
+    let mut contributions: Vec<(usize, usize, u32, Vec<(u32, bool, usize)>)> = Vec::new();
+    let mut pkt_tmp_budget = MAX_TILE_STRUCT_BYTES;
 
     for (sb_i, sb) in res.subbands.iter_mut().enumerate() {
         let pb = &mut sb.precincts[p_idx];
@@ -1713,12 +1878,12 @@ fn decode_packet(
                 let cb = &mut sb.cblks[cb_idx];
                 let included_now = if !cb.included {
                     let Some((val, known)) = pb.inc_tree.decode(px, py, layer + 1, &mut pr) else {
-                        return false;
+                        return Ok(false);
                     };
                     if known && val <= layer {
                         cb.included = true;
                         let Some((zbp, _)) = pb.zbp_tree.decode(px, py, u32::MAX, &mut pr) else {
-                            return false;
+                            return Ok(false);
                         };
                         cb.zbp = zbp;
                         true
@@ -1728,7 +1893,7 @@ fn decode_packet(
                 } else {
                     match pr.read_bit() {
                         Some(b) => b != 0,
-                        None => return false,
+                        None => return Ok(false),
                     }
                 };
 
@@ -1736,27 +1901,38 @@ fn decode_packet(
                     continue;
                 }
                 let Some(new_passes) = read_num_passes(&mut pr) else {
-                    return false;
+                    return Ok(false);
                 };
                 while let Some(b) = pr.read_bit() {
                     if b == 1 {
-                        cb.lblock += 1;
+                        cb.lblock = cb.lblock.checked_add(1).ok_or_else(|| "J2K Lblock overflow".to_string())?;
+                        if cb.lblock > 32 {
+                            return Err("J2K Lblock exceeds limit".into());
+                        }
                     } else {
                         break;
                     }
                 }
 
-                let seg_plan = plan_segments(cb.total_passes, new_passes, cblk_style);
+                let first_pass = cb.total_passes;
+                if first_pass.checked_add(new_passes).map_or(true, |tot| tot > MAX_CBLK_PASSES) {
+                    return Err("J2K code-block pass count exceeds limit".into());
+                }
+                let seg_plan = plan_segments(first_pass, new_passes, cblk_style);
+                let tmp_bytes = std::mem::size_of::<(usize, usize, u32, Vec<(u32, bool, usize)>)>()
+                    .checked_add(seg_plan.len().saturating_mul(std::mem::size_of::<(u32, bool, usize)>()))
+                    .ok_or_else(|| "J2K packet metadata overflow".to_string())?;
+                charge_budget(&mut pkt_tmp_budget, tmp_bytes, "J2K packet header exceeds metadata budget")?;
                 let mut seg_lens = Vec::with_capacity(seg_plan.len());
                 for (sp, is_raw) in seg_plan {
                     let nbits = cb.lblock + floor_log2(sp);
                     let Some(slen) = pr.read_bits(nbits) else {
-                        return false;
+                        return Ok(false);
                     };
                     seg_lens.push((sp, is_raw, slen as usize));
                 }
                 cb.total_passes += new_passes;
-                contributions.push((sb_i, cb_idx, seg_lens));
+                contributions.push((sb_i, cb_idx, first_pass, seg_lens));
             }
         }
     }
@@ -1770,36 +1946,36 @@ fn decode_packet(
         *body_pos = *hdr_pos;
     }
 
-    // Read packet body bytes into code-block segments.
+    // Read packet body bytes into code-block segments, charging descriptors and payloads against `seg_budget`.
     let termall = (cblk_style & 0x04) != 0;
     let bypass = (cblk_style & 0x01) != 0;
-    for (sb_i, cb_idx, seg_lens) in contributions {
+    for (sb_i, cb_idx, first_pass, seg_lens) in contributions {
         let cb = &mut res.subbands[sb_i].cblks[cb_idx];
+        let mut pass_cursor = first_pass;
         for (sp, is_raw, slen) in seg_lens {
-            let end = (*body_pos + slen).min(body_data.len());
+            let end = body_pos.saturating_add(slen).min(body_data.len());
             let slice = &body_data[*body_pos..end];
             *body_pos = end;
             // Append to existing segment if continuous (no TERMALL and same coding mode without new boundary).
-            let can_append = !termall && !bypass && !cb.segs.is_empty();
+            let starts_new = pass_cursor == 10 || (pass_cursor > 10 && ((pass_cursor - 10) % 3 == 0 || (pass_cursor - 10) % 3 == 2));
+            let can_append = !termall && !cb.segs.is_empty() && (!bypass || (cb.segs.last().unwrap().raw == is_raw && !starts_new));
             if can_append {
-                let last = cb.segs.last_mut().unwrap();
-                last.passes += sp;
-                last.data.extend_from_slice(slice);
-            } else if !termall && bypass && !cb.segs.is_empty() && cb.segs.last().unwrap().raw == is_raw && {
-                // Only merge if we haven't crossed a bypass/MQ boundary.
-                let prev_total = cb.total_passes - sp;
-                !(prev_total == 10 || (prev_total > 10 && ((prev_total - 10) % 3 == 0 || (prev_total - 10) % 3 == 2)))
-            } {
+                charge_budget(seg_budget, slice.len(), "J2K code-block segments exceed decode memory budget")?;
                 let last = cb.segs.last_mut().unwrap();
                 last.passes += sp;
                 last.data.extend_from_slice(slice);
             } else {
+                let bytes = std::mem::size_of::<CodeBlockSeg>()
+                    .checked_add(slice.len())
+                    .ok_or_else(|| "J2K code-block segment budget overflow".to_string())?;
+                charge_budget(seg_budget, bytes, "J2K code-block segments exceed decode memory budget")?;
                 cb.segs.push(CodeBlockSeg { passes: sp, raw: is_raw, data: slice.to_vec() });
             }
+            pass_cursor += sp;
         }
     }
 
-    true
+    Ok(true)
 }
 
 fn decode_tile_packets(
@@ -1812,7 +1988,7 @@ fn decode_tile_packets(
     ty1: i64,
     packed_hdrs: Option<&[u8]>,
     body_data: &[u8],
-) {
+) -> Result<(), String> {
     let ncomp = tcomps.len();
     let max_res = tcomps.iter().map(|tc| tc.resolutions.len()).max().unwrap_or(1);
     let max_layers = cp.num_layers as usize;
@@ -1834,6 +2010,7 @@ fn decode_tile_packets(
     };
     let mut hdr_pos = 0usize;
     let mut body_pos = 0usize;
+    let mut seg_budget = MAX_DECODED_BYTES;
 
     let pocs: Vec<PocEntry> = if cp.pocs.is_empty() {
         vec![PocEntry {
@@ -1855,18 +2032,18 @@ fn decode_tile_packets(
         let c1 = (poc.c_end as usize).min(ncomp);
         let l_end = (poc.l_end as usize).min(max_layers);
 
-        let mut emit = |c: usize, r: usize, p_idx: usize, l: usize, tcomps: &mut [TileComp]| -> bool {
+        let mut emit = |c: usize, r: usize, p_idx: usize, l: usize, tcomps: &mut [TileComp]| -> Result<bool, String> {
             if c >= ncomp || r >= tcomps[c].resolutions.len() {
-                return true;
+                return Ok(true);
             }
             if p_idx >= seen[c][r].len() {
-                return true;
+                return Ok(true);
             }
             if seen[c][r][p_idx] > l as u32 {
-                return true;
+                return Ok(true);
             }
             seen[c][r][p_idx] = (l + 1) as u32;
-            decode_packet(tcomps, cp, c, r, p_idx, l as u32, hdr_data, &mut hdr_pos, body_data, &mut body_pos, separate_hdr)
+            decode_packet(tcomps, cp, c, r, p_idx, l as u32, hdr_data, &mut hdr_pos, body_data, &mut body_pos, separate_hdr, &mut seg_budget)
         };
 
         match poc.prog_order {
@@ -1880,7 +2057,7 @@ fn decode_tile_packets(
                             }
                             let np = tcomps[c].resolutions[r].num_px * tcomps[c].resolutions[r].num_py;
                             for p_idx in 0..np {
-                                if !emit(c, r, p_idx, l, tcomps) {
+                                if !emit(c, r, p_idx, l, tcomps)? {
                                     break 'lrcp;
                                 }
                             }
@@ -1898,7 +2075,7 @@ fn decode_tile_packets(
                             }
                             let np = tcomps[c].resolutions[r].num_px * tcomps[c].resolutions[r].num_py;
                             for p_idx in 0..np {
-                                if !emit(c, r, p_idx, l, tcomps) {
+                                if !emit(c, r, p_idx, l, tcomps)? {
                                     break 'rlcp;
                                 }
                             }
@@ -1913,7 +2090,7 @@ fn decode_tile_packets(
                     let mut step_y = i64::MAX;
                     for c in c0..c1 {
                         if r < tcomps[c].resolutions.len() {
-                            let nl = cp.comp_coding[c].decomp_levels as u32;
+                            let nl = cp.coding(c).decomp_levels as u32;
                             let res = &tcomps[c].resolutions[r];
                             let sx = (siz.comps[c].dx as i64) << (res.ppx as u32 + nl - r as u32).min(30);
                             let sy = (siz.comps[c].dy as i64) << (res.ppy as u32 + nl - r as u32).min(30);
@@ -1932,7 +2109,7 @@ fn decode_tile_packets(
                                 if r >= tcomps[c].resolutions.len() {
                                     continue;
                                 }
-                                let nl = cp.comp_coding[c].decomp_levels as u32;
+                                let nl = cp.coding(c).decomp_levels as u32;
                                 let res = &tcomps[c].resolutions[r];
                                 if res.num_px == 0 || res.num_py == 0 {
                                     continue;
@@ -1947,7 +2124,7 @@ fn decode_tile_packets(
                                     if px < res.num_px && py < res.num_py {
                                         let p_idx = py * res.num_px + px;
                                         for l in 0..l_end {
-                                            if !emit(c, r, p_idx, l, tcomps) {
+                                            if !emit(c, r, p_idx, l, tcomps)? {
                                                 break 'rpcl;
                                             }
                                         }
@@ -1965,7 +2142,7 @@ fn decode_tile_packets(
                 let mut step_x = i64::MAX;
                 let mut step_y = i64::MAX;
                 for c in c0..c1 {
-                    let nl = cp.comp_coding[c].decomp_levels as u32;
+                    let nl = cp.coding(c).decomp_levels as u32;
                     for r in r0..r1.min(tcomps[c].resolutions.len()) {
                         let res = &tcomps[c].resolutions[r];
                         let sx = (siz.comps[c].dx as i64) << (res.ppx as u32 + nl - r as u32).min(30);
@@ -1980,7 +2157,7 @@ fn decode_tile_packets(
                         let mut x = tx0;
                         while x < tx1 {
                             for c in c0..c1 {
-                                let nl = cp.comp_coding[c].decomp_levels as u32;
+                                let nl = cp.coding(c).decomp_levels as u32;
                                 for r in r0..r1.min(tcomps[c].resolutions.len()) {
                                     let res = &tcomps[c].resolutions[r];
                                     if res.num_px == 0 || res.num_py == 0 {
@@ -1996,7 +2173,7 @@ fn decode_tile_packets(
                                         if px < res.num_px && py < res.num_py {
                                             let p_idx = py * res.num_px + px;
                                             for l in 0..l_end {
-                                                if !emit(c, r, p_idx, l, tcomps) {
+                                                if !emit(c, r, p_idx, l, tcomps)? {
                                                     break 'pcrl;
                                                 }
                                             }
@@ -2013,7 +2190,7 @@ fn decode_tile_packets(
             _ => {
                 // CPRL (Annex B.12.1.5)
                 'cprl: for c in c0..c1 {
-                    let nl = cp.comp_coding[c].decomp_levels as u32;
+                    let nl = cp.coding(c).decomp_levels as u32;
                     let mut step_x = i64::MAX;
                     let mut step_y = i64::MAX;
                     for r in r0..r1.min(tcomps[c].resolutions.len()) {
@@ -2045,7 +2222,7 @@ fn decode_tile_packets(
                                     if px < res.num_px && py < res.num_py {
                                         let p_idx = py * res.num_px + px;
                                         for l in 0..l_end {
-                                            if !emit(c, r, p_idx, l, tcomps) {
+                                            if !emit(c, r, p_idx, l, tcomps)? {
                                                 break 'cprl;
                                             }
                                         }
@@ -2060,6 +2237,7 @@ fn decode_tile_packets(
             }
         }
     }
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------------------
@@ -2073,7 +2251,7 @@ enum TilePlane {
 
 fn decode_subband_53(sb: &Subband, mb: u32, cblk_style: u8, roi_shift: u8) -> Vec<i32> {
     let mut out = vec![0i32; sb.w * sb.h];
-    let roi_thresh = if roi_shift > 0 && roi_shift < 31 { 1u32 << roi_shift } else { 0 };
+    let roi_thresh = if roi_shift > 0 && roi_shift < 63 { 1u64 << roi_shift } else { 0 };
     for cb in &sb.cblks {
         if cb.total_passes == 0 || cb.w == 0 || cb.h == 0 {
             continue;
@@ -2091,7 +2269,8 @@ fn decode_subband_53(sb: &Subband, mb: u32, cblk_style: u8, roi_shift: u8) -> Ve
                     m >>= roi_shift;
                 }
                 let neg = (flags[(y + 1) * stride + (x + 1)] & FLAG_SIGN) != 0;
-                out[dst_row + x] = if neg { -(m as i32) } else { m as i32 };
+                let m_i32 = m.min(i32::MAX as u64) as i32;
+                out[dst_row + x] = if neg { -m_i32 } else { m_i32 };
             }
         }
     }
@@ -2100,14 +2279,14 @@ fn decode_subband_53(sb: &Subband, mb: u32, cblk_style: u8, roi_shift: u8) -> Ve
 
 fn decode_subband_97(sb: &Subband, mb: u32, delta: f64, cblk_style: u8, roi_shift: u8) -> Vec<f64> {
     let mut out = vec![0.0f64; sb.w * sb.h];
-    let roi_thresh = if roi_shift > 0 && roi_shift < 31 { 1u32 << roi_shift } else { 0 };
+    let roi_thresh = if roi_shift > 0 && roi_shift < 63 { 1u64 << roi_shift } else { 0 };
     for cb in &sb.cblks {
         if cb.total_passes == 0 || cb.w == 0 || cb.h == 0 {
             continue;
         }
         let (mags, flags, last_pass, end_bp) = decode_codeblock(cb, sb.band_type, mb, cblk_style);
         let stride = cb.w + 2;
-        let half_base = 0.5 * (1u64 << end_bp.min(30)) as f64;
+        let half_base = 0.5 * (1u64 << end_bp.min(62)) as f64;
         for y in 0..cb.h {
             let dst_row = (cb.y0 + y) * sb.w + cb.x0;
             for x in 0..cb.w {
@@ -2203,12 +2382,38 @@ fn reconstruct_component(tc: &TileComp, cs: &CompSiz, cc: &CompCoding, cq: &Comp
 // ------------------------------------------------------------------------------------------
 
 struct TileAccum {
-    cp: CodingParams,
+    /// `None` shares `main_cp` without cloning; populated only when a tile-part overrides markers.
+    cp: Option<CodingParams>,
     ppt_chunks: Vec<(u8, Vec<u8>)>,
+    ppm_hdrs: Vec<u8>,
     data: Vec<u8>,
 }
 
-fn decode_codestream(cs: &[u8]) -> Result<(usize, usize, Vec<Vec<u8>>, Vec<CompSiz>), String> {
+enum RawPlane {
+    U8(Vec<u8>),
+    /// Full-range rounded integer samples prior to DC-shift/clamping (for `pclr`/`cmap` components).
+    I32(Vec<i32>),
+}
+
+fn scale_sample_u8(clamped: u64, precision: u8) -> u8 {
+    let max_val = (1u64 << precision) - 1;
+    if precision == 8 {
+        clamped as u8
+    } else if precision > 8 {
+        (clamped >> (precision - 8)) as u8
+    } else {
+        ((clamped * 255 + (max_val / 2)) / max_val) as u8
+    }
+}
+
+fn raw_i32_to_u8(v: i32, precision: u8) -> u8 {
+    let max_val = (1i64 << precision) - 1;
+    let dc_shift = 1i64 << (precision - 1);
+    let clamped = (v as i64 + dc_shift).clamp(0, max_val) as u64;
+    scale_sample_u8(clamped, precision)
+}
+
+fn decode_codestream(cs: &[u8], raw_i32_comps: &[bool], index_comps: &[bool]) -> Result<(usize, usize, Vec<RawPlane>, Vec<CompSiz>), String> {
     if cs.len() < 4 || cs[0] != 0xFF || cs[1] != 0x4F {
         return Err("missing J2K SOC marker (0xFF4F)".into());
     }
@@ -2217,6 +2422,7 @@ fn decode_codestream(cs: &[u8]) -> Result<(usize, usize, Vec<Vec<u8>>, Vec<CompS
     let mut main_cp: Option<CodingParams> = None;
     let mut ppm_chunks: Vec<(u8, Vec<u8>)> = Vec::new();
     let mut tiles: Vec<Option<TileAccum>> = Vec::new();
+    let mut retained_meta_bytes = 0usize;
 
     // Parse main header markers until first SOT (0xFF90).
     while p + 2 <= cs.len() {
@@ -2265,23 +2471,74 @@ fn decode_codestream(cs: &[u8]) -> Result<(usize, usize, Vec<Vec<u8>>, Vec<CompS
             if xsiz <= xosiz || ysiz <= yosiz {
                 return Err("empty J2K image dimensions".into());
             }
+            // Validate aggregate image plane budget immediately in SIZ before allocating tiles or parsing SOTs.
+            let img_w = (xsiz - xosiz) as usize;
+            let img_h = (ysiz - yosiz) as usize;
+            if img_w == 0 || img_h == 0 || img_w > (1 << 16) || img_h > (1 << 16) {
+                return Err(format!("invalid J2K dimensions {img_w}x{img_h}"));
+            }
+            let npix = img_w.checked_mul(img_h).ok_or_else(|| "J2K image dimensions overflow".to_string())?;
+            let mut total_plane_bytes = 0usize;
+            for c in 0..csiz {
+                let bpp = if raw_i32_comps.get(c).copied().unwrap_or(false) { 4usize } else { 1usize };
+                let bytes = npix.checked_mul(bpp).ok_or_else(|| "J2K plane size overflow".to_string())?;
+                total_plane_bytes = total_plane_bytes.checked_add(bytes).ok_or_else(|| "J2K decode budget overflow".to_string())?;
+                if total_plane_bytes > MAX_DECODED_BYTES {
+                    return Err("J2K image exceeds decode memory budget".into());
+                }
+            }
             let num_tx = ceil_div(xsiz as i64 - xtosiz as i64, xtsiz as i64).max(1) as u32;
             let num_ty = ceil_div(ysiz as i64 - ytosiz as i64, ytsiz as i64).max(1) as u32;
             let ntiles = (num_tx as usize).saturating_mul(num_ty as usize);
             if ntiles > 65536 {
                 return Err("too many J2K tiles".into());
             }
+            let tiles_bytes = ntiles.checked_mul(std::mem::size_of::<Option<TileAccum>>()).ok_or_else(|| "J2K tile table overflow".to_string())?;
+            charge_meta(&mut retained_meta_bytes, tiles_bytes, "J2K tile table exceeds decode memory budget")?;
             tiles = (0..ntiles).map(|_| None).collect();
-            main_cp = Some(CodingParams::new(csiz));
+            main_cp = Some(CodingParams::new());
             siz = Some(Siz { xsiz, ysiz, xosiz, yosiz, xtsiz, ytsiz, xtosiz, ytosiz, comps, num_tx });
         } else if let (Some(sz), Some(cp)) = (&siz, &mut main_cp) {
-            apply_header_marker(mk, seg, sz.comps.len(), cp, None, Some(&mut ppm_chunks))?;
+            apply_header_marker(mk, seg, sz.comps.len(), cp, None, Some(&mut ppm_chunks), &mut retained_meta_bytes)?;
         }
     }
 
     let siz = siz.ok_or_else(|| "missing J2K SIZ marker".to_string())?;
     let main_cp = main_cp.ok_or_else(|| "missing J2K coding params".to_string())?;
     let ncomp = siz.comps.len();
+
+    // Reassemble PPM packed packet headers in tile-part SOT codestream order (ITU-T T.800 §A.7.4),
+    // charging all temporary and retained storage against `retained_meta_bytes` before allocating.
+    let mut ppm_entries: Vec<Vec<u8>> = Vec::new();
+    if !ppm_chunks.is_empty() {
+        ppm_chunks.sort_by_key(|(z, _)| *z);
+        let ppm_chunks_bytes: usize = ppm_chunks
+            .iter()
+            .map(|(_, c)| std::mem::size_of::<(u8, Vec<u8>)>().saturating_add(c.len()))
+            .sum();
+        let total_ppm_bytes: usize = ppm_chunks.iter().map(|(_, c)| c.len()).sum();
+        charge_meta(&mut retained_meta_bytes, total_ppm_bytes, "J2K PPM reassembly exceeds decode memory budget")?;
+        let mut all_ppm = Vec::with_capacity(total_ppm_bytes);
+        for (_, chunk) in ppm_chunks {
+            all_ppm.extend_from_slice(&chunk);
+        }
+        retained_meta_bytes = retained_meta_bytes.saturating_sub(ppm_chunks_bytes);
+        let mut o = 0usize;
+        while o + 4 <= all_ppm.len() {
+            let nppm = u32_be(&all_ppm, o) as usize;
+            o += 4;
+            let end = o.saturating_add(nppm).min(all_ppm.len());
+            let entry_bytes = std::mem::size_of::<Vec<u8>>()
+                .checked_add(end - o)
+                .ok_or_else(|| "J2K PPM entry overflow".to_string())?;
+            charge_meta(&mut retained_meta_bytes, entry_bytes, "J2K PPM entries exceed decode memory budget")?;
+            ppm_entries.push(all_ppm[o..end].to_vec());
+            o = end;
+        }
+        drop(all_ppm);
+        retained_meta_bytes = retained_meta_bytes.saturating_sub(total_ppm_bytes);
+    }
+    let mut ppm_idx = 0usize;
 
     // Parse all tile-parts (SOT ... SOD ... data ...).
     while p + 2 <= cs.len() {
@@ -2298,9 +2555,12 @@ fn decode_codestream(cs: &[u8]) -> Result<(usize, usize, Vec<Vec<u8>>, Vec<CompS
             break;
         }
         let lsot = u16_be(cs, p + 2) as usize;
+        if lsot != 10 || sot_start + 2 + lsot > cs.len() {
+            return Err("invalid J2K SOT marker length".into());
+        }
         let isot = u16_be(cs, p + 4) as usize;
         let psot = u32_be(cs, p + 6) as usize;
-        p += 2 + lsot;
+        let hdr_start = sot_start + 2 + lsot;
 
         let tp_end = if psot == 0 {
             // Extends until EOC (0xFFD9) or end of stream.
@@ -2308,16 +2568,42 @@ fn decode_codestream(cs: &[u8]) -> Result<(usize, usize, Vec<Vec<u8>>, Vec<CompS
             if e >= 2 && cs[e - 2] == 0xFF && cs[e - 1] == 0xD9 {
                 e -= 2;
             }
+            if e < hdr_start {
+                return Err("truncated J2K tile-part".into());
+            }
             e
         } else {
-            (sot_start + psot).min(cs.len())
+            if psot < 2 + lsot {
+                return Err("invalid J2K tile-part length Psot".into());
+            }
+            let e = sot_start.checked_add(psot).ok_or_else(|| "J2K Psot overflow".to_string())?.min(cs.len());
+            if e < hdr_start {
+                return Err("truncated J2K tile-part".into());
+            }
+            e
         };
+        p = hdr_start;
+
+        let sot_ppm = ppm_entries.get_mut(ppm_idx).map(std::mem::take);
+        ppm_idx += 1;
 
         if isot >= tiles.len() {
+            if let Some(hdr) = sot_ppm {
+                retained_meta_bytes = retained_meta_bytes.saturating_sub(hdr.len());
+            }
             p = tp_end;
             continue;
         }
-        let accum = tiles[isot].get_or_insert_with(|| TileAccum { cp: main_cp.clone(), ppt_chunks: Vec::new(), data: Vec::new() });
+        let accum = tiles[isot].get_or_insert_with(|| TileAccum { cp: None, ppt_chunks: Vec::new(), ppm_hdrs: Vec::new(), data: Vec::new() });
+        if let Some(hdr) = sot_ppm {
+            if accum.ppm_hdrs.is_empty() {
+                accum.ppm_hdrs = hdr;
+            } else {
+                charge_meta(&mut retained_meta_bytes, hdr.len(), "J2K tile metadata exceeds decode memory budget")?;
+                accum.ppm_hdrs.extend_from_slice(&hdr);
+                retained_meta_bytes = retained_meta_bytes.saturating_sub(hdr.len());
+            }
+        }
 
         // Tile-part header markers until SOD (0xFF93).
         while p + 2 <= tp_end {
@@ -2331,48 +2617,56 @@ fn decode_codestream(cs: &[u8]) -> Result<(usize, usize, Vec<Vec<u8>>, Vec<CompS
             }
             let tlen = u16_be(cs, p) as usize;
             if tlen < 2 || p + tlen > tp_end {
-                break;
+                return Err("invalid J2K tile-part header marker length".into());
             }
             let seg = &cs[p + 2..p + tlen];
             p += tlen;
-            apply_header_marker(tmk, seg, ncomp, &mut accum.cp, Some(&mut accum.ppt_chunks), None)?;
+            if tmk == 0xFF61 {
+                if !seg.is_empty() {
+                    let bytes = std::mem::size_of::<(u8, Vec<u8>)>()
+                        .checked_add(seg.len() - 1)
+                        .ok_or_else(|| "J2K PPT metadata overflow".to_string())?;
+                    charge_meta(&mut retained_meta_bytes, bytes, "J2K PPT metadata exceeds decode memory budget")?;
+                    accum.ppt_chunks.push((seg[0], seg[1..].to_vec()));
+                }
+            } else if matches!(tmk, 0xFF52 | 0xFF53 | 0xFF5C | 0xFF5D | 0xFF5E | 0xFF5F) {
+                if accum.cp.is_none() {
+                    charge_meta(&mut retained_meta_bytes, main_cp.approx_bytes(), "J2K tile-header overrides exceed decode memory budget")?;
+                }
+                charge_meta(&mut retained_meta_bytes, seg.len(), "J2K tile-header overrides exceed decode memory budget")?;
+                let tcp = accum.cp.get_or_insert_with(|| main_cp.clone());
+                apply_header_marker(tmk, seg, ncomp, tcp, None, None, &mut retained_meta_bytes)?;
+            }
         }
 
         if p <= tp_end {
+            charge_meta(&mut retained_meta_bytes, tp_end - p, "J2K tile-part data exceeds decode memory budget")?;
             accum.data.extend_from_slice(&cs[p..tp_end]);
+        }
+        if tp_end <= sot_start {
+            return Err("J2K SOT did not advance".into());
         }
         p = tp_end;
     }
 
-    // Reassemble PPM packed packet headers per tile-part if present.
-    let mut ppm_per_tile: Vec<Vec<u8>> = Vec::new();
-    if !ppm_chunks.is_empty() {
-        ppm_chunks.sort_by_key(|(z, _)| *z);
-        let mut all_ppm = Vec::new();
-        for (_, chunk) in ppm_chunks {
-            all_ppm.extend_from_slice(&chunk);
-        }
-        let mut o = 0usize;
-        while o + 4 <= all_ppm.len() {
-            let nppm = u32_be(&all_ppm, o) as usize;
-            o += 4;
-            let end = (o + nppm).min(all_ppm.len());
-            ppm_per_tile.push(all_ppm[o..end].to_vec());
-            o = end;
-        }
-    }
-
     let img_w = (siz.xsiz - siz.xosiz) as usize;
     let img_h = (siz.ysiz - siz.yosiz) as usize;
-    if img_w == 0 || img_h == 0 || img_w > (1 << 16) || img_h > (1 << 16) {
-        return Err(format!("invalid J2K dimensions {img_w}x{img_h}"));
-    }
+    let npix = img_w * img_h;
 
-    // Allocate per-component output planes at full image dimensions (subsampled components upsampled on copy).
-    let mut comp_planes: Vec<Vec<u8>> = (0..ncomp).map(|_| vec![0u8; img_w * img_h]).collect();
+    // Allocate per-component output planes (keep full-range i32 for palette-mapped components).
+    let mut comp_planes: Vec<RawPlane> = (0..ncomp)
+        .map(|c| {
+            if raw_i32_comps.get(c).copied().unwrap_or(false) {
+                RawPlane::I32(vec![0i32; npix])
+            } else {
+                RawPlane::U8(vec![0u8; npix])
+            }
+        })
+        .collect();
 
     for (t_idx, slot) in tiles.into_iter().enumerate() {
         let Some(mut accum) = slot else { continue };
+        let cp = accum.cp.as_ref().unwrap_or(&main_cp);
         let tx = (t_idx as u32) % siz.num_tx;
         let ty = (t_idx as u32) / siz.num_tx;
         let tx0 = (siz.xtosiz as i64 + tx as i64 * siz.xtsiz as i64).max(siz.xosiz as i64);
@@ -2383,9 +2677,27 @@ fn decode_codestream(cs: &[u8]) -> Result<(usize, usize, Vec<Vec<u8>>, Vec<CompS
             continue;
         }
 
-        let mut tcomps: Vec<TileComp> = (0..ncomp)
-            .map(|c| build_tile_comp(tx0, ty0, tx1, ty1, &siz.comps[c], &accum.cp.comp_coding[c]))
-            .collect();
+        // Check tile working-buffer budget BEFORE constructing code-blocks, precincts, and tag trees.
+        let mut tile_work_bytes = 0usize;
+        for c in 0..ncomp {
+            let cw = (ceil_div(tx1, siz.comps[c].dx as i64) - ceil_div(tx0, siz.comps[c].dx as i64)).max(0) as usize;
+            let ch = (ceil_div(ty1, siz.comps[c].dy as i64) - ceil_div(ty0, siz.comps[c].dy as i64)).max(0) as usize;
+            let elem = if cp.coding(c).transform == 1 { 4usize } else { 8usize };
+            let bytes = cw.checked_mul(ch).and_then(|n| n.checked_mul(elem)).ok_or_else(|| "J2K tile size overflow".to_string())?;
+            tile_work_bytes = tile_work_bytes.checked_add(bytes).ok_or_else(|| "J2K tile budget overflow".to_string())?;
+            if tile_work_bytes > MAX_DECODED_BYTES {
+                return Err("J2K tile exceeds decode memory budget".into());
+            }
+        }
+        let mut cblk_budget = MAX_TILE_CBLKS;
+        let mut prec_budget = MAX_TILE_PRECINCTS;
+        let mut struct_budget = MAX_TILE_STRUCT_BYTES;
+        let tc_bytes = ncomp.checked_mul(std::mem::size_of::<TileComp>()).ok_or_else(|| "J2K tile-comp budget overflow".to_string())?;
+        charge_budget(&mut struct_budget, tc_bytes, "J2K tile structural metadata exceeds budget")?;
+        let mut tcomps: Vec<TileComp> = Vec::with_capacity(ncomp);
+        for c in 0..ncomp {
+            tcomps.push(build_tile_comp(tx0, ty0, tx1, ty1, &siz.comps[c], cp.coding(c), &mut cblk_budget, &mut prec_budget, &mut struct_budget)?);
+        }
 
         // Assemble PPT or PPM packed headers for this tile if present.
         let packed_hdr: Option<Vec<u8>> = if !accum.ppt_chunks.is_empty() {
@@ -2395,20 +2707,20 @@ fn decode_codestream(cs: &[u8]) -> Result<(usize, usize, Vec<Vec<u8>>, Vec<CompS
                 v.extend_from_slice(&chunk);
             }
             Some(v)
-        } else if t_idx < ppm_per_tile.len() {
-            Some(ppm_per_tile[t_idx].clone())
+        } else if !accum.ppm_hdrs.is_empty() {
+            Some(std::mem::take(&mut accum.ppm_hdrs))
         } else {
             None
         };
 
-        decode_tile_packets(&mut tcomps, &siz, &accum.cp, tx0, ty0, tx1, ty1, packed_hdr.as_deref(), &accum.data);
+        decode_tile_packets(&mut tcomps, &siz, cp, tx0, ty0, tx1, ty1, packed_hdr.as_deref(), &accum.data)?;
 
         let mut planes: Vec<TilePlane> = (0..ncomp)
-            .map(|c| reconstruct_component(&tcomps[c], &siz.comps[c], &accum.cp.comp_coding[c], &accum.cp.comp_quant[c], accum.cp.roi_shift[c]))
+            .map(|c| reconstruct_component(&tcomps[c], &siz.comps[c], cp.coding(c), cp.quant(c), cp.roi(c)))
             .collect();
 
         // Inverse MCT (RCT for 5/3, ICT for 9/7) on first 3 components if same dimensions.
-        if accum.cp.mct == 1 && ncomp >= 3 {
+        if cp.mct == 1 && ncomp >= 3 {
             let same_grid = (0..3).all(|c| {
                 tcomps[c].tcx0 == tcomps[0].tcx0
                     && tcomps[c].tcx1 == tcomps[0].tcx1
@@ -2454,69 +2766,51 @@ fn decode_codestream(cs: &[u8]) -> Result<(usize, usize, Vec<Vec<u8>>, Vec<CompS
                 continue;
             }
             let max_val = (1i64 << cs_c.precision) - 1;
-            let dc_shift = if cs_c.signed { 0i64 } else { 1i64 << (cs_c.precision - 1) };
+            let dc_shift = (1i64 << (cs_c.precision - 1)) as f64;
+            let preserve_idx = index_comps.get(c).copied().unwrap_or(false);
             let to_u8 = |v: f64| -> u8 {
-                let shifted = if cs_c.signed {
-                    (v + (1i64 << (cs_c.precision - 1)) as f64).round()
+                if preserve_idx {
+                    let s = if cs_c.signed { v } else { v + dc_shift };
+                    s.round().clamp(0.0, max_val.min(255) as f64) as u8
                 } else {
-                    (v + dc_shift as f64).round()
-                };
-                let clamped = shifted.clamp(0.0, max_val as f64) as u64;
-                if cs_c.precision == 8 {
-                    clamped as u8
-                } else if cs_c.precision > 8 {
-                    (clamped >> (cs_c.precision - 8)) as u8
-                } else {
-                    ((clamped * 255 + (max_val as u64 / 2)) / max_val as u64) as u8
+                    let clamped = (v + dc_shift).round().clamp(0.0, max_val as f64) as u64;
+                    scale_sample_u8(clamped, cs_c.precision)
                 }
             };
 
-            let dst = &mut comp_planes[c];
             let dx = cs_c.dx as i64;
             let dy = cs_c.dy as i64;
             let x_off = (tx0 - siz.xosiz as i64) as usize;
             let y_off = (ty0 - siz.yosiz as i64) as usize;
             let tw = (tx1 - tx0) as usize;
             let th = (ty1 - ty0) as usize;
+            let direct_copy = dx == 1 && dy == 1 && cw == tw && ch == th;
 
-            match &planes[c] {
-                TilePlane::Rev(src) => {
-                    if dx == 1 && dy == 1 && cw == tw && ch == th {
-                        for y in 0..th {
-                            let drow = &mut dst[(y_off + y) * img_w + x_off..(y_off + y) * img_w + x_off + tw];
-                            let srow = &src[y * cw..y * cw + tw];
-                            for (d, &s) in drow.iter_mut().zip(srow) {
-                                *d = to_u8(s as f64);
-                            }
-                        }
-                    } else {
-                        for y in 0..th {
-                            let sy = (floor_div(ty0 + y as i64, dy) - tc.tcy0).clamp(0, ch as i64 - 1) as usize;
-                            let drow = &mut dst[(y_off + y) * img_w + x_off..(y_off + y) * img_w + x_off + tw];
-                            for x in 0..tw {
-                                let sx = (floor_div(tx0 + x as i64, dx) - tc.tcx0).clamp(0, cw as i64 - 1) as usize;
-                                drow[x] = to_u8(src[sy * cw + sx] as f64);
-                            }
+            let sample_f64 = |sx: usize, sy: usize| -> f64 {
+                match &planes[c] {
+                    TilePlane::Rev(src) => src[sy * cw + sx] as f64,
+                    TilePlane::Irr(src) => src[sy * cw + sx],
+                }
+            };
+
+            match &mut comp_planes[c] {
+                RawPlane::U8(dst) => {
+                    for y in 0..th {
+                        let sy = if direct_copy { y } else { (floor_div(ty0 + y as i64, dy) - tc.tcy0).clamp(0, ch as i64 - 1) as usize };
+                        let drow = &mut dst[(y_off + y) * img_w + x_off..(y_off + y) * img_w + x_off + tw];
+                        for x in 0..tw {
+                            let sx = if direct_copy { x } else { (floor_div(tx0 + x as i64, dx) - tc.tcx0).clamp(0, cw as i64 - 1) as usize };
+                            drow[x] = to_u8(sample_f64(sx, sy));
                         }
                     }
                 }
-                TilePlane::Irr(src) => {
-                    if dx == 1 && dy == 1 && cw == tw && ch == th {
-                        for y in 0..th {
-                            let drow = &mut dst[(y_off + y) * img_w + x_off..(y_off + y) * img_w + x_off + tw];
-                            let srow = &src[y * cw..y * cw + tw];
-                            for (d, &s) in drow.iter_mut().zip(srow) {
-                                *d = to_u8(s);
-                            }
-                        }
-                    } else {
-                        for y in 0..th {
-                            let sy = (floor_div(ty0 + y as i64, dy) - tc.tcy0).clamp(0, ch as i64 - 1) as usize;
-                            let drow = &mut dst[(y_off + y) * img_w + x_off..(y_off + y) * img_w + x_off + tw];
-                            for x in 0..tw {
-                                let sx = (floor_div(tx0 + x as i64, dx) - tc.tcx0).clamp(0, cw as i64 - 1) as usize;
-                                drow[x] = to_u8(src[sy * cw + sx]);
-                            }
+                RawPlane::I32(dst) => {
+                    for y in 0..th {
+                        let sy = if direct_copy { y } else { (floor_div(ty0 + y as i64, dy) - tc.tcy0).clamp(0, ch as i64 - 1) as usize };
+                        let drow = &mut dst[(y_off + y) * img_w + x_off..(y_off + y) * img_w + x_off + tw];
+                        for x in 0..tw {
+                            let sx = if direct_copy { x } else { (floor_div(tx0 + x as i64, dx) - tc.tcx0).clamp(0, cw as i64 - 1) as usize };
+                            drow[x] = sample_f64(sx, sy).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32;
                         }
                     }
                 }
@@ -2529,7 +2823,7 @@ fn decode_codestream(cs: &[u8]) -> Result<(usize, usize, Vec<Vec<u8>>, Vec<CompS
 
 /// Decodes a JP2 container or raw J2K codestream into 8-bit interleaved colour samples
 /// plus optional alpha channel and color-space metadata.
-pub fn decode(data: &[u8]) -> Result<JpxImage, String> {
+pub fn decode(data: &[u8], opts: DecodeOptions) -> Result<JpxImage, String> {
     let (cs, meta) = if data.starts_with(&JP2_SIG) {
         parse_jp2(data)?
     } else if data.len() >= 2 && data[0] == 0xFF && data[1] == 0x4F {
@@ -2540,43 +2834,111 @@ pub fn decode(data: &[u8]) -> Result<JpxImage, String> {
         (&data[pos..], Jp2Meta::default())
     };
 
-    let (w, h, mut planes, _comps) = decode_codestream(cs)?;
-    let npix = w * h;
-
-    // Apply JP2 palette (`pclr` + `cmap`) if present.
-    if let Some(pal) = &meta.palette {
-        if !meta.cmap.is_empty() {
-            let mut mapped: Vec<Vec<u8>> = Vec::with_capacity(meta.cmap.len());
-            for &(cmp, mtyp, pcol) in &meta.cmap {
-                let src = planes.get(cmp as usize).ok_or_else(|| "cmap component out of range".to_string())?;
-                if mtyp == 0 {
-                    mapped.push(src.clone());
-                } else {
-                    let col = (pcol as usize).min(pal.npc.saturating_sub(1));
-                    let (signed, bits) = pal.depths[col];
-                    let max_v = ((1i64 << bits) - 1).max(1);
-                    let mut out = vec![0u8; npix];
-                    for i in 0..npix {
-                        let idx = (src[i] as usize).min(pal.ne.saturating_sub(1));
-                        let mut v = pal.entries[idx * pal.npc + col] as i64;
-                        if signed {
-                            v += 1i64 << (bits - 1);
-                        }
-                        let v = v.clamp(0, max_v);
-                        out[i] = if bits == 8 { v as u8 } else { ((v * 255 + max_v / 2) / max_v) as u8 };
-                    }
-                    mapped.push(out);
+    // Preserve full-range integer samples for components referenced through JP2 `pclr`/`cmap`
+    // (unless PDF `/Indexed` supplies the palette directly).
+    let apply_jp2_palette = !opts.indexed && meta.palette.is_some() && !meta.cmap.is_empty();
+    let mut raw_i32_comps = Vec::new();
+    if apply_jp2_palette {
+        for &(cmp, mtyp, _) in &meta.cmap {
+            if mtyp != 0 {
+                let ci = cmp as usize;
+                if raw_i32_comps.len() <= ci {
+                    raw_i32_comps.resize(ci + 1, false);
                 }
+                raw_i32_comps[ci] = true;
             }
-            planes = mapped;
         }
     }
 
-    // Apply `cdef` channel reordering & opacity extraction.
+    // In PDF `/Indexed` mode, preserve unscaled integer values ONLY for the index channel(s)
+    // so any opacity channel (`cdef` typ=1/2 or second component) still normalizes by its bit depth.
+    let mut index_comps = Vec::new();
+    if opts.indexed {
+        let mut saw_color = false;
+        for &(cn, typ, _) in &meta.cdef {
+            if typ == 0 {
+                let ci = cn as usize;
+                if index_comps.len() <= ci {
+                    index_comps.resize(ci + 1, false);
+                }
+                index_comps[ci] = true;
+                saw_color = true;
+            }
+        }
+        if !saw_color {
+            index_comps.push(true);
+        }
+    }
+
+    let (w, h, raw_planes, comps) = decode_codestream(cs, &raw_i32_comps, &index_comps)?;
+    let npix = w * h;
+
+    // Apply JP2 palette (`pclr` + `cmap`) on full-range samples, preserving exact range for direct channels too.
+    let mut planes: Vec<Vec<u8>> = if apply_jp2_palette {
+        let pal = meta.palette.as_ref().unwrap();
+        let mapped_bytes = npix.checked_mul(meta.cmap.len()).ok_or_else(|| "JP2 cmap size overflow".to_string())?;
+        if mapped_bytes > MAX_DECODED_BYTES {
+            return Err("JP2 palette expansion exceeds decode memory budget".into());
+        }
+        let mut mapped: Vec<Vec<u8>> = Vec::with_capacity(meta.cmap.len());
+        for &(cmp, mtyp, pcol) in &meta.cmap {
+            let ci = cmp as usize;
+            let src = raw_planes.get(ci).ok_or_else(|| "cmap component out of range".to_string())?;
+            if mtyp == 0 {
+                let direct = match src {
+                    RawPlane::U8(v) => v.clone(),
+                    RawPlane::I32(v) => v.iter().map(|&s| raw_i32_to_u8(s, comps[ci].precision)).collect(),
+                };
+                mapped.push(direct);
+            } else {
+                let col = pcol as usize;
+                if pal.ne == 0 || col >= pal.npc {
+                    return Err("invalid JP2 palette column reference".into());
+                }
+                let (signed, bits) = pal.depths[col];
+                let max_v = (1u64 << bits) - 1;
+                let idx_dc = if comps[ci].signed { 0i64 } else { 1i64 << (comps[ci].precision - 1) };
+                let max_idx = (pal.ne - 1) as i64;
+                let mut out = vec![0u8; npix];
+                for i in 0..npix {
+                    let idx = match src {
+                        RawPlane::I32(v) => (v[i] as i64 + idx_dc).clamp(0, max_idx) as usize,
+                        RawPlane::U8(v) => (v[i] as usize).min(max_idx as usize),
+                    };
+                    let mut v = pal.entries[idx * pal.npc + col];
+                    if signed {
+                        v += 1i64 << (bits - 1);
+                    }
+                    let u = v.clamp(0, max_v as i64) as u64;
+                    out[i] = if bits == 8 {
+                        u as u8
+                    } else if bits > 8 {
+                        (u >> (bits - 8)) as u8
+                    } else {
+                        ((u * 255 + max_v / 2) / max_v) as u8
+                    };
+                }
+                mapped.push(out);
+            }
+        }
+        mapped
+    } else {
+        raw_planes
+            .into_iter()
+            .enumerate()
+            .map(|(c, p)| match p {
+                RawPlane::U8(v) => v,
+                RawPlane::I32(v) => v.into_iter().map(|s| raw_i32_to_u8(s, comps[c].precision)).collect(),
+            })
+            .collect()
+    };
+
+    // Apply `cdef` channel reordering & opacity extraction (validating budget before cloning planes).
     let mut alpha: Option<Vec<u8>> = None;
     let mut alpha_premultiplied = false;
     if !meta.cdef.is_empty() {
         let mut color_slots: Vec<(u16, usize)> = Vec::new();
+        let mut alpha_slot: Option<(usize, bool)> = None;
         for &(cn, typ, asoc) in &meta.cdef {
             let idx = cn as usize;
             if idx >= planes.len() {
@@ -2585,13 +2947,21 @@ pub fn decode(data: &[u8]) -> Result<JpxImage, String> {
             match typ {
                 0 => color_slots.push((asoc, idx)),
                 1 | 2 => {
-                    if alpha.is_none() {
-                        alpha = Some(planes[idx].clone());
-                        alpha_premultiplied = typ == 2;
+                    if alpha_slot.is_none() {
+                        alpha_slot = Some((idx, typ == 2));
                     }
                 }
                 _ => {}
             }
+        }
+        let out_planes = if color_slots.is_empty() { planes.len() } else { color_slots.len() };
+        let needed = npix.checked_mul(out_planes + usize::from(alpha_slot.is_some())).ok_or_else(|| "JP2 cdef size overflow".to_string())?;
+        if needed > MAX_DECODED_BYTES {
+            return Err("JP2 cdef channel mapping exceeds decode memory budget".into());
+        }
+        if let Some((idx, pre)) = alpha_slot {
+            alpha = Some(planes[idx].clone());
+            alpha_premultiplied = pre;
         }
         if !color_slots.is_empty() {
             color_slots.sort_by_key(|&(asoc, idx)| (if asoc == 0 { u16::MAX } else { asoc }, idx));
@@ -2599,20 +2969,35 @@ pub fn decode(data: &[u8]) -> Result<JpxImage, String> {
         }
     }
 
-    // Determine colour space and apply sYCC -> sRGB if indicated by JP2 `colr`.
+    // Determine colour space and apply sYCC -> sRGB only when container colour space is in effect.
+    // Per ITU-T T.800 §I.5.3.6 eq. I-5, undo preblending on the stored Y/Cb/Cr samples before
+    // centering chroma around 128 and converting to RGB.
+    let mut unpremultiplied = false;
     let mut color_space = match meta.enum_cs {
         Some(16) => JpxColorSpace::Rgb,
         Some(17) => JpxColorSpace::Gray,
         Some(18) => {
-            // sYCC -> sRGB
-            if planes.len() >= 3 {
+            if opts.use_container_cs && !opts.indexed && planes.len() >= 3 {
+                let undo_pre = opts.smask_in_data != 0 && (opts.smask_in_data == 2 || alpha_premultiplied) && alpha.is_some();
+                let a_ref = alpha.as_deref();
                 let mut r = vec![0u8; npix];
                 let mut g = vec![0u8; npix];
                 let mut b = vec![0u8; npix];
                 for i in 0..npix {
-                    let y = planes[0][i] as f32;
-                    let cb = planes[1][i] as f32 - 128.0;
-                    let cr = planes[2][i] as f32 - 128.0;
+                    let mut y = planes[0][i] as f32;
+                    let mut cb_u = planes[1][i] as f32;
+                    let mut cr_u = planes[2][i] as f32;
+                    if undo_pre {
+                        let a = a_ref.unwrap()[i] as f32;
+                        if a > 0.0 && a < 255.0 {
+                            let inv = 255.0 / a;
+                            y = (y * inv).clamp(0.0, 255.0);
+                            cb_u = (cb_u * inv).clamp(0.0, 255.0);
+                            cr_u = (cr_u * inv).clamp(0.0, 255.0);
+                        }
+                    }
+                    let cb = cb_u - 128.0;
+                    let cr = cr_u - 128.0;
                     r[i] = (y + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
                     g[i] = (y - 0.344136 * cb - 0.714136 * cr).round().clamp(0.0, 255.0) as u8;
                     b[i] = (y + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
@@ -2620,6 +3005,9 @@ pub fn decode(data: &[u8]) -> Result<JpxImage, String> {
                 planes[0] = r;
                 planes[1] = g;
                 planes[2] = b;
+                if undo_pre {
+                    unpremultiplied = true;
+                }
             }
             JpxColorSpace::Rgb
         }
@@ -2632,14 +3020,32 @@ pub fn decode(data: &[u8]) -> Result<JpxImage, String> {
         },
     };
 
-    // Handle 2-component grayscale + alpha when no `cdef` was given.
-    if planes.len() == 2 && alpha.is_none() && matches!(meta.enum_cs, None | Some(17)) {
-        alpha = Some(planes.pop().unwrap());
-        color_space = JpxColorSpace::Gray;
+    // Extract a trailing opacity plane when no `cdef` was given:
+    // - explicit PDF `/ColorSpace` + `/SMaskInData != 0` with `expected + 1` components (e.g. raw RGBA under `/DeviceRGB`);
+    // - 2-component grayscale/indexed + opacity.
+    if alpha.is_none() {
+        if opts.smask_in_data != 0 && opts.expected_color_comps.map_or(false, |exp| exp > 0 && planes.len() == exp + 1) {
+            alpha = Some(planes.pop().unwrap());
+            color_space = match planes.len() {
+                1 => JpxColorSpace::Gray,
+                3 => JpxColorSpace::Rgb,
+                4 => JpxColorSpace::Cmyk,
+                _ => JpxColorSpace::Unknown,
+            };
+        } else if planes.len() == 2 && ((!opts.indexed && matches!(meta.enum_cs, None | Some(17))) || (opts.indexed && opts.smask_in_data != 0)) {
+            alpha = Some(planes.pop().unwrap());
+            if !opts.indexed {
+                color_space = JpxColorSpace::Gray;
+            }
+        }
     }
 
     let ncomp = planes.len().max(1);
-    let mut interleaved = vec![0u8; npix * ncomp];
+    let out_bytes = npix.checked_mul(ncomp).ok_or_else(|| "J2K output size overflow".to_string())?;
+    if out_bytes > MAX_DECODED_BYTES {
+        return Err("J2K output exceeds decode memory budget".into());
+    }
+    let mut interleaved = vec![0u8; out_bytes];
     for c in 0..planes.len() {
         let p = &planes[c];
         for i in 0..npix {
@@ -2655,6 +3061,7 @@ pub fn decode(data: &[u8]) -> Result<JpxImage, String> {
         data: interleaved,
         alpha,
         alpha_premultiplied,
+        unpremultiplied,
         icc_profile: meta.icc_profile,
     })
 }
@@ -2897,411 +3304,218 @@ mod tests {
         }
     }
 
-    /// Encodes a single `w x h` LL code-block (no DWT, 1 layer) into a valid raw J2K codestream
-    /// using our MQ encoder, for end-to-end J2K and JP2 decoding tests.
-    fn encode_single_ll_j2k(w: usize, h: usize, comps: &[Vec<i32>], reversible: bool, mct: bool) -> Vec<u8> {
-        let ncomp = comps.len();
-        let mut cs = Vec::new();
-        // SOC
-        cs.extend_from_slice(&[0xFF, 0x4F]);
-        // SIZ
-        let lsiz = (38 + 3 * ncomp) as u16;
-        cs.extend_from_slice(&[0xFF, 0x51]);
-        cs.extend_from_slice(&lsiz.to_be_bytes());
-        cs.extend_from_slice(&0u16.to_be_bytes()); // Rsiz
-        cs.extend_from_slice(&(w as u32).to_be_bytes());
-        cs.extend_from_slice(&(h as u32).to_be_bytes());
-        cs.extend_from_slice(&0u32.to_be_bytes());
-        cs.extend_from_slice(&0u32.to_be_bytes());
-        cs.extend_from_slice(&(w as u32).to_be_bytes());
-        cs.extend_from_slice(&(h as u32).to_be_bytes());
-        cs.extend_from_slice(&0u32.to_be_bytes());
-        cs.extend_from_slice(&0u32.to_be_bytes());
-        cs.extend_from_slice(&(ncomp as u16).to_be_bytes());
-        for _ in 0..ncomp {
-            cs.extend_from_slice(&[7, 1, 1]); // 8-bit unsigned, 1x1
-        }
-        // COD: NL=0, cblk 64x64, style=0, transform
-        cs.extend_from_slice(&[0xFF, 0x52, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x01, u8::from(mct), 0x00, 0x04, 0x04, 0x00, u8::from(reversible)]);
-        // QCD: guard_bits=1
-        let mb: u32;
-        if reversible {
-            // style=0, exp=8 (for 8-bit LL, Mb = 1 + 8 - 1 = 8, or exp=9 for RCT where Cb/Cr reach +-255 -> Mb=9)
-            let exp: u8 = if mct { 9 } else { 8 };
-            mb = 1 + exp as u32 - 1;
-            cs.extend_from_slice(&[0xFF, 0x5C, 0x00, 0x04, (1 << 5) | 0, exp << 3]);
-        } else {
-            // style=2 (scalar expounded), exp=8, mant=0 => delta = 2^(8-8)*1 = 1.0, Mb=8
-            let exp: u16 = 8;
-            mb = 1 + exp as u32 - 1;
-            let spqcd = exp << 11;
-            cs.extend_from_slice(&[0xFF, 0x5C, 0x00, 0x05, (1 << 5) | 2, (spqcd >> 8) as u8, (spqcd & 0xFF) as u8]);
-        }
+    // Independently OpenJPEG-encoded fixtures exercising multi-level DWT, RPCL/RLCP progression,
+    // 5/3 lossless, 9/7 lossy, JP2 `cdef` alpha, 2-bit `pclr`/`cmap` palette, and sYCC `colr`.
+    const FIX_53_RPCL_J2K: &[u8] = &[
+        0xFF, 0x4F, 0xFF, 0x51, 0x00, 0x2F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00,
+        0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x07, 0x01, 0x01, 0x07, 0x01, 0x01, 0x07, 0x01, 0x01, 0xFF, 0x52, 0x00, 0x0C, 0x00, 0x02, 0x00, 0x01, 0x00,
+        0x02, 0x04, 0x04, 0x00, 0x01, 0xFF, 0x5C, 0x00, 0x0A, 0x40, 0x40, 0x48, 0x48, 0x50, 0x48, 0x48, 0x50, 0xFF, 0x64, 0x00, 0x25, 0x00, 0x01, 0x43, 0x72, 0x65, 0x61, 0x74, 0x65, 0x64,
+        0x20, 0x62, 0x79, 0x20, 0x4F, 0x70, 0x65, 0x6E, 0x4A, 0x50, 0x45, 0x47, 0x20, 0x76, 0x65, 0x72, 0x73, 0x69, 0x6F, 0x6E, 0x20, 0x32, 0x2E, 0x35, 0x2E, 0x34, 0xFF, 0x90, 0x00, 0x0A,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x94, 0x00, 0x01, 0xFF, 0x93, 0xC3, 0xE7, 0x02, 0x09, 0xC3, 0xE7, 0x04, 0x05, 0xBF, 0xC3, 0xE7, 0x02, 0x07, 0xC7, 0xDA, 0x05, 0x0F, 0xA8, 0x0A, 0x7E,
+        0x60, 0x40, 0x02, 0xB7, 0x04, 0x7F, 0x05, 0x9B, 0xC3, 0xEA, 0x02, 0x87, 0xD4, 0x05, 0x0F, 0xB4, 0x08, 0x04, 0x5F, 0x04, 0x73, 0x05, 0xDF, 0xC0, 0xF9, 0x01, 0x43, 0xEA, 0x02, 0x8F,
+        0xC0, 0x08, 0x00, 0x3F, 0x04, 0x1F, 0x04, 0x3F, 0xC3, 0xEA, 0x05, 0x8F, 0xB4, 0x16, 0x7E, 0x60, 0xC0, 0x0B, 0xB4, 0x77, 0xAF, 0xEF, 0x0E, 0x9B, 0xB3, 0x4F, 0x61, 0x0A, 0x62, 0x34,
+        0x40, 0x4C, 0xF7, 0xCF, 0xC0, 0x16, 0x1F, 0x50, 0x2C, 0xFC, 0xC1, 0x80, 0x0A, 0xAB, 0x29, 0xE1, 0x82, 0x0D, 0x75, 0xCA, 0x17, 0x3F, 0x0C, 0x3B, 0xB0, 0x5B, 0x8E, 0xCB, 0xCF, 0xC0,
+        0x1A, 0x3E, 0xD0, 0x58, 0xFC, 0x01, 0x80, 0x03, 0x7D, 0xCE, 0xE8, 0x08, 0xDF, 0x04, 0xEB, 0x17, 0x6F, 0x2B, 0x02, 0x48, 0x50, 0x15, 0x0A, 0x7F, 0xFF, 0xD9,
+    ];
 
-        // Encode each component's single LL code-block using full Tier-1 MQ encoding.
-        let mut tile_data = Vec::new();
-        for comp in comps {
-            let stride = w + 2;
-            let mut flags = vec![0u8; stride * (h + 2)];
-            let max_mag = comp.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
-            if max_mag == 0 {
-                // Empty packet (bit 0)
-                tile_data.push(0x00);
-                continue;
-            }
-            let top_bp = 31 - max_mag.leading_zeros();
-            let zbp = (mb - 1).saturating_sub(top_bp);
-            let mut enc = MqEncoder::new();
-            let mut ctxs = init_contexts();
-            let mut num_passes = 0u32;
+    const FIX_97_RLCP_JP2: &[u8] = &[
+        0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A, 0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x6A, 0x70, 0x32, 0x20, 0x00, 0x00, 0x00, 0x00, 0x6A, 0x70,
+        0x32, 0x20, 0x00, 0x00, 0x00, 0x2D, 0x6A, 0x70, 0x32, 0x68, 0x00, 0x00, 0x00, 0x16, 0x69, 0x68, 0x64, 0x72, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x03, 0x07, 0x07,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x63, 0x6F, 0x6C, 0x72, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0xB1, 0x6A, 0x70, 0x32, 0x63, 0xFF, 0x4F, 0xFF, 0x51, 0x00,
+        0x2F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x07, 0x01, 0x01, 0x07, 0x01, 0x01, 0x07, 0x01, 0x01, 0xFF, 0x52, 0x00, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x02, 0x04, 0x04, 0x00, 0x00,
+        0xFF, 0x5C, 0x00, 0x11, 0x42, 0x5F, 0x52, 0x50, 0x05, 0x50, 0x05, 0x50, 0x47, 0x57, 0xD3, 0x57, 0xD3, 0x57, 0x62, 0xFF, 0x64, 0x00, 0x25, 0x00, 0x01, 0x43, 0x72, 0x65, 0x61, 0x74,
+        0x65, 0x64, 0x20, 0x62, 0x79, 0x20, 0x4F, 0x70, 0x65, 0x6E, 0x4A, 0x50, 0x45, 0x47, 0x20, 0x76, 0x65, 0x72, 0x73, 0x69, 0x6F, 0x6E, 0x20, 0x32, 0x2E, 0x35, 0x2E, 0x34, 0xFF, 0x90,
+        0x00, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2C, 0x00, 0x01, 0xFF, 0x93, 0x80, 0x80, 0x80, 0x91, 0xF7, 0x81, 0x00, 0x08, 0x8F, 0x80, 0x80, 0x91, 0xE0, 0xC0, 0x0A, 0x62, 0x13, 0xC7,
+        0x83, 0x44, 0x40, 0x0D, 0x7B, 0x4E, 0x0C, 0x32, 0xC4, 0x40, 0x03, 0x82, 0xFF, 0xD9,
+    ];
 
-            for bp_idx in (0..=top_bp).rev() {
-                let bit_val = 1u32 << bp_idx;
-                if bp_idx < top_bp {
-                    // Pass 1: SigProp
-                    num_passes += 1;
-                    let mut y0 = 0;
-                    while y0 < h {
-                        let y1 = (y0 + 4).min(h);
-                        for x in 0..w {
-                            for y in y0..y1 {
-                                let fi = (y + 1) * stride + (x + 1);
-                                if (flags[fi] & FLAG_SIG) != 0 {
-                                    continue;
-                                }
-                                let (hn, vn, dn) = neighbor_sig(&flags, stride, x, y, false);
-                                if hn + vn + dn == 0 {
-                                    continue;
-                                }
-                                flags[fi] |= FLAG_VISITED;
-                                let zc = zc_context(BandType::Ll, hn, vn, dn);
-                                let v = comp[y * w + x];
-                                let sig = u8::from((v.unsigned_abs() & bit_val) != 0);
-                                enc.encode(&mut ctxs[zc], sig);
-                                if sig != 0 {
-                                    let (sc, xor) = sc_context(&flags, stride, x, y, false);
-                                    let sign = u8::from(v < 0);
-                                    enc.encode(&mut ctxs[sc], sign ^ xor);
-                                    flags[fi] |= FLAG_SIG | if sign != 0 { FLAG_SIGN } else { 0 };
-                                }
-                            }
-                        }
-                        y0 += 4;
-                    }
-                    // Pass 2: MagRef
-                    num_passes += 1;
-                    let mut y0 = 0;
-                    while y0 < h {
-                        let y1 = (y0 + 4).min(h);
-                        for x in 0..w {
-                            for y in y0..y1 {
-                                let fi = (y + 1) * stride + (x + 1);
-                                let f = flags[fi];
-                                if (f & FLAG_SIG) == 0 || (f & FLAG_VISITED) != 0 {
-                                    continue;
-                                }
-                                let ctx = if (f & FLAG_REFINED) != 0 {
-                                    16
-                                } else {
-                                    let (hn, vn, dn) = neighbor_sig(&flags, stride, x, y, false);
-                                    if hn + vn + dn > 0 { 15 } else { 14 }
-                                };
-                                let bit = u8::from((comp[y * w + x].unsigned_abs() & bit_val) != 0);
-                                enc.encode(&mut ctxs[ctx], bit);
-                                flags[fi] |= FLAG_REFINED;
-                            }
-                        }
-                        y0 += 4;
-                    }
-                }
-                // Pass 3: Cleanup
-                num_passes += 1;
-                let mut y0 = 0;
-                while y0 < h {
-                    let y1 = (y0 + 4).min(h);
-                    let full_stripe = y0 + 4 <= h;
-                    for x in 0..w {
-                        let mut start_k = 0;
-                        let can_rl = full_stripe && (0..4).all(|k| {
-                            let y = y0 + k;
-                            let fi = (y + 1) * stride + (x + 1);
-                            if (flags[fi] & (FLAG_SIG | FLAG_VISITED)) != 0 {
-                                return false;
-                            }
-                            let (hn, vn, dn) = neighbor_sig(&flags, stride, x, y, false);
-                            hn + vn + dn == 0
-                        });
-                        if can_rl {
-                            let first_sig = (0..4).position(|k| (comp[(y0 + k) * w + x].unsigned_abs() & bit_val) != 0);
-                            match first_sig {
-                                None => {
-                                    enc.encode(&mut ctxs[17], 0);
-                                    continue;
-                                }
-                                Some(run) => {
-                                    enc.encode(&mut ctxs[17], 1);
-                                    enc.encode(&mut ctxs[18], ((run >> 1) & 1) as u8);
-                                    enc.encode(&mut ctxs[18], (run & 1) as u8);
-                                    let y = y0 + run;
-                                    let fi = (y + 1) * stride + (x + 1);
-                                    let (sc, xor) = sc_context(&flags, stride, x, y, false);
-                                    let sign = u8::from(comp[y * w + x] < 0);
-                                    enc.encode(&mut ctxs[sc], sign ^ xor);
-                                    flags[fi] |= FLAG_SIG | if sign != 0 { FLAG_SIGN } else { 0 };
-                                    start_k = run + 1;
-                                }
-                            }
-                        }
-                        for y in (y0 + start_k)..y1 {
-                            let fi = (y + 1) * stride + (x + 1);
-                            if (flags[fi] & (FLAG_SIG | FLAG_VISITED)) == 0 {
-                                let (hn, vn, dn) = neighbor_sig(&flags, stride, x, y, false);
-                                let zc = zc_context(BandType::Ll, hn, vn, dn);
-                                let v = comp[y * w + x];
-                                let sig = u8::from((v.unsigned_abs() & bit_val) != 0);
-                                enc.encode(&mut ctxs[zc], sig);
-                                if sig != 0 {
-                                    let (sc, xor) = sc_context(&flags, stride, x, y, false);
-                                    let sign = u8::from(v < 0);
-                                    enc.encode(&mut ctxs[sc], sign ^ xor);
-                                    flags[fi] |= FLAG_SIG | if sign != 0 { FLAG_SIGN } else { 0 };
-                                }
-                            }
-                            flags[fi] &= !FLAG_VISITED;
-                        }
-                    }
-                    y0 += 4;
-                }
-            }
-            let cb_bytes = enc.flush();
+    const FIX_RGBA_CDEF_JP2: &[u8] = &[
+        0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A, 0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x6A, 0x70, 0x32, 0x20, 0x00, 0x00, 0x00, 0x00, 0x6A, 0x70,
+        0x32, 0x20, 0x00, 0x00, 0x00, 0x4F, 0x6A, 0x70, 0x32, 0x68, 0x00, 0x00, 0x00, 0x16, 0x69, 0x68, 0x64, 0x72, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x04, 0x07, 0x07,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x63, 0x6F, 0x6C, 0x72, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x22, 0x63, 0x64, 0x65, 0x66, 0x00, 0x04, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xD7, 0x6A, 0x70, 0x32, 0x63, 0xFF,
+        0x4F, 0xFF, 0x51, 0x00, 0x32, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x07, 0x01, 0x01, 0x07, 0x01, 0x01, 0x07, 0x01, 0x01, 0x07, 0x01, 0x01, 0xFF, 0x52, 0x00, 0x0C, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x01, 0x04, 0x04, 0x00, 0x01, 0xFF, 0x5C, 0x00, 0x07, 0x40, 0x40, 0x48, 0x48, 0x50, 0xFF, 0x64, 0x00, 0x25, 0x00, 0x01, 0x43, 0x72, 0x65, 0x61, 0x74, 0x65, 0x64, 0x20,
+        0x62, 0x79, 0x20, 0x4F, 0x70, 0x65, 0x6E, 0x4A, 0x50, 0x45, 0x47, 0x20, 0x76, 0x65, 0x72, 0x73, 0x69, 0x6F, 0x6E, 0x20, 0x32, 0x2E, 0x35, 0x2E, 0x34, 0xFF, 0x90, 0x00, 0x0A, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x59, 0x00, 0x01, 0xFF, 0x93, 0xC0, 0xF8, 0x41, 0x08, 0xC3, 0xE7, 0x04, 0x09, 0x7F, 0xC7, 0xD4, 0x04, 0x05, 0xCB, 0xC3, 0xE7, 0x02, 0x07, 0xC3, 0xEA, 0x02,
+        0x81, 0xF2, 0x01, 0x9F, 0x98, 0x10, 0x05, 0xBF, 0x08, 0x01, 0x89, 0xCF, 0xC0, 0x0A, 0x1F, 0x50, 0x14, 0x7E, 0x00, 0x40, 0x04, 0x2B, 0x09, 0x6F, 0x08, 0xAB, 0xC7, 0xDA, 0x05, 0x3F,
+        0x00, 0x28, 0xFC, 0x00, 0x80, 0x08, 0x9F, 0x04, 0x7B, 0x08, 0x47, 0xCF, 0xC0, 0x0A, 0x0F, 0x9C, 0x0C, 0x7E, 0x00, 0x20, 0x05, 0x87, 0x09, 0x03, 0xFF, 0xD9,
+    ];
 
-            // Write packet header with 0xFF bit-stuffing.
-            let mut ph_bits: Vec<u8> = Vec::new();
-            ph_bits.push(1); // non-empty
-            ph_bits.push(1); // inclusion tree leaf value = 0
-            for _ in 0..zbp {
-                ph_bits.push(0);
-            }
-            ph_bits.push(1); // ZBP tree leaf value = zbp
-            // num_passes encoding
-            match num_passes {
-                1 => ph_bits.push(0),
-                2 => ph_bits.extend_from_slice(&[1, 0]),
-                3..=5 => {
-                    ph_bits.extend_from_slice(&[1, 1]);
-                    let v = num_passes - 3;
-                    ph_bits.push(((v >> 1) & 1) as u8);
-                    ph_bits.push((v & 1) as u8);
-                }
-                6..=36 => {
-                    ph_bits.extend_from_slice(&[1, 1, 1, 1]);
-                    let v = num_passes - 6;
-                    for b in (0..5).rev() {
-                        ph_bits.push(((v >> b) & 1) as u8);
-                    }
-                }
-                _ => unreachable!(),
-            }
-            // lblock increment
-            let slen = cb_bytes.len() as u32;
-            let needed_bits = (32 - slen.leading_zeros()).max(1);
-            let base_bits = 3 + floor_log2(num_passes);
-            let inc = needed_bits.saturating_sub(base_bits);
-            for _ in 0..inc {
-                ph_bits.push(1);
-            }
-            ph_bits.push(0);
-            let total_len_bits = base_bits + inc;
-            for b in (0..total_len_bits).rev() {
-                ph_bits.push(((slen >> b) & 1) as u8);
-            }
-            // Pack packet header bits with 0xFF stuffing
-            let mut cur = 0u8;
-            let mut nbits = 0u8;
-            let mut stuffed = false;
-            for bit in ph_bits {
-                if nbits == 0 && stuffed {
-                    // stuffed leading 0 bit
-                    cur = 0;
-                    nbits = 1;
-                    stuffed = false;
-                }
-                cur = (cur << 1) | bit;
-                nbits += 1;
-                if nbits == 8 {
-                    tile_data.push(cur);
-                    stuffed = cur == 0xFF;
-                    cur = 0;
-                    nbits = 0;
-                }
-            }
-            if nbits > 0 {
-                cur <<= 8 - nbits;
-                tile_data.push(cur);
-                if cur == 0xFF {
-                    tile_data.push(0x00);
-                }
-            } else if stuffed {
-                tile_data.push(0x00);
-            }
-            tile_data.extend_from_slice(&cb_bytes);
-        }
+    const FIX_PAL2_JP2: &[u8] = &[
+        0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A, 0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x6A, 0x70, 0x32, 0x20, 0x00, 0x00, 0x00, 0x00, 0x6A, 0x70,
+        0x32, 0x20, 0x00, 0x00, 0x00, 0x5B, 0x6A, 0x70, 0x32, 0x68, 0x00, 0x00, 0x00, 0x16, 0x69, 0x68, 0x64, 0x72, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x01, 0x01, 0x07,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x63, 0x6F, 0x6C, 0x72, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x1A, 0x70, 0x63, 0x6C, 0x72, 0x00, 0x04, 0x03, 0x07, 0x07,
+        0x07, 0xFF, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x14, 0x63, 0x6D, 0x61, 0x70, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00,
+        0x00, 0x01, 0x02, 0x00, 0x00, 0x00, 0x85, 0x6A, 0x70, 0x32, 0x63, 0xFF, 0x4F, 0xFF, 0x51, 0x00, 0x29, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0xFF, 0x52, 0x00, 0x0C,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x04, 0x04, 0x00, 0x01, 0xFF, 0x5C, 0x00, 0x04, 0x40, 0x40, 0xFF, 0x64, 0x00, 0x25, 0x00, 0x01, 0x43, 0x72, 0x65, 0x61, 0x74, 0x65, 0x64, 0x20,
+        0x62, 0x79, 0x20, 0x4F, 0x70, 0x65, 0x6E, 0x4A, 0x50, 0x45, 0x47, 0x20, 0x76, 0x65, 0x72, 0x73, 0x69, 0x6F, 0x6E, 0x20, 0x32, 0x2E, 0x35, 0x2E, 0x34, 0xFF, 0x90, 0x00, 0x0A, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x13, 0x00, 0x01, 0xFF, 0x93, 0xC0, 0x74, 0x20, 0x06, 0x69, 0xFF, 0xD9,
+    ];
 
-        // SOT + SOD + tile_data + EOC
-        let psot = (12 + 2 + tile_data.len()) as u32;
-        cs.extend_from_slice(&[0xFF, 0x90, 0x00, 0x0A, 0x00, 0x00]);
-        cs.extend_from_slice(&psot.to_be_bytes());
-        cs.extend_from_slice(&[0x00, 0x01, 0xFF, 0x93]);
-        cs.extend_from_slice(&tile_data);
-        cs.extend_from_slice(&[0xFF, 0xD9]);
-        cs
-    }
-
-    fn wrap_jp2(codestream: &[u8], w: u32, h: u32, ncomp: u16, enum_cs: u32) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&JP2_SIG);
-        // ftyp
-        out.extend_from_slice(&20u32.to_be_bytes());
-        out.extend_from_slice(b"ftypjp2 \x00\x00\x00\x00jp2 ");
-        // jp2h = ihdr (22) + colr (15)
-        let mut jp2h = Vec::new();
-        jp2h.extend_from_slice(&22u32.to_be_bytes());
-        jp2h.extend_from_slice(b"ihdr");
-        jp2h.extend_from_slice(&h.to_be_bytes());
-        jp2h.extend_from_slice(&w.to_be_bytes());
-        jp2h.extend_from_slice(&ncomp.to_be_bytes());
-        jp2h.extend_from_slice(&[7, 7, 0, 0]);
-        jp2h.extend_from_slice(&15u32.to_be_bytes());
-        jp2h.extend_from_slice(b"colr");
-        jp2h.extend_from_slice(&[1, 0, 0]);
-        jp2h.extend_from_slice(&enum_cs.to_be_bytes());
-        out.extend_from_slice(&((8 + jp2h.len()) as u32).to_be_bytes());
-        out.extend_from_slice(b"jp2h");
-        out.extend_from_slice(&jp2h);
-        // jp2c
-        out.extend_from_slice(&((8 + codestream.len()) as u32).to_be_bytes());
-        out.extend_from_slice(b"jp2c");
-        out.extend_from_slice(codestream);
-        out
-    }
+    const FIX_SYCC_JP2: &[u8] = &[
+        0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A, 0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x6A, 0x70, 0x32, 0x20, 0x00, 0x00, 0x00, 0x00, 0x6A, 0x70,
+        0x32, 0x20, 0x00, 0x00, 0x00, 0x2D, 0x6A, 0x70, 0x32, 0x68, 0x00, 0x00, 0x00, 0x16, 0x69, 0x68, 0x64, 0x72, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x03, 0x07, 0x07,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x63, 0x6F, 0x6C, 0x72, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0x00, 0x00, 0x00, 0x93, 0x6A, 0x70, 0x32, 0x63, 0xFF, 0x4F, 0xFF, 0x51, 0x00,
+        0x2F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x07, 0x01, 0x01, 0x07, 0x01, 0x01, 0x07, 0x01, 0x01, 0xFF, 0x52, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x04, 0x04, 0x00, 0x01,
+        0xFF, 0x5C, 0x00, 0x04, 0x40, 0x40, 0xFF, 0x64, 0x00, 0x25, 0x00, 0x01, 0x43, 0x72, 0x65, 0x61, 0x74, 0x65, 0x64, 0x20, 0x62, 0x79, 0x20, 0x4F, 0x70, 0x65, 0x6E, 0x4A, 0x50, 0x45,
+        0x47, 0x20, 0x76, 0x65, 0x72, 0x73, 0x69, 0x6F, 0x6E, 0x20, 0x32, 0x2E, 0x35, 0x2E, 0x34, 0xFF, 0x90, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1B, 0x00, 0x01, 0xFF, 0x93, 0xC7,
+        0xD4, 0x02, 0x07, 0xC1, 0xF2, 0x01, 0x07, 0xC7, 0xD4, 0x04, 0x04, 0x5F, 0xFF, 0xD9,
+    ];
 
     #[test]
-    fn j2k_lossless_rct_and_jp2_container_decode() {
-        let (w, h) = (8usize, 8usize);
-        let mut r = Vec::new();
-        let mut g = Vec::new();
-        let mut b = Vec::new();
-        let mut y0 = Vec::new();
-        let mut y1 = Vec::new();
-        let mut y2 = Vec::new();
-        for yy in 0..h {
-            for xx in 0..w {
-                let rv = ((xx * 32 + yy * 7) % 256) as i32;
-                let gv = ((yy * 32 + 20) % 256) as i32;
-                let bv = (255 - (xx * 28) % 256) as i32;
-                r.push(rv as u8);
-                g.push(gv as u8);
-                b.push(bv as u8);
-                // Centered + Forward RCT
-                let (rc, gc, bc) = (rv - 128, gv - 128, bv - 128);
-                y0.push((rc + 2 * gc + bc) >> 2);
-                y1.push(bc - gc);
-                y2.push(rc - gc);
-            }
-        }
-        let j2k = encode_single_ll_j2k(w, h, &[y0, y1, y2], true, true);
-        let img = decode(&j2k).expect("raw J2K 5/3 RCT decode");
-        assert_eq!((img.width, img.height, img.ncomp, img.color_space), (w, h, 3, JpxColorSpace::Rgb));
-        for i in 0..w * h {
-            assert_eq!(&img.data[i * 3..i * 3 + 3], &[r[i], g[i], b[i]], "pixel {i}");
-        }
+    fn openjpeg_multilevel_53_rpcl_and_97_rlcp_decode() {
+        let expected_53: &[u8] = &[
+            10, 20, 30, 40, 80, 120, 180, 50, 10, 250, 240, 230,
+            30, 60, 90, 100, 150, 200, 210, 110, 40, 15, 220, 85,
+            255, 0, 128, 0, 255, 64, 64, 32, 255, 128, 128, 128,
+            90, 180, 45, 200, 50, 175, 25, 75, 225, 240, 200, 10,
+        ];
+        let img53 = decode(FIX_53_RPCL_J2K, DecodeOptions::default()).expect("OpenJPEG 5/3 RPCL NL=2");
+        assert_eq!((img53.width, img53.height, img53.ncomp, img53.color_space), (4, 4, 3, JpxColorSpace::Rgb));
+        assert_eq!(img53.data, expected_53);
 
-        // Wrapped in JP2 container with sRGB colr box.
-        let jp2 = wrap_jp2(&j2k, w as u32, h as u32, 3, 16);
-        let img2 = decode(&jp2).expect("JP2 container decode");
-        assert_eq!(img2.data, img.data);
-        assert_eq!(img2.color_space, JpxColorSpace::Rgb);
-    }
-
-    #[test]
-    fn j2k_irreversible_ict_decode() {
-        let (w, h) = (8usize, 8usize);
-        let mut expected = Vec::new();
-        let mut y0 = Vec::new();
-        let mut y1 = Vec::new();
-        let mut y2 = Vec::new();
-        for yy in 0..h {
-            for xx in 0..w {
-                let rv = (30 + xx * 25) as f64;
-                let gv = (40 + yy * 24) as f64;
-                let bv = (220 - xx * 20) as f64;
-                expected.push([rv as u8, gv as u8, bv as u8]);
-                let (rc, gc, bc) = (rv - 128.0, gv - 128.0, bv - 128.0);
-                // Forward ICT
-                let yy_v = 0.299 * rc + 0.587 * gc + 0.114 * bc;
-                let cb_v = -0.16875 * rc - 0.33126 * gc + 0.5 * bc;
-                let cr_v = 0.5 * rc - 0.41869 * gc - 0.08131 * bc;
-                y0.push(yy_v.trunc() as i32);
-                y1.push(cb_v.trunc() as i32);
-                y2.push(cr_v.trunc() as i32);
-            }
-        }
-        let j2k = encode_single_ll_j2k(w, h, &[y0, y1, y2], false, true);
-        let img = decode(&j2k).expect("raw J2K 9/7 ICT decode");
-        assert_eq!((img.width, img.height, img.ncomp), (w, h, 3));
-        for i in 0..w * h {
-            for c in 0..3 {
-                let diff = img.data[i * 3 + c].abs_diff(expected[i][c]);
-                assert!(diff <= 2, "ICT pixel {i} ch {c}: got {} expected {}", img.data[i * 3 + c], expected[i][c]);
-            }
+        let ref_97: &[u8] = &[
+            76, 118, 23, 86, 136, 233, 163, 77, 16, 255, 225, 247,
+            92, 87, 69, 155, 169, 188, 178, 73, 93, 29, 199, 137,
+            255, 26, 127, 80, 231, 133, 82, 58, 187, 73, 163, 1,
+            126, 194, 138, 231, 58, 122, 0, 133, 205, 99, 191, 0,
+        ];
+        let img97 = decode(FIX_97_RLCP_JP2, DecodeOptions::default()).expect("OpenJPEG 9/7 RLCP NL=2 JP2");
+        assert_eq!((img97.width, img97.height, img97.ncomp, img97.color_space), (4, 4, 3, JpxColorSpace::Rgb));
+        for (i, (&got, &exp)) in img97.data.iter().zip(ref_97).enumerate() {
+            assert!(got.abs_diff(exp) <= 1, "9/7 sample {i}: got {got}, expected {exp}");
         }
     }
 
     #[test]
-    fn jp2_cdef_alpha_and_grayscale_decode() {
-        // 4x4 grayscale + opacity wrapped in JP2 with `cdef` defining channel 0 = gray, channel 1 = alpha.
-        let (w, h) = (4usize, 4usize);
-        let gray: Vec<i32> = (0..16).map(|i| (i * 16) as i32 - 128).collect();
-        let alpha: Vec<i32> = (0..16).map(|i| if i % 2 == 0 { 127 } else { -128 }).collect();
-        let j2k = encode_single_ll_j2k(w, h, &[gray, alpha], true, false);
+    fn jp2_cdef_rgba_palette_2bit_sycc_indexed_and_budget() {
+        // Real OpenJPEG 2x2 RGBA JP2 with `cdef` opacity channel.
+        let rgba = decode(FIX_RGBA_CDEF_JP2, DecodeOptions::default()).expect("RGBA JP2");
+        assert_eq!((rgba.width, rgba.height, rgba.ncomp), (2, 2, 3));
+        assert_eq!(rgba.data, vec![255, 0, 10, 0, 255, 20, 30, 40, 255, 200, 100, 50]);
+        assert_eq!(rgba.alpha.as_deref(), Some(&[255, 0, 128, 64][..]));
 
-        let mut jp2 = Vec::new();
-        jp2.extend_from_slice(&JP2_SIG);
-        jp2.extend_from_slice(&20u32.to_be_bytes());
-        jp2.extend_from_slice(b"ftypjp2 \x00\x00\x00\x00jp2 ");
-        let mut jp2h = Vec::new();
-        // ihdr
-        jp2h.extend_from_slice(&22u32.to_be_bytes());
-        jp2h.extend_from_slice(b"ihdr");
-        jp2h.extend_from_slice(&(h as u32).to_be_bytes());
-        jp2h.extend_from_slice(&(w as u32).to_be_bytes());
-        jp2h.extend_from_slice(&2u16.to_be_bytes());
-        jp2h.extend_from_slice(&[7, 7, 0, 0]);
-        // colr (enumerated Greyscale = 17)
-        jp2h.extend_from_slice(&15u32.to_be_bytes());
-        jp2h.extend_from_slice(b"colr");
-        jp2h.extend_from_slice(&[1, 0, 0]);
-        jp2h.extend_from_slice(&17u32.to_be_bytes());
-        // cdef: 2 channels (cn=0 typ=0 asoc=1, cn=1 typ=1 asoc=0)
-        jp2h.extend_from_slice(&22u32.to_be_bytes());
-        jp2h.extend_from_slice(b"cdef");
-        jp2h.extend_from_slice(&2u16.to_be_bytes());
-        jp2h.extend_from_slice(&[0, 0, 0, 0, 0, 1]);
-        jp2h.extend_from_slice(&[0, 1, 0, 1, 0, 0]);
-        jp2.extend_from_slice(&((8 + jp2h.len()) as u32).to_be_bytes());
-        jp2.extend_from_slice(b"jp2h");
-        jp2.extend_from_slice(&jp2h);
-        jp2.extend_from_slice(&((8 + j2k.len()) as u32).to_be_bytes());
-        jp2.extend_from_slice(b"jp2c");
-        jp2.extend_from_slice(&j2k);
+        // 2-bit, 4-colour JP2 palette preserves unscaled indices 0..3 before palette lookup.
+        let pal = decode(FIX_PAL2_JP2, DecodeOptions::default()).expect("2-bit palette JP2");
+        assert_eq!((pal.width, pal.height, pal.ncomp), (4, 1, 3));
+        assert_eq!(pal.data, vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]);
 
-        let img = decode(&jp2).expect("JP2 gray+alpha");
-        assert_eq!((img.width, img.height, img.ncomp, img.color_space), (4, 4, 1, JpxColorSpace::Gray));
-        let a = img.alpha.expect("alpha channel");
-        for i in 0..16 {
-            assert_eq!(img.data[i], (i * 16) as u8);
-            assert_eq!(a[i], if i % 2 == 0 { 255 } else { 0 });
+        // Indexed PDF mode skips JP2 palette expansion and preserves raw integer indices 0..3.
+        let idx_only = decode(FIX_PAL2_JP2, DecodeOptions { use_container_cs: false, indexed: true, smask_in_data: 0, expected_color_comps: Some(1) }).expect("indexed 2-bit");
+        assert_eq!((idx_only.width, idx_only.height, idx_only.ncomp), (4, 1, 1));
+        assert_eq!(idx_only.data, vec![0, 1, 2, 3]);
+
+        // JP2 sYCC `colr` converts when container colour space is enabled, and preserves raw samples when overridden by PDF `/ColorSpace`.
+        let sycc_raw = decode(FIX_SYCC_JP2, DecodeOptions { use_container_cs: false, indexed: false, smask_in_data: 0, expected_color_comps: Some(3) }).expect("sYCC raw");
+        assert_eq!(sycc_raw.data, vec![96, 120, 164]);
+        let sycc_conv = decode(FIX_SYCC_JP2, DecodeOptions::default()).expect("sYCC converted");
+        assert!(sycc_conv.data[0].abs_diff(146) <= 1 && sycc_conv.data[1].abs_diff(73) <= 1 && sycc_conv.data[2].abs_diff(82) <= 1);
+
+        // Premultiplied sYCC (`cdef` typ=2, Y=50, Cb=64, Cr=64, alpha=128 per ITU-T T.800 eq. I-5)
+        // must divide stored Y/Cb/Cr by alpha/255 BEFORE centering chroma, yielding neutral grey ~100.
+        const FIX_SYCC_PRE_JP2: &[u8] = &[
+            0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A, 0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x6A, 0x70, 0x32, 0x20, 0x00, 0x00, 0x00, 0x00,
+            0x6A, 0x70, 0x32, 0x20, 0x00, 0x00, 0x00, 0x4F, 0x6A, 0x70, 0x32, 0x68, 0x00, 0x00, 0x00, 0x16, 0x69, 0x68, 0x64, 0x72, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x00, 0x04, 0x07, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x63, 0x6F, 0x6C, 0x72, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0x00, 0x00, 0x00, 0x22, 0x63, 0x64, 0x65,
+            0x66, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x97, 0x6A, 0x70, 0x32, 0x63, 0xFF, 0x4F, 0xFF, 0x51, 0x00, 0x32, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x07, 0x01, 0x01, 0x07, 0x01, 0x01, 0x07,
+            0x01, 0x01, 0x07, 0x01, 0x01, 0xFF, 0x52, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x04, 0x04, 0x00, 0x01, 0xFF, 0x5C, 0x00, 0x04, 0x40, 0x40, 0xFF, 0x64, 0x00,
+            0x25, 0x00, 0x01, 0x43, 0x72, 0x65, 0x61, 0x74, 0x65, 0x64, 0x20, 0x62, 0x79, 0x20, 0x4F, 0x70, 0x65, 0x6E, 0x4A, 0x50, 0x45, 0x47, 0x20, 0x76, 0x65, 0x72, 0x73, 0x69,
+            0x6F, 0x6E, 0x20, 0x32, 0x2E, 0x35, 0x2E, 0x34, 0xFF, 0x90, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1C, 0x00, 0x01, 0xFF, 0x93, 0xCF, 0xB4, 0x08, 0x06, 0xCF, 0xCF,
+            0xB4, 0x04, 0x07, 0xCF, 0xB4, 0x04, 0x07, 0x80, 0xFF, 0xD9,
+        ];
+        let sycc_pre = decode(FIX_SYCC_PRE_JP2, DecodeOptions { use_container_cs: true, indexed: false, smask_in_data: 2, expected_color_comps: None }).expect("sYCC premultiplied");
+        assert!(sycc_pre.unpremultiplied);
+        assert_eq!(sycc_pre.alpha.as_deref(), Some(&[128u8][..]));
+        assert!(
+            sycc_pre.data.iter().all(|&c| c.abs_diff(100) <= 2),
+            "expected neutral grey ~100, got {:?}",
+            sycc_pre.data
+        );
+
+        // Oversized aggregate J2K dimensions (32768x32768x3) are rejected before allocation.
+        let mut huge = Vec::new();
+        huge.extend_from_slice(&[0xFF, 0x4F, 0xFF, 0x51, 0x00, 47, 0x00, 0x00]);
+        huge.extend_from_slice(&32768u32.to_be_bytes());
+        huge.extend_from_slice(&32768u32.to_be_bytes());
+        huge.extend_from_slice(&0u32.to_be_bytes());
+        huge.extend_from_slice(&0u32.to_be_bytes());
+        huge.extend_from_slice(&32768u32.to_be_bytes());
+        huge.extend_from_slice(&32768u32.to_be_bytes());
+        huge.extend_from_slice(&0u32.to_be_bytes());
+        huge.extend_from_slice(&0u32.to_be_bytes());
+        huge.extend_from_slice(&3u16.to_be_bytes());
+        huge.extend_from_slice(&[7, 1, 1, 7, 1, 1, 7, 1, 1, 0xFF, 0xD9]);
+        assert!(decode(&huge, DecodeOptions::default()).is_err());
+
+        // Malformed SOT with Psot < 12 must return Err rather than looping infinitely.
+        let mut bad_sot = Vec::new();
+        bad_sot.extend_from_slice(&[0xFF, 0x4F, 0xFF, 0x51, 0x00, 41, 0x00, 0x00]);
+        for v in [1u32, 1, 0, 0, 1, 1, 0, 0] {
+            bad_sot.extend_from_slice(&v.to_be_bytes());
         }
+        bad_sot.extend_from_slice(&1u16.to_be_bytes());
+        bad_sot.extend_from_slice(&[7, 1, 1]);
+        bad_sot.extend_from_slice(&[0xFF, 0x90, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x01, 0xFF, 0xD9]);
+        assert!(decode(&bad_sot, DecodeOptions::default()).is_err());
+
+        // Raw 2-component Indexed J2K with /SMaskInData 1: comp 0 preserves 2-bit index, comp 1 normalizes to opacity.
+        let mut idx2 = Vec::new();
+        idx2.extend_from_slice(&[0xFF, 0x4F, 0xFF, 0x51, 0x00, 44, 0x00, 0x00]);
+        for v in [1u32, 1, 0, 0, 1, 1, 0, 0] {
+            idx2.extend_from_slice(&v.to_be_bytes());
+        }
+        idx2.extend_from_slice(&2u16.to_be_bytes());
+        // Both comps 2-bit unsigned (empty packets decode centered 0 -> +2 = raw 2; opacity scales 2/3 -> 170).
+        idx2.extend_from_slice(&[1, 1, 1, 1, 1, 1]);
+        idx2.extend_from_slice(&[0xFF, 0x52, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x04, 0x04, 0x00, 0x01]);
+        idx2.extend_from_slice(&[0xFF, 0x5C, 0x00, 0x04, 0x20, 0x10]);
+        idx2.extend_from_slice(&[0xFF, 0x90, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x01, 0xFF, 0x93, 0x00, 0x00, 0xFF, 0xD9]);
+        let idx2_img = decode(&idx2, DecodeOptions { use_container_cs: false, indexed: true, smask_in_data: 1, expected_color_comps: Some(1) }).expect("indexed 2-comp");
+        assert_eq!(idx2_img.ncomp, 1);
+        assert_eq!(idx2_img.data, vec![2]);
+        assert_eq!(idx2_img.alpha.as_deref(), Some(&[170u8][..]));
+
+        // R21: Raw 4-component J2K with explicit `/DeviceRGB` (expected_color_comps = 3) + `/SMaskInData 1`
+        // extracts the 4th component as opacity instead of defaulting to CMYK.
+        let mut rgba4 = Vec::new();
+        rgba4.extend_from_slice(&[0xFF, 0x4F, 0xFF, 0x51, 0x00, 50, 0x00, 0x00]);
+        for v in [1u32, 1, 0, 0, 1, 1, 0, 0] {
+            rgba4.extend_from_slice(&v.to_be_bytes());
+        }
+        rgba4.extend_from_slice(&4u16.to_be_bytes());
+        rgba4.extend_from_slice(&[7, 1, 1, 7, 1, 1, 7, 1, 1, 7, 1, 1]);
+        rgba4.extend_from_slice(&[0xFF, 0x52, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x04, 0x04, 0x00, 0x01]);
+        rgba4.extend_from_slice(&[0xFF, 0x5C, 0x00, 0x04, 0x20, 0x40]);
+        rgba4.extend_from_slice(&[0xFF, 0x90, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0x00, 0x01, 0xFF, 0x93, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xD9]);
+        let rgba4_img = decode(&rgba4, DecodeOptions { use_container_cs: false, indexed: false, smask_in_data: 1, expected_color_comps: Some(3) }).expect("raw 4-comp RGB+alpha");
+        assert_eq!((rgba4_img.ncomp, rgba4_img.color_space), (3, JpxColorSpace::Rgb));
+        assert_eq!(rgba4_img.alpha.as_deref(), Some(&[128u8][..]));
+
+        // R17: Overflowing JP2 extended box length (`xlbox = u64::MAX`) returns Err without panicking.
+        let mut ovf_jp2 = Vec::new();
+        ovf_jp2.extend_from_slice(&JP2_SIG);
+        ovf_jp2.extend_from_slice(&1u32.to_be_bytes());
+        ovf_jp2.extend_from_slice(b"jp2h");
+        ovf_jp2.extend_from_slice(&u64::MAX.to_be_bytes());
+        ovf_jp2.extend_from_slice(&1u32.to_be_bytes());
+        ovf_jp2.extend_from_slice(b"colr");
+        ovf_jp2.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert!(decode(&ovf_jp2, DecodeOptions::default()).is_err());
+
+        // R20: High bit-plane index (`mb >= 32` via large RGN shift) decodes safely without shift-overflow panic.
+        let mut cb_hi = CodeBlock::new(0, 0, 2, 2);
+        cb_hi.included = true;
+        cb_hi.total_passes = 1;
+        cb_hi.segs.push(CodeBlockSeg { passes: 1, raw: false, data: vec![0xFF, 0xFF] });
+        let (mags_hi, _, _, _) = decode_codeblock(&cb_hi, BandType::Ll, 45, 0);
+        assert_eq!(mags_hi.len(), 4);
     }
 
     #[test]

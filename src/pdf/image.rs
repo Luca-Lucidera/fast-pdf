@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use super::ccitt;
 use super::color::{default_cmyk, parse_icc, ColorSpace, CsCache, IccProfile};
 use super::document::Document;
 use super::jpeg;
@@ -29,6 +30,8 @@ pub struct ImageSource {
     dct: bool,
     jpx: bool,
     ccitt: bool,
+    ccitt_black_is_1: bool,
+    smask_in_data: u8,
     unsupported: bool,
     color_transform: Option<bool>,
     bpc: u32,
@@ -40,6 +43,9 @@ pub struct ImageSource {
     color_key: Option<Vec<i64>>,
 }
 
+/// Upper bound on decoded sample/RGBA buffer size (256 MiB = 64 MP RGBA).
+const MAX_IMAGE_BYTES: usize = 256 << 20;
+
 struct Samples {
     w: usize,
     h: usize,
@@ -48,6 +54,7 @@ struct Samples {
     /// Optional alpha channel decoded directly from the image container (e.g. JP2 `cdef`).
     alpha: Option<Vec<u8>>,
     alpha_premultiplied: bool,
+    unpremultiplied: bool,
     /// Implicit colour space & optional ICC profile from JP2 container when PDF omits `/ColorSpace`.
     jpx_cs: Option<jpx::JpxColorSpace>,
     jpx_icc: Option<Vec<u8>>,
@@ -78,7 +85,8 @@ impl ImageSource {
         let ccitt = matches!(last, "CCITTFaxDecode" | "CCF");
         let unsupported = last == "JBIG2Decode";
         let mut color_transform = None;
-        if dct {
+        let mut ccitt_black_is_1 = false;
+        if dct || ccitt {
             let parms = d.get("DecodeParms").or_else(|| d.get("DP")).map(|p| doc.resolve(p));
             let pd = match parms {
                 Some(Obj::Dict(pd)) => Some(pd),
@@ -86,17 +94,25 @@ impl ImageSource {
                 _ => None,
             };
             if let Some(pd) = pd {
-                color_transform = doc.get_int(&pd, "ColorTransform").map(|v| v != 0);
+                if dct {
+                    color_transform = doc.get_int(&pd, "ColorTransform").map(|v| v != 0);
+                } else {
+                    ccitt_black_is_1 = doc.get(&pd, "BlackIs1").as_bool().unwrap_or(false);
+                }
             }
         }
+        let smask_in_data = doc.get_int(d, "SMaskInData").unwrap_or(0).clamp(0, 2) as u8;
         let cs = if stencil { None } else { d.get("ColorSpace").or_else(|| d.get("CS")).map(|o| ColorSpace::parse(doc, o, cs_res, cs_cache, 0)) };
         let decode = doc.get_nums(d, "Decode").or_else(|| doc.get_nums(d, "D")).map(|v| v.iter().map(|x| *x as f32).collect());
         let mut smask = None;
         let mut mask = None;
         let mut color_key = None;
         if depth == 0 && !stencil {
-            if let Obj::Stream(s) = doc.get(d, "SMask") {
-                smask = Some(Arc::new(ImageSource::new(doc, &s, 0, None, cs_cache, depth + 1)));
+            // PDF Table 89: ignore external /SMask on JPX images when /SMaskInData is nonzero.
+            if !(jpx && smask_in_data != 0) {
+                if let Obj::Stream(s) = doc.get(d, "SMask") {
+                    smask = Some(Arc::new(ImageSource::new(doc, &s, 0, None, cs_cache, depth + 1)));
+                }
             }
             match doc.get(d, "Mask") {
                 Obj::Stream(s) => mask = Some(Arc::new(ImageSource::new(doc, &s, 0, None, cs_cache, depth + 1))),
@@ -104,7 +120,7 @@ impl ImageSource {
                 _ => {}
             }
         }
-        ImageSource { id, width, height, stream: stream.clone(), dct, jpx, ccitt, unsupported, color_transform, bpc, stencil, cs, decode, smask, mask, color_key }
+        ImageSource { id, width, height, stream: stream.clone(), dct, jpx, ccitt, ccitt_black_is_1, smask_in_data, unsupported, color_transform, bpc, stencil, cs, decode, smask, mask, color_key }
     }
 
     /// Largest sample grid among the image and its masks (drives mip level selection).
@@ -121,22 +137,49 @@ impl ImageSource {
         if self.unsupported || self.width == 0 || self.height == 0 {
             return None;
         }
+        let within_budget = |w: usize, h: usize, n: usize| -> bool {
+            w.checked_mul(h).and_then(|px| px.checked_mul(n.max(4))).map_or(false, |b| b <= MAX_IMAGE_BYTES)
+        };
         if self.dct {
             let ds = doc.decode_stream(&self.stream);
             let shift = level.min(3) as u32;
             let j = jpeg::decode(&ds, shift, self.color_transform).ok()?;
-            return Some(Samples { w: j.width, h: j.height, n: j.ncomp, data: j.data, alpha: None, alpha_premultiplied: false, jpx_cs: None, jpx_icc: None, level_done: shift as u8 });
+            if !within_budget(j.width, j.height, j.ncomp) {
+                return None;
+            }
+            return Some(Samples { w: j.width, h: j.height, n: j.ncomp, data: j.data, alpha: None, alpha_premultiplied: false, unpremultiplied: false, jpx_cs: None, jpx_icc: None, level_done: shift as u8 });
         }
         if self.jpx {
             let ds = doc.decode_stream(&self.stream);
-            let j = jpx::decode(&ds).ok()?;
-            return Some(Samples { w: j.width, h: j.height, n: j.ncomp, data: j.data, alpha: j.alpha, alpha_premultiplied: j.alpha_premultiplied, jpx_cs: Some(j.color_space), jpx_icc: j.icc_profile, level_done: 0 });
+            let indexed = matches!(self.cs.as_deref(), Some(ColorSpace::Indexed { .. }));
+            let opts = jpx::DecodeOptions {
+                use_container_cs: self.cs.is_none(),
+                indexed,
+                smask_in_data: self.smask_in_data,
+                expected_color_comps: self.cs.as_ref().map(|c| c.ncomp()),
+            };
+            let j = jpx::decode(&ds, opts).ok()?;
+            if !within_budget(j.width, j.height, j.ncomp) {
+                return None;
+            }
+            return Some(Samples { w: j.width, h: j.height, n: j.ncomp, data: j.data, alpha: j.alpha, alpha_premultiplied: j.alpha_premultiplied, unpremultiplied: j.unpremultiplied, jpx_cs: Some(j.color_space), jpx_icc: j.icc_profile, level_done: 0 });
         }
-        let raw = doc.stream_bytes(&self.stream);
         let n = if self.stencil { 1 } else { self.cs.as_ref().map(|c| c.ncomp()).unwrap_or(1).max(1) };
+        if !within_budget(self.width, self.height, n) {
+            return None;
+        }
+        let mut raw = doc.stream_bytes(&self.stream);
+        if self.ccitt {
+            let row_bytes = (self.width + 7) / 8;
+            if let Some(need) = row_bytes.checked_mul(self.height) {
+                if need <= ccitt::MAX_DECODED_BYTES && raw.len() < need {
+                    raw.resize(need, if self.ccitt_black_is_1 { 0x00 } else { 0xFF });
+                }
+            }
+        }
         let indexed = matches!(self.cs.as_deref(), Some(ColorSpace::Indexed { .. }));
         let data = unpack(&raw, self.width, self.height, n, self.bpc, indexed);
-        Some(Samples { w: self.width, h: self.height, n, data, alpha: None, alpha_premultiplied: false, jpx_cs: None, jpx_icc: None, level_done: 0 })
+        Some(Samples { w: self.width, h: self.height, n, data, alpha: None, alpha_premultiplied: false, unpremultiplied: false, jpx_cs: None, jpx_icc: None, level_done: 0 })
     }
 
     /// Timing breakdown for diagnostics: (description, stream/entropy decode ms, total decode ms).
@@ -155,7 +198,8 @@ impl ImageSource {
     /// Decodes this image as a coverage mask (stencil or soft mask).
     fn decode_alpha(&self, doc: &Document, level: u8) -> Option<(usize, usize, Vec<u8>)> {
         let s = self.samples(doc, level)?;
-        let inverted = matches!(self.decode.as_deref(), Some([a, b, ..]) if a > b);
+        // ISO 32000-1 §7.4.9 / Table 89: JPX soft masks ignore /Decode; only stencil ImageMasks honor it.
+        let inverted = (!self.jpx || self.stencil) && matches!(self.decode.as_deref(), Some([a, b, ..]) if a > b);
         // Stencil: sample 0 paints (unless /Decode [1 0]); soft mask: sample is the alpha.
         let invert = if self.stencil { !inverted } else { inverted };
         let mut a: Vec<u8> = if s.n == 1 { s.data } else { s.data.chunks_exact(s.n).map(|c| c[0]).collect() };
@@ -199,7 +243,7 @@ impl ImageSource {
         };
         let level = own_level(self.width, self.height);
         let Some(s) = self.samples(doc, level) else { return empty() };
-        let Samples { mut w, mut h, n, data: mut samples, alpha: jpx_alpha, alpha_premultiplied, jpx_cs, jpx_icc, level_done } = s;
+        let Samples { mut w, mut h, n, data: mut samples, alpha: jpx_alpha, alpha_premultiplied, unpremultiplied: jpx_unpremultiplied, jpx_cs, jpx_icc, level_done } = s;
         // Colour space: must agree with the sample layout (ISO 32000 allows JPXDecode to omit /ColorSpace).
         let cs: Arc<ColorSpace> = match &self.cs {
             Some(cs) if cs.ncomp() == n => cs.clone(),
@@ -238,9 +282,9 @@ impl ImageSource {
                 alpha = Some(samples.chunks_exact(n).map(|px| if px.iter().zip(&rng).all(|(v, (lo, hi))| (*v as i64) >= *lo && (*v as i64) <= *hi) { 0 } else { 255 }).collect());
             }
         }
-        // /Decode
+        // /Decode (ISO 32000-1 §7.4.9: ignored for ordinary JPXDecode images; masks are handled in decode_alpha).
         if let Some(dec) = &self.decode {
-            if !indexed && !matches!(&*cs, ColorSpace::Lab { .. }) && dec.len() >= 2 * n {
+            if !self.jpx && !indexed && !matches!(&*cs, ColorSpace::Lab { .. }) && dec.len() >= 2 * n {
                 let non_default = (0..n).any(|i| (dec[2 * i] - 0.0).abs() > 1e-3 || (dec[2 * i + 1] - 1.0).abs() > 1e-3);
                 if non_default {
                     let luts: Vec<[u8; 256]> = (0..n)
@@ -261,6 +305,21 @@ impl ImageSource {
                 }
             }
         }
+        // ISO 32000-1 Table 89: honor JPX opacity only when /SMaskInData is 1 or 2;
+        // undo preblending (/SMaskInData 2 or JP2 premultiplied opacity) in the source colour space.
+        let use_jpx_alpha = self.smask_in_data != 0;
+        if use_jpx_alpha && !jpx_unpremultiplied && (self.smask_in_data == 2 || alpha_premultiplied) {
+            if let Some(ja) = &jpx_alpha {
+                for (px, &a) in samples.chunks_exact_mut(n).zip(ja) {
+                    let a = a as u32;
+                    if a != 0 && a != 255 {
+                        for v in px.iter_mut() {
+                            *v = ((*v as u32 * 255 + a / 2) / a).min(255) as u8;
+                        }
+                    }
+                }
+            }
+        }
         // Colour conversion.
         let mut rgba = vec![0u8; w * h * 4];
         if samples.len() < w * h * n {
@@ -276,14 +335,13 @@ impl ImageSource {
             }
         }
         let mut has_alpha = alpha.is_some();
-        if let Some(ja) = &jpx_alpha {
-            for (px, &a) in rgba.chunks_exact_mut(4).zip(ja) {
-                px[3] = if has_alpha { ((px[3] as u32 * a as u32 + 127) / 255) as u8 } else { a };
+        if use_jpx_alpha {
+            if let Some(ja) = &jpx_alpha {
+                for (px, &a) in rgba.chunks_exact_mut(4).zip(ja) {
+                    px[3] = if has_alpha { ((px[3] as u32 * a as u32 + 127) / 255) as u8 } else { a };
+                }
+                has_alpha = true;
             }
-            if alpha_premultiplied {
-                unpremultiply(&mut rgba);
-            }
-            has_alpha = true;
         }
         // Remaining mip levels.
         let mut lv = level_done;
@@ -304,6 +362,9 @@ impl ImageSource {
         let m = self.smask.as_ref().or(self.mask.as_ref()).and_then(|m| m.decode_alpha(doc, own_level(m.width, m.height)));
         if let Some((mw, mh, mut ma)) = m {
             let (tw, th) = (w.max(mw), h.max(mh));
+            if tw.checked_mul(th).and_then(|px| px.checked_mul(4)).map_or(true, |b| b > MAX_IMAGE_BYTES) {
+                return empty();
+            }
             if (tw, th) != (w, h) {
                 rgba = resize(&rgba, w, h, 4, tw, th);
                 w = tw;
@@ -667,5 +728,134 @@ mod tests {
         let (w, h, rgba) = crate::pdf::render::render_page(&pdf, &dl, 1.0);
         assert_eq!((w, h), (8, 8));
         assert_eq!(&rgba[0..4], &[128, 128, 128, 255]);
+    }
+
+    #[test]
+    fn jpx_smask_in_data_decode_and_explicit_colorspace() {
+        // 1x1 red JP2 with zero opacity (OpenJPEG-encoded).
+        const RED_ALPHA0_JP2: &[u8] = &[
+            0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A, 0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x6A, 0x70, 0x32, 0x20, 0x00, 0x00, 0x00, 0x00,
+            0x6A, 0x70, 0x32, 0x20, 0x00, 0x00, 0x00, 0x4F, 0x6A, 0x70, 0x32, 0x68, 0x00, 0x00, 0x00, 0x16, 0x69, 0x68, 0x64, 0x72, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x00, 0x04, 0x07, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x63, 0x6F, 0x6C, 0x72, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x22, 0x63, 0x64, 0x65,
+            0x66, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x99, 0x6A, 0x70, 0x32, 0x63, 0xFF, 0x4F, 0xFF, 0x51, 0x00, 0x32, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x07, 0x01, 0x01, 0x07, 0x01, 0x01, 0x07,
+            0x01, 0x01, 0x07, 0x01, 0x01, 0xFF, 0x52, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x04, 0x04, 0x00, 0x01, 0xFF, 0x5C, 0x00, 0x04, 0x40, 0x40, 0xFF, 0x64, 0x00,
+            0x25, 0x00, 0x01, 0x43, 0x72, 0x65, 0x61, 0x74, 0x65, 0x64, 0x20, 0x62, 0x79, 0x20, 0x4F, 0x70, 0x65, 0x6E, 0x4A, 0x50, 0x45, 0x47, 0x20, 0x76, 0x65, 0x72, 0x73, 0x69,
+            0x6F, 0x6E, 0x20, 0x32, 0x2E, 0x35, 0x2E, 0x34, 0xFF, 0x90, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1E, 0x00, 0x01, 0xFF, 0x93, 0xCF, 0xB4, 0x04, 0x00, 0xDF, 0x80,
+            0x08, 0x07, 0xDF, 0x80, 0x08, 0x07, 0xDF, 0x80, 0x08, 0x07, 0xFF, 0xD9,
+        ];
+        // 1x1 premultiplied red (128, 0, 0) with alpha=128 (OpenJPEG-encoded).
+        const RED_PRE_JP2: &[u8] = &[
+            0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A, 0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x6A, 0x70, 0x32, 0x20, 0x00, 0x00, 0x00, 0x00,
+            0x6A, 0x70, 0x32, 0x20, 0x00, 0x00, 0x00, 0x4F, 0x6A, 0x70, 0x32, 0x68, 0x00, 0x00, 0x00, 0x16, 0x69, 0x68, 0x64, 0x72, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x00, 0x04, 0x07, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x63, 0x6F, 0x6C, 0x72, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x22, 0x63, 0x64, 0x65,
+            0x66, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x93, 0x6A, 0x70, 0x32, 0x63, 0xFF, 0x4F, 0xFF, 0x51, 0x00, 0x32, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x07, 0x01, 0x01, 0x07, 0x01, 0x01, 0x07,
+            0x01, 0x01, 0x07, 0x01, 0x01, 0xFF, 0x52, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x04, 0x04, 0x00, 0x01, 0xFF, 0x5C, 0x00, 0x04, 0x40, 0x40, 0xFF, 0x64, 0x00,
+            0x25, 0x00, 0x01, 0x43, 0x72, 0x65, 0x61, 0x74, 0x65, 0x64, 0x20, 0x62, 0x79, 0x20, 0x4F, 0x70, 0x65, 0x6E, 0x4A, 0x50, 0x45, 0x47, 0x20, 0x76, 0x65, 0x72, 0x73, 0x69,
+            0x6F, 0x6E, 0x20, 0x32, 0x2E, 0x35, 0x2E, 0x34, 0xFF, 0x90, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x00, 0x01, 0xFF, 0x93, 0x80, 0xDF, 0x80, 0x08, 0x07, 0xDF,
+            0x80, 0x08, 0x07, 0x80, 0xFF, 0xD9,
+        ];
+        // 1x1 gray=32 JP2 (OpenJPEG-encoded).
+        const GRAY32_JP2: &[u8] = &[
+            0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A, 0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x6A, 0x70, 0x32, 0x20, 0x00, 0x00, 0x00, 0x00,
+            0x6A, 0x70, 0x32, 0x20, 0x00, 0x00, 0x00, 0x2D, 0x6A, 0x70, 0x32, 0x68, 0x00, 0x00, 0x00, 0x16, 0x69, 0x68, 0x64, 0x72, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x00, 0x01, 0x07, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x63, 0x6F, 0x6C, 0x72, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x84, 0x6A, 0x70, 0x32,
+            0x63, 0xFF, 0x4F, 0xFF, 0x51, 0x00, 0x29, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x01, 0xFF, 0x52, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+            0x04, 0x04, 0x00, 0x01, 0xFF, 0x5C, 0x00, 0x04, 0x40, 0x40, 0xFF, 0x64, 0x00, 0x25, 0x00, 0x01, 0x43, 0x72, 0x65, 0x61, 0x74, 0x65, 0x64, 0x20, 0x62, 0x79, 0x20, 0x4F,
+            0x70, 0x65, 0x6E, 0x4A, 0x50, 0x45, 0x47, 0x20, 0x76, 0x65, 0x72, 0x73, 0x69, 0x6F, 0x6E, 0x20, 0x32, 0x2E, 0x35, 0x2E, 0x34, 0xFF, 0x90, 0x00, 0x0A, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x12, 0x00, 0x01, 0xFF, 0x93, 0xCF, 0xB4, 0x04, 0x08, 0xFF, 0xD9,
+        ];
+        // 1x1 sYCC (96, 120, 164) JP2 (OpenJPEG-encoded).
+        const SYCC_JP2: &[u8] = &[
+            0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A, 0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x6A, 0x70, 0x32, 0x20, 0x00, 0x00, 0x00, 0x00,
+            0x6A, 0x70, 0x32, 0x20, 0x00, 0x00, 0x00, 0x2D, 0x6A, 0x70, 0x32, 0x68, 0x00, 0x00, 0x00, 0x16, 0x69, 0x68, 0x64, 0x72, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x00, 0x03, 0x07, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x63, 0x6F, 0x6C, 0x72, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0x00, 0x00, 0x00, 0x93, 0x6A, 0x70, 0x32,
+            0x63, 0xFF, 0x4F, 0xFF, 0x51, 0x00, 0x2F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x07, 0x01, 0x01, 0x07, 0x01, 0x01, 0x07, 0x01, 0x01, 0xFF, 0x52, 0x00, 0x0C,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x04, 0x04, 0x00, 0x01, 0xFF, 0x5C, 0x00, 0x04, 0x40, 0x40, 0xFF, 0x64, 0x00, 0x25, 0x00, 0x01, 0x43, 0x72, 0x65, 0x61, 0x74, 0x65,
+            0x64, 0x20, 0x62, 0x79, 0x20, 0x4F, 0x70, 0x65, 0x6E, 0x4A, 0x50, 0x45, 0x47, 0x20, 0x76, 0x65, 0x72, 0x73, 0x69, 0x6F, 0x6E, 0x20, 0x32, 0x2E, 0x35, 0x2E, 0x34, 0xFF,
+            0x90, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1B, 0x00, 0x01, 0xFF, 0x93, 0xC7, 0xD4, 0x02, 0x07, 0xC1, 0xF2, 0x01, 0x07, 0xC7, 0xD4, 0x04, 0x04, 0x5F, 0xFF, 0xD9,
+        ];
+
+        let render_one = |dict: &str, bytes: &[u8], content: &str| -> [u8; 3] {
+            let pdf = crate::pdf::Pdf::from_bytes(build_minimal_pdf(dict, bytes, content)).expect("pdf opens");
+            let dl = pdf.display_list(0, false);
+            let (_, _, rgba) = crate::pdf::render::render_page(&pdf, &dl, 1.0);
+            [rgba[0], rgba[1], rgba[2]]
+        };
+
+        // Green background under red JP2 with zero opacity:
+        // /SMaskInData absent or 0 -> opacity ignored -> renders opaque red (255,0,0).
+        let over_green = "0 1 0 rg 0 0 8 8 re f 8 0 0 8 0 0 cm /Im0 Do";
+        assert_eq!(render_one("/Width 1 /Height 1 /Filter /JPXDecode", RED_ALPHA0_JP2, over_green), [255, 0, 0]);
+        assert_eq!(render_one("/Width 1 /Height 1 /SMaskInData 0 /Filter /JPXDecode", RED_ALPHA0_JP2, over_green), [255, 0, 0]);
+        // /SMaskInData 1 -> zero opacity reveals green background (0,255,0).
+        assert_eq!(render_one("/Width 1 /Height 1 /SMaskInData 1 /Filter /JPXDecode", RED_ALPHA0_JP2, over_green), [0, 255, 0]);
+        // /SMaskInData 2 -> premultiplied (128,0,0) with alpha 128 unpremultiplies to full red (255,0,0) blended 50% over black -> (~128,0,0).
+        let over_black = "0 0 0 rg 0 0 8 8 re f 8 0 0 8 0 0 cm /Im0 Do";
+        let pre_rgb = render_one("/Width 1 /Height 1 /SMaskInData 2 /Filter /JPXDecode", RED_PRE_JP2, over_black);
+        assert!(pre_rgb[0].abs_diff(128) <= 1 && pre_rgb[1] == 0 && pre_rgb[2] == 0, "got {pre_rgb:?}");
+
+        // /Decode [1 0] must be ignored on ordinary JPXDecode images (gray 32 stays 32, not 223).
+        assert_eq!(render_one("/Width 1 /Height 1 /Decode [1 0] /Filter /JPXDecode", GRAY32_JP2, "8 0 0 8 0 0 cm /Im0 Do"), [32, 32, 32]);
+
+        // Explicit PDF /ColorSpace /DeviceRGB overrides JP2 sYCC colr box.
+        assert_eq!(
+            render_one("/Width 1 /Height 1 /ColorSpace /DeviceRGB /Filter /JPXDecode", SYCC_JP2, "8 0 0 8 0 0 cm /Im0 Do"),
+            [96, 120, 164]
+        );
+
+        // JPX soft mask (/SMask) must ignore /Decode [1 0] (only JPX stencils honor /Decode).
+        let mut smask_pdf = Vec::new();
+        let mut offs = vec![0usize];
+        smask_pdf.extend_from_slice(b"%PDF-1.4\n");
+        let push_obj = |pdf: &mut Vec<u8>, offs: &mut Vec<usize>, num: usize, body: &[u8]| {
+            offs.push(pdf.len());
+            pdf.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        };
+        push_obj(&mut smask_pdf, &mut offs, 1, b"<< /Type /Catalog /Pages 2 0 R >>");
+        push_obj(&mut smask_pdf, &mut offs, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        push_obj(&mut smask_pdf, &mut offs, 3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 8] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 6 0 R >>");
+        push_obj(&mut smask_pdf, &mut offs, 4, b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB /SMask 5 0 R /Length 3 >>\nstream\n\x00\x00\x00\nendstream");
+        let mut sm_obj = Vec::new();
+        sm_obj.extend_from_slice(format!("<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Decode [1 0] /Filter /JPXDecode /Length {} >>\nstream\n", GRAY32_JP2.len()).as_bytes());
+        sm_obj.extend_from_slice(GRAY32_JP2);
+        sm_obj.extend_from_slice(b"\nendstream");
+        push_obj(&mut smask_pdf, &mut offs, 5, &sm_obj);
+        let c = b"8 0 0 8 0 0 cm /Im0 Do";
+        let c_obj = format!("<< /Length {} >>\nstream\n{}\nendstream", c.len(), std::str::from_utf8(c).unwrap());
+        push_obj(&mut smask_pdf, &mut offs, 6, c_obj.as_bytes());
+        let xref = smask_pdf.len();
+        smask_pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offs.len()).as_bytes());
+        for &o in &offs[1..] {
+            smask_pdf.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        smask_pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", offs.len()).as_bytes());
+        let pdf = crate::pdf::Pdf::from_bytes(smask_pdf).expect("smask pdf");
+        let dl = pdf.display_list(0, false);
+        let (_, _, rgba) = crate::pdf::render::render_page(&pdf, &dl, 1.0);
+        // Black image with alpha=32/255 over white background -> ~223 on all 3 channels (neither blank white 255 nor inverted 32).
+        assert!(
+            rgba[0..3].iter().all(|&c| c.abs_diff(223) <= 2),
+            "JPX SMask should ignore /Decode [1 0], got rgb={:?}",
+            &rgba[0..3]
+        );
+
+        // Oversized CCITT image dimensions (65536x65536) must be rejected safely without OOM.
+        let huge_pdf = crate::pdf::Pdf::from_bytes(build_minimal_pdf(
+            "/Width 65536 /Height 65536 /BitsPerComponent 1 /ImageMask true /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 65536 >>",
+            &[],
+            "8 0 0 8 0 0 cm /Im0 Do",
+        ))
+        .expect("huge pdf opens");
+        let dl = huge_pdf.display_list(0, false);
+        let (w, h, _) = crate::pdf::render::render_page(&huge_pdf, &dl, 1.0);
+        assert_eq!((w, h), (8, 8));
     }
 }

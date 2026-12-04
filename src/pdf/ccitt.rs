@@ -770,19 +770,27 @@ fn set_run(row: &mut [u8], start: usize, end: usize, set_one: bool) {
     }
 }
 
+/// Safety cap on decoded CCITT bytes to prevent oversized PDF metadata from triggering OOM.
+pub const MAX_DECODED_BYTES: usize = 64 << 20;
+
 /// Decodes a CCITT-encoded bitstream according to `params`.
 ///
-/// `max_rows` provides an upper bound when `params.rows == 0` (e.g. from an Image XObject's `/Height`).
-pub fn decode(data: &[u8], params: &CcittParams, max_rows: Option<usize>) -> Vec<u8> {
+/// Per ISO 32000-1 Table 11, when `end_of_block` is `true`, EOFB/RTC terminates decoding and
+/// overrides `rows`. When `end_of_block` is `false` and `rows > 0`, at most `rows` lines are decoded.
+pub fn decode(data: &[u8], params: &CcittParams) -> Vec<u8> {
     let cols = params.columns.max(1);
     let row_bytes = (cols + 7) / 8;
-    let target_rows = if params.rows > 0 {
-        Some(params.rows)
+    let max_safe_rows = MAX_DECODED_BYTES / row_bytes.max(1);
+    if max_safe_rows == 0 {
+        return Vec::new();
+    }
+    let row_limit = if !params.end_of_block && params.rows > 0 {
+        Some(params.rows.min(max_safe_rows))
     } else {
-        max_rows.filter(|&h| h > 0)
+        None
     };
-    let cap_rows = target_rows.unwrap_or(256).min(1 << 16);
-    let mut out = Vec::with_capacity(cap_rows * row_bytes);
+    let cap_rows = row_limit.unwrap_or(256).min(max_safe_rows).min(4096);
+    let mut out = Vec::with_capacity(cap_rows.saturating_mul(row_bytes));
 
     let mut br = BitReader::new(data);
     let mut ref_changes: Vec<usize> = vec![cols, cols];
@@ -792,8 +800,8 @@ pub fn decode(data: &[u8], params: &CcittParams, max_rows: Option<usize>) -> Vec
 
     // Group 4 (K < 0)
     if params.k < 0 {
-        while !br.eof() {
-            if let Some(lim) = target_rows {
+        while !br.eof() && rows_decoded < max_safe_rows {
+            if let Some(lim) = row_limit {
                 if rows_decoded >= lim {
                     break;
                 }
@@ -822,17 +830,12 @@ pub fn decode(data: &[u8], params: &CcittParams, max_rows: Option<usize>) -> Vec
                 }
                 Err(()) => {
                     // Emit partial line if we made progress, then stop (G4 has no per-line EOL resync).
-                    if !cur_changes.is_empty() && target_rows.map(|lim| rows_decoded < lim).unwrap_or(true) {
+                    if !cur_changes.is_empty() && row_limit.map(|lim| rows_decoded < lim).unwrap_or(true) {
                         pack_row(&cur_changes, cols, params.black_is_1, &mut out);
-                        rows_decoded += 1;
                     }
                     break;
                 }
             }
-        }
-        if rows_decoded < target_rows.unwrap_or(0) {
-            let fill = if params.black_is_1 { 0x00u8 } else { 0xFFu8 };
-            out.resize(target_rows.unwrap() * row_bytes, fill);
         }
         return out;
     }
@@ -841,8 +844,8 @@ pub fn decode(data: &[u8], params: &CcittParams, max_rows: Option<usize>) -> Vec
     let mut consecutive_eols = 0usize;
     let mut seen_first_eol = false;
 
-    while !br.eof() {
-        if let Some(lim) = target_rows {
+    while !br.eof() && rows_decoded < max_safe_rows {
+        if let Some(lim) = row_limit {
             if rows_decoded >= lim {
                 break;
             }
@@ -927,13 +930,6 @@ pub fn decode(data: &[u8], params: &CcittParams, max_rows: Option<usize>) -> Vec
                     break;
                 }
             }
-        }
-    }
-
-    if let Some(lim) = target_rows {
-        if rows_decoded < lim {
-            let fill = if params.black_is_1 { 0x00u8 } else { 0xFFu8 };
-            out.resize(lim * row_bytes, fill);
         }
     }
 
@@ -1058,7 +1054,7 @@ mod tests {
         let bytes = bw.finish();
 
         let p = CcittParams { k: -1, columns: 16, rows: 4, black_is_1: false, ..Default::default() };
-        let dec = decode(&bytes, &p, None);
+        let dec = decode(&bytes, &p);
         assert_eq!(dec, vec![
             0b1111_0000, 0b1111_1111,
             0b1110_0000, 0b0111_1111,
@@ -1068,7 +1064,7 @@ mod tests {
 
         // Same stream with BlackIs1 = true should be bitwise inverted.
         let p_inv = CcittParams { black_is_1: true, ..p };
-        let dec_inv = decode(&bytes, &p_inv, None);
+        let dec_inv = decode(&bytes, &p_inv);
         let expected_inv: Vec<u8> = dec.iter().map(|b| !b).collect();
         assert_eq!(dec_inv, expected_inv);
     }
@@ -1094,7 +1090,7 @@ mod tests {
             black_is_1: true,
             ..Default::default()
         };
-        assert_eq!(decode(&bytes, &p, None), vec![0b0011_1100, 0b1111_1111]);
+        assert_eq!(decode(&bytes, &p), vec![0b0011_1100, 0b1111_1111]);
     }
 
     #[test]
@@ -1129,7 +1125,7 @@ mod tests {
             black_is_1: true,
             ..Default::default()
         };
-        assert_eq!(decode(&bytes, &p, None), vec![0b0111_1110, 0b0011_1100]);
+        assert_eq!(decode(&bytes, &p), vec![0b0111_1110, 0b0011_1100]);
     }
 
     #[test]
@@ -1148,7 +1144,7 @@ mod tests {
             black_is_1: true,
             ..Default::default()
         };
-        let dec = decode(&bytes, &p, None);
+        let dec = decode(&bytes, &p);
         assert_eq!(dec.len(), 250);
         // First 1900 bits = 237 bytes (1896 bits) + 4 zero bits, then 4 one bits + 12 bytes of 0xFF (96 bits).
         assert!(dec[..237].iter().all(|&b| b == 0));
@@ -1157,23 +1153,32 @@ mod tests {
     }
 
     #[test]
-    fn group4_eofb_pads_remaining_rows_white() {
-        // 8x3 image where EOFB arrives after 1 row (4W + 4B).
+    fn end_of_block_overrides_rows_and_bounds_oversized_metadata() {
+        // Two-row G4 stream terminated by EOFB: row 0 = 4W+4B, row 1 = 4W+4B (V(0), V(0)).
         let mut bw = BitWriter::new();
         bw.put(0b001, 3); // H
         bw.put_run(4, false);
         bw.put_run(4, true);
+        bw.put(0b1, 1); // V(0) -> 4
+        bw.put(0b1, 1); // V(0) -> 8
         bw.put_eol();
         bw.put_eol();
         let bytes = bw.finish();
 
-        // BlackIs1=false -> white = 1, black = 0; trailing rows padded with 0xFF (white).
-        let p = CcittParams { k: -1, columns: 8, rows: 0, end_of_block: true, black_is_1: false, ..Default::default() };
-        assert_eq!(decode(&bytes, &p, Some(3)), vec![0b1111_0000, 0xFF, 0xFF]);
+        // With EndOfBlock=true, EOFB determines length (2 rows) regardless of /Rows 1 or /Rows 5.
+        let p_r1 = CcittParams { k: -1, columns: 8, rows: 1, end_of_block: true, black_is_1: false, ..Default::default() };
+        assert_eq!(decode(&bytes, &p_r1), vec![0b1111_0000, 0b1111_0000]);
 
-        // BlackIs1=true -> white = 0, black = 1; trailing rows padded with 0x00 (white).
-        let p2 = CcittParams { black_is_1: true, ..p };
-        assert_eq!(decode(&bytes, &p2, Some(3)), vec![0b0000_1111, 0x00, 0x00]);
+        let p_r5 = CcittParams { rows: 5, ..p_r1.clone() };
+        assert_eq!(decode(&bytes, &p_r5), vec![0b1111_0000, 0b1111_0000]);
+
+        // With EndOfBlock=false, /Rows caps output to 1 row.
+        let p_nob = CcittParams { rows: 1, end_of_block: false, ..p_r1 };
+        assert_eq!(decode(&bytes, &p_nob), vec![0b1111_0000]);
+
+        // Oversized metadata does not overflow or abort.
+        let p_huge = CcittParams { k: -1, columns: 1 << 20, rows: 1 << 20, end_of_block: false, ..Default::default() };
+        assert!(decode(&[], &p_huge).is_empty());
     }
 
     #[test]
@@ -1202,7 +1207,7 @@ mod tests {
             damaged_rows_before_error: 1,
             ..Default::default()
         };
-        let dec = decode(&bytes, &p, None);
+        let dec = decode(&bytes, &p);
         assert_eq!(dec.len(), 3);
         assert_eq!(dec[0], 0b1111_1111);
         assert_eq!(dec[2], 0b0000_1111);
