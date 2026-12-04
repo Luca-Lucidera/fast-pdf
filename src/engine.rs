@@ -2,14 +2,19 @@
 //! cancellation, in-flight de-duplication and a bounded LRU of page display lists.
 //!
 //! The UI thread never parses, decodes or rasterizes: it only describes what it wants
-//! (`set_wanted`) and drains finished results (`drain`).
+//! (`set_wanted_multi`) and drains finished results (`drain`).
+//!
+//! Several documents can be served at once: a job is identified by the generation of its
+//! document plus its `JobKey`, so the tabs and the two panes of a split view never cancel
+//! or shadow each other's work.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::pdf::content::DisplayList;
+use crate::pdf::document::OpenError;
 use crate::pdf::geom::IRect;
 use crate::pdf::render;
 use crate::pdf::Pdf;
@@ -31,6 +36,9 @@ pub enum JobKey {
     /// One tile of a page at `scale` (device pixels per point, in 1/1000).
     Tile { page: u32, scale: u32, tx: u32, ty: u32 },
 }
+
+/// Identity of a job across documents: the document generation and the job inside it.
+pub type JobId = (u64, JobKey);
 
 struct DlEntry {
     slot: Arc<OnceLock<Arc<DisplayList>>>,
@@ -58,11 +66,19 @@ pub struct DocState {
 }
 
 impl DocState {
+    /// Opens an unencrypted document (or one whose user password is empty).
+    #[allow(dead_code)] // password-less entry point kept for the tests and existing callers
     pub fn open(path: &str, generation: u64) -> Result<DocState, String> {
+        DocState::open_with_password(path, None, generation).map_err(|e| e.to_string())
+    }
+
+    /// Opens a document, decrypting it with `password` when it is encrypted. A missing or
+    /// wrong password is reported as `OpenError::PasswordRequired` / `OpenError::WrongPassword`.
+    pub fn open_with_password(path: &str, password: Option<&str>, generation: u64) -> Result<DocState, OpenError> {
         let t = Instant::now();
-        let pdf = Pdf::open(path)?;
+        let pdf = Pdf::open_with_password(path, password)?;
         if pdf.page_count() == 0 {
-            return Err(format!("{path}: nessuna pagina"));
+            return Err(OpenError::Other(format!("{path}: nessuna pagina")));
         }
         let sizes = (0..pdf.page_count()).map(|i| pdf.page_size(i)).collect();
         let name = std::path::Path::new(path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
@@ -124,6 +140,22 @@ impl DocState {
         (dl, spent)
     }
 
+    /// Bytes held by the caches of this document (display lists and decoded images).
+    pub fn cache_bytes(&self) -> usize {
+        self.dls.lock().unwrap().bytes + self.pdf.image_cache.bytes()
+    }
+
+    /// Drops the cached display lists and decoded images. They are rebuilt on demand, so this
+    /// only costs time: used on documents that are open in a tab nobody is looking at.
+    pub fn trim_caches(&self) {
+        {
+            let mut g = self.dls.lock().unwrap();
+            g.map.retain(|_, e| e.bytes == 0);
+            g.bytes = 0;
+        }
+        self.pdf.image_cache.clear();
+    }
+
     /// Scale (px/pt) of the preview render of `page`: roughly constant pixel area.
     pub fn preview_scale(&self, page: usize) -> f32 {
         let (w, h) = self.sizes.get(page).copied().unwrap_or((595.0, 842.0));
@@ -138,7 +170,9 @@ impl DocState {
 }
 
 pub enum Msg {
-    Opened { generation: u64, result: Result<Arc<DocState>, String> },
+    /// Result of `Engine::open` / `Engine::open_with_password`. An encrypted document that
+    /// needs a (different) password fails with `OpenError::PasswordRequired` / `WrongPassword`.
+    Opened { generation: u64, result: Result<Arc<DocState>, OpenError> },
     Tile { generation: u64, key: JobKey, w: u32, h: u32, data: Vec<u8>, ms: f64, dl_ms: Option<f64> },
     Preview { generation: u64, page: u32, w: u32, h: u32, data: Vec<u8> },
 }
@@ -153,7 +187,7 @@ struct Job {
 struct Sched {
     /// Sorted by descending priority value: the most urgent job is at the end.
     queue: Vec<Job>,
-    running: HashMap<JobKey, (u64, Arc<AtomicBool>)>,
+    running: HashMap<JobId, Arc<AtomicBool>>,
 }
 
 struct Shared {
@@ -233,34 +267,60 @@ impl Engine {
     }
 
     /// Opens a document off the UI thread; the result arrives as `Msg::Opened`.
+    #[allow(dead_code)] // password-less entry point kept for the tests and existing callers
     pub fn open(&self, path: String, generation: u64) {
+        self.open_with_password(path, None, generation);
+    }
+
+    /// Opens a possibly encrypted document off the UI thread with `password` (user or owner);
+    /// the result arrives as `Msg::Opened`.
+    pub fn open_with_password(&self, path: String, password: Option<String>, generation: u64) {
         let sh = self.shared.clone();
         let _ = std::thread::Builder::new().name("pdf-open".into()).spawn(move || {
-            let result = DocState::open(&path, generation).map(Arc::new);
+            let result = DocState::open_with_password(&path, password.as_deref(), generation).map(Arc::new);
             sh.out.lock().unwrap().push(Msg::Opened { generation, result });
             sh.wake();
         });
     }
 
-    /// Replaces the set of wanted jobs. Queued jobs that are no longer wanted are dropped and
-    /// running ones are cancelled; jobs already running stay untouched.
+    /// Replaces the set of wanted jobs with those of a single document: `set_wanted_multi` for
+    /// the common one-document case. The viewer always goes through `set_wanted_multi` (it may
+    /// be showing two documents), so this is a convenience for tools and tests.
+    #[allow(dead_code)]
     pub fn set_wanted(&self, doc: &Arc<DocState>, wanted: &[(JobKey, u32)]) {
-        let mut g = self.shared.sched.lock().unwrap();
-        let keys: HashSet<JobKey> = wanted.iter().map(|(k, _)| *k).collect();
-        let mut dropped = 0u64;
-        for (k, (generation, flag)) in g.running.iter() {
-            if *generation != doc.generation || !keys.contains(k) {
-                if !flag.swap(true, Ordering::Relaxed) {
-                    dropped += 1;
-                }
+        let wanted: Vec<(Arc<DocState>, JobKey, u32)> = wanted.iter().map(|(k, prio)| (doc.clone(), *k, *prio)).collect();
+        self.set_wanted_multi(&wanted);
+    }
+
+    /// Replaces the set of wanted jobs, which may span any number of documents; the lower the
+    /// priority value, the sooner a job runs. Queued jobs that are no longer wanted are dropped
+    /// and running ones are cancelled; wanted jobs already running stay untouched. A job listed
+    /// twice runs once, at its most urgent priority.
+    pub fn set_wanted_multi(&self, wanted: &[(Arc<DocState>, JobKey, u32)]) {
+        let mut best: HashMap<JobId, usize> = HashMap::with_capacity(wanted.len());
+        for (i, (doc, key, prio)) in wanted.iter().enumerate() {
+            let slot = best.entry((doc.generation, *key)).or_insert(i);
+            if *prio < wanted[*slot].2 {
+                *slot = i;
             }
         }
-        dropped += g.queue.iter().filter(|j| !keys.contains(&j.key) || j.doc.generation != doc.generation).count() as u64;
-        let mut queue: Vec<Job> = Vec::with_capacity(wanted.len());
-        for (k, prio) in wanted {
-            let active = matches!(g.running.get(k), Some((generation, flag)) if *generation == doc.generation && !flag.load(Ordering::Relaxed));
+        let mut g = self.shared.sched.lock().unwrap();
+        let mut dropped = 0u64;
+        for (id, flag) in g.running.iter() {
+            if !best.contains_key(id) && !flag.swap(true, Ordering::Relaxed) {
+                dropped += 1;
+            }
+        }
+        dropped += g.queue.iter().filter(|j| !best.contains_key(&(j.doc.generation, j.key))).count() as u64;
+        let mut queue: Vec<Job> = Vec::with_capacity(best.len());
+        for (i, (doc, key, prio)) in wanted.iter().enumerate() {
+            let id = (doc.generation, *key);
+            if best.get(&id) != Some(&i) {
+                continue;
+            }
+            let active = matches!(g.running.get(&id), Some(flag) if !flag.load(Ordering::Relaxed));
             if !active {
-                queue.push(Job { key: *k, prio: *prio, doc: doc.clone() });
+                queue.push(Job { key: *key, prio: *prio, doc: doc.clone() });
             }
         }
         queue.sort_by(|a, b| b.prio.cmp(&a.prio));
@@ -276,7 +336,7 @@ impl Engine {
     pub fn clear(&self) {
         let mut g = self.shared.sched.lock().unwrap();
         g.queue.clear();
-        for (_, flag) in g.running.values() {
+        for flag in g.running.values() {
             flag.store(true, Ordering::Relaxed);
         }
     }
@@ -328,7 +388,7 @@ fn worker(sh: Arc<Shared>) {
                 }
                 if let Some(job) = g.queue.pop() {
                     let flag = Arc::new(AtomicBool::new(false));
-                    g.running.insert(job.key, (job.doc.generation, flag.clone()));
+                    g.running.insert((job.doc.generation, job.key), flag.clone());
                     break (job, flag);
                 }
                 g = sh.cv.wait(g).unwrap();
@@ -339,8 +399,9 @@ fn worker(sh: Arc<Shared>) {
         sh.busy.fetch_sub(1, Ordering::Relaxed);
         {
             let mut g = sh.sched.lock().unwrap();
-            if matches!(g.running.get(&job.key), Some((_, f)) if Arc::ptr_eq(f, &flag)) {
-                g.running.remove(&job.key);
+            let id = (job.doc.generation, job.key);
+            if matches!(g.running.get(&id), Some(f) if Arc::ptr_eq(f, &flag)) {
+                g.running.remove(&id);
             }
         }
         match result {
@@ -357,6 +418,7 @@ fn worker(sh: Arc<Shared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn job_keys_hash_and_compare() {
