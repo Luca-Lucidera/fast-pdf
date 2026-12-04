@@ -525,28 +525,120 @@ pub struct SecurityHandler {
     pub owner_authenticated: bool,
 }
 
-/// Password bytes for revisions 2-4: PDFDocEncoding (approximated by Latin-1 when every
-/// character fits, as all common writers do), otherwise UTF-8. The second candidate covers
-/// writers that used the other convention.
-fn legacy_passwords(pw: &str) -> Vec<Vec<u8>> {
-    let utf8 = pw.as_bytes().to_vec();
-    let mut out = Vec::new();
-    if pw.chars().all(|c| (c as u32) < 256) {
-        out.push(pw.chars().map(|c| c as u32 as u8).collect());
+/// Maps one Unicode scalar to its ISO 32000-2 Table D.2 `PDFDocEncoding` byte.
+fn pdf_doc_byte(c: char) -> Option<u8> {
+    let u = c as u32;
+    match u {
+        0x0000..=0x0017 | 0x0020..=0x007E | 0x00A1..=0x00AC | 0x00AE..=0x00FF => Some(u as u8),
+        0x02D8 => Some(0x18), // BREVE
+        0x02C7 => Some(0x19), // CARON
+        0x02C6 => Some(0x1A), // MODIFIER LETTER CIRCUMFLEX ACCENT
+        0x02D9 => Some(0x1B), // DOT ABOVE
+        0x02DD => Some(0x1C), // DOUBLE ACUTE ACCENT
+        0x02DB => Some(0x1D), // OGONEK
+        0x02DA => Some(0x1E), // RING ABOVE
+        0x02DC => Some(0x1F), // SMALL TILDE
+        0x2022 => Some(0x80), // BULLET
+        0x2020 => Some(0x81), // DAGGER
+        0x2021 => Some(0x82), // DOUBLE DAGGER
+        0x2026 => Some(0x83), // HORIZONTAL ELLIPSIS
+        0x2014 => Some(0x84), // EM DASH
+        0x2013 => Some(0x85), // EN DASH
+        0x0192 => Some(0x86), // LATIN SMALL LETTER F WITH HOOK
+        0x2044 => Some(0x87), // FRACTION SLASH
+        0x2039 => Some(0x88), // SINGLE LEFT-POINTING ANGLE QUOTATION MARK
+        0x203A => Some(0x89), // SINGLE RIGHT-POINTING ANGLE QUOTATION MARK
+        0x2212 => Some(0x8A), // MINUS SIGN
+        0x2030 => Some(0x8B), // PER MILLE SIGN
+        0x201E => Some(0x8C), // DOUBLE LOW-9 QUOTATION MARK
+        0x201C => Some(0x8D), // LEFT DOUBLE QUOTATION MARK
+        0x201D => Some(0x8E), // RIGHT DOUBLE QUOTATION MARK
+        0x2018 => Some(0x8F), // LEFT SINGLE QUOTATION MARK
+        0x2019 => Some(0x90), // RIGHT SINGLE QUOTATION MARK
+        0x201A => Some(0x91), // SINGLE LOW-9 QUOTATION MARK
+        0x2122 => Some(0x92), // TRADE MARK SIGN
+        0xFB01 => Some(0x93), // LATIN SMALL LIGATURE FI
+        0xFB02 => Some(0x94), // LATIN SMALL LIGATURE FL
+        0x0141 => Some(0x95), // LATIN CAPITAL LETTER L WITH STROKE
+        0x0152 => Some(0x96), // LATIN CAPITAL LIGATURE OE
+        0x0160 => Some(0x97), // LATIN CAPITAL LETTER S WITH CARON
+        0x0178 => Some(0x98), // LATIN CAPITAL LETTER Y WITH DIAERESIS
+        0x017D => Some(0x99), // LATIN CAPITAL LETTER Z WITH CARON
+        0x0131 => Some(0x9A), // LATIN SMALL LETTER DOTLESS I
+        0x0142 => Some(0x9B), // LATIN SMALL LETTER L WITH STROKE
+        0x0153 => Some(0x9C), // LATIN SMALL LIGATURE OE
+        0x0161 => Some(0x9D), // LATIN SMALL LETTER S WITH CARON
+        0x017E => Some(0x9E), // LATIN SMALL LETTER Z WITH CARON
+        0x20AC => Some(0xA0), // EURO SIGN
+        _ => None,
     }
+}
+
+/// Password bytes for revisions 2-4: ISO 32000-2 `PDFDocEncoding` first (used on export and as
+/// primary read candidate), with Latin-1 and UTF-8 fallbacks for non-conforming writers.
+fn legacy_passwords(pw: &str) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    if let Some(pdf_doc) = pw.chars().map(pdf_doc_byte).collect::<Option<Vec<u8>>>() {
+        out.push(pdf_doc);
+    }
+    if pw.chars().all(|c| (c as u32) < 256) {
+        let latin: Vec<u8> = pw.chars().map(|c| c as u32 as u8).collect();
+        if !out.contains(&latin) {
+            out.push(latin);
+        }
+    }
+    let utf8 = pw.as_bytes().to_vec();
     if !out.contains(&utf8) {
         out.push(utf8);
     }
     out
 }
 
-/// Password bytes for revisions 5-6: UTF-8 truncated to 127 bytes (SASLprep normalisation is
-/// not applied; it is the identity for the usual ASCII/Latin passwords). The Latin-1 form is
-/// tried as a fallback for non-conforming writers.
+/// RFC 4013 SASLprep mapping (RFC 3454 Table B.1 deletion, Table C.1.2 non-ASCII space -> ` `,
+/// and common NFKC compatibility equivalents such as fullwidth ASCII and ligatures).
+fn saslprep(pw: &str) -> String {
+    let mut out = String::with_capacity(pw.len());
+    for c in pw.chars() {
+        match c {
+            // RFC 3454 Table B.1: commonly mapped to nothing.
+            '\u{00AD}'
+            | '\u{034F}'
+            | '\u{1806}'
+            | '\u{180B}'..='\u{180D}'
+            | '\u{200B}'..='\u{200D}'
+            | '\u{2060}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}' => {}
+            // RFC 3454 Table C.1.2: non-ASCII spaces mapped to ASCII SPACE.
+            '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => out.push(' '),
+            // Common NFKC compatibility equivalents.
+            '\u{FF01}'..='\u{FF5E}' => out.push(char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)),
+            '\u{FB00}' => out.push_str("ff"),
+            '\u{FB01}' => out.push_str("fi"),
+            '\u{FB02}' => out.push_str("fl"),
+            '\u{FB03}' => out.push_str("ffi"),
+            '\u{FB04}' => out.push_str("ffl"),
+            '\u{00B2}' => out.push('2'),
+            '\u{00B3}' => out.push('3'),
+            '\u{00B9}' => out.push('1'),
+            '\u{00B5}' => out.push('\u{03BC}'),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Password bytes for revisions 5-6: SASLprep-normalized UTF-8 truncated to 127 bytes (used on
+/// export and as primary read candidate), with raw UTF-8 and Latin-1 read fallbacks.
 fn modern_passwords(pw: &str) -> Vec<Vec<u8>> {
+    let mut prepped = saslprep(pw).into_bytes();
+    prepped.truncate(127);
+    let mut out = vec![prepped];
     let mut utf8 = pw.as_bytes().to_vec();
     utf8.truncate(127);
-    let mut out = vec![utf8];
+    if !out.contains(&utf8) {
+        out.push(utf8);
+    }
     if pw.chars().all(|c| (c as u32) < 256) {
         let mut latin: Vec<u8> = pw.chars().map(|c| c as u32 as u8).collect();
         latin.truncate(127);
@@ -1197,13 +1289,32 @@ mod tests {
     #[test]
     fn non_ascii_passwords_authenticate() {
         let id0 = b"an-id-of-16bytes";
-        for scheme in [Scheme::Rc4_128, Scheme::Aes128, Scheme::Aes256] {
+        for scheme in [Scheme::Rc4_40, Scheme::Rc4_128, Scheme::Aes128, Scheme::Aes256] {
             let mut rng = test_rng();
-            let (_, d) = SecurityHandler::create(scheme, "caffè-€uro", "perché", -4, id0, &mut rng);
-            assert!(reopen(&d, id0, Some("caffè-€uro")).is_ok(), "{scheme:?}");
-            assert!(reopen(&d, id0, Some("perché")).unwrap().owner_authenticated, "{scheme:?}");
-            assert!(matches!(reopen(&d, id0, Some("caffe-euro")), Err(OpenError::WrongPassword)));
+            let (_, d) = SecurityHandler::create(scheme, "caro\u{20AC}", "perch\u{E9}", -4, id0, &mut rng);
+            assert!(reopen(&d, id0, Some("caro\u{20AC}")).is_ok(), "{scheme:?}");
+            assert!(reopen(&d, id0, Some("perch\u{E9}")).unwrap().owner_authenticated, "{scheme:?}");
+            assert!(matches!(reopen(&d, id0, Some("caro-euro")), Err(OpenError::WrongPassword)));
         }
+        // R5: PDFDocEncoding encodes '€' (U+20AC) as 0xA0 on legacy revisions (matching ISO 32000-2 / MuPDF).
+        assert_eq!(legacy_passwords("caro\u{20AC}")[0], vec![b'c', b'a', b'r', b'o', 0xA0]);
+        for (scheme, v, r, key_len) in [(Scheme::Rc4_40, 1i64, 2i64, 5usize), (Scheme::Rc4_128, 2, 3, 16), (Scheme::Aes128, 4, 4, 16)] {
+            let mut rng = test_rng();
+            let (_, d) = SecurityHandler::create(scheme, "caro\u{20AC}", "owner", -4, id0, &mut rng);
+            // Independently derive the legacy file key from raw PDFDocEncoding bytes [c, a, r, o, 0xA0].
+            let upad = pad_password(b"caro\xA0");
+            let o = fit32(d.get("O").unwrap().as_str().unwrap());
+            let expected_key = legacy_file_key(&upad, &o, -4, id0, r, key_len, true);
+            let reopened = reopen(&d, id0, Some("caro\u{20AC}")).expect("PDFDocEncoding match");
+            assert_eq!((reopened.version, reopened.revision, reopened.key), (v, r, expected_key), "{scheme:?}");
+        }
+        // R6: AES-256 R6 applies SASLprep (NBSP -> space, soft hyphen stripped) on both export and read.
+        let mut rng = test_rng();
+        let (_, d) = SecurityHandler::create(Scheme::Aes256, "a b", "owner", -4, id0, &mut rng);
+        assert!(reopen(&d, id0, Some("a\u{00A0}b")).is_ok(), "NBSP matches ASCII space via SASLprep");
+        assert!(reopen(&d, id0, Some("a\u{00AD} b")).is_ok(), "soft hyphen stripped via SASLprep");
+        let (_, d_nbsp) = SecurityHandler::create(Scheme::Aes256, "a\u{00A0}b", "owner", -4, id0, &mut rng);
+        assert!(reopen(&d_nbsp, id0, Some("a b")).is_ok(), "export applies SASLprep");
     }
 
     #[test]

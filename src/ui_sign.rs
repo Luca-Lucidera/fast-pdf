@@ -72,6 +72,31 @@ enum SaveMsg {
     Failed(String),
 }
 
+struct SavingJob {
+    tab_id: u64,
+    doc_generation: u64,
+    rx: mpsc::Receiver<SaveMsg>,
+}
+
+/// Unsaved signature placements and overlay state owned by one document tab.
+struct TabDraft {
+    doc_generation: u64,
+    placed: Vec<PlacedSignature>,
+    /// Overlay rasters per placed signature, with the pixel size they were made for.
+    rasters: HashMap<u64, (u32, u32, Pixels)>,
+    selected: Option<u64>,
+}
+
+impl TabDraft {
+    fn new(doc_generation: u64) -> TabDraft {
+        TabDraft { doc_generation, placed: Vec::new(), rasters: HashMap::new(), selected: None }
+    }
+}
+
+fn doc_encrypted(t: &DocTab) -> bool {
+    t.doc.as_ref().is_some_and(|d| d.pdf.doc.encryption().is_some() || d.pdf.doc.trailer.get("Encrypt").map(|e| !d.pdf.doc.resolve(e).is_null()).unwrap_or(false))
+}
+
 /// State of the "Crea firma" modal.
 struct Creator {
     tab: Tab,
@@ -127,22 +152,18 @@ pub(super) struct SignState {
     pub(super) active: bool,
     /// Saved signatures (the library).
     assets: Vec<SignatureAsset>,
-    /// Deleted from the library but still placed on the current document.
+    /// Deleted from the library but still placed on at least one open tab.
     retired: Vec<SignatureAsset>,
     thumbs: HashMap<u64, Pixels>,
     /// Signature armed for placement: the next click on a page drops it.
     armed: Option<u64>,
-    placed: Vec<PlacedSignature>,
-    /// Overlay rasters per placed signature, with the pixel size they were made for.
-    rasters: HashMap<u64, (u32, u32, Pixels)>,
-    selected: Option<u64>,
+    /// Per-tab unsaved signature placements, selection, and overlay rasters (keyed by `DocTab::id`).
+    drafts: HashMap<u64, TabDraft>,
     next_id: u64,
-    /// Document generation the placed signatures belong to.
-    doc_generation: u64,
     creator: Option<Creator>,
     name_edit: TextEdit,
     grab: Grab,
-    saving: Option<mpsc::Receiver<SaveMsg>>,
+    saving: Option<SavingJob>,
     status: Option<(String, Tone)>,
     store: Option<StoreWriter>,
 }
@@ -156,11 +177,8 @@ impl SignState {
             retired: Vec::new(),
             thumbs: HashMap::new(),
             armed: None,
-            placed: Vec::new(),
-            rasters: HashMap::new(),
-            selected: None,
+            drafts: HashMap::new(),
             next_id: 1,
-            doc_generation: 0,
             creator: None,
             name_edit: TextEdit::new(""),
             grab: Grab::None,
@@ -201,6 +219,27 @@ impl SignState {
         self.assets.iter().chain(&self.retired).find(|a| a.id == id)
     }
 
+    fn draft(&self, tab_id: u64, doc_generation: u64) -> Option<&TabDraft> {
+        self.drafts.get(&tab_id).filter(|d| d.doc_generation == doc_generation)
+    }
+
+    fn draft_mut(&mut self, tab_id: u64, doc_generation: u64) -> &mut TabDraft {
+        let entry = self.drafts.entry(tab_id).or_insert_with(|| TabDraft::new(doc_generation));
+        if entry.doc_generation != doc_generation {
+            *entry = TabDraft::new(doc_generation);
+        }
+        entry
+    }
+
+    fn placed_count(&self, tab_id: u64, doc_generation: u64) -> usize {
+        self.draft(tab_id, doc_generation).map(|d| d.placed.len()).unwrap_or(0)
+    }
+
+    fn prune_retired(&mut self) {
+        let drafts = &self.drafts;
+        self.retired.retain(|a| drafts.values().any(|d| d.placed.iter().any(|p| p.asset_id == a.id)));
+    }
+
     fn persist(&self) {
         if let Some(store) = &self.store {
             store.submit(self.assets.clone());
@@ -220,38 +259,46 @@ impl SignState {
         if self.armed == Some(id) {
             self.armed = None;
         }
-        if self.placed.iter().any(|p| p.asset_id == id) {
+        if self.drafts.values().any(|d| d.placed.iter().any(|p| p.asset_id == id)) {
             self.retired.push(asset);
         }
         self.persist();
     }
 
-    fn remove_placed(&mut self, id: u64) {
-        self.placed.retain(|p| p.id != id);
-        self.rasters.remove(&id);
-        if self.selected == Some(id) {
-            self.selected = None;
+    fn remove_placed(&mut self, tab_id: u64, id: u64) {
+        if let Some(d) = self.drafts.get_mut(&tab_id) {
+            d.placed.retain(|p| p.id != id);
+            d.rasters.remove(&id);
+            if d.selected == Some(id) {
+                d.selected = None;
+            }
+            if d.placed.is_empty() {
+                self.drafts.remove(&tab_id);
+            }
         }
         if matches!(self.grab, Grab::Move { id: g, .. } | Grab::Resize { id: g, .. } if g == id) {
             self.grab = Grab::None;
         }
-        let placed = &self.placed;
-        self.retired.retain(|a| placed.iter().any(|p| p.asset_id == a.id));
+        self.prune_retired();
     }
 
-    fn clear_placed(&mut self) {
-        self.placed.clear();
-        self.rasters.clear();
-        self.retired.clear();
-        self.selected = None;
-        self.grab = Grab::None;
+    pub(super) fn clear_tab(&mut self, tab_id: u64) {
+        if let Some(old) = self.drafts.remove(&tab_id) {
+            if matches!(self.grab, Grab::Move { id, .. } | Grab::Resize { id, .. } if old.placed.iter().any(|p| p.id == id)) {
+                self.grab = Grab::None;
+            }
+            self.prune_retired();
+        }
     }
 
-    /// Makes sure every placed signature has a raster at the current device resolution
+    /// Makes sure every placed signature in `tab_id` has a raster at the current device resolution
     /// (`scale` = device pixels per point). Returns whether anything was rasterized.
-    fn sync_rasters(&mut self, scale: f32) -> bool {
+    fn sync_rasters_for(&mut self, tab_id: u64, doc_generation: u64, scale: f32) -> bool {
+        let Some(d) = self.drafts.get_mut(&tab_id).filter(|d| d.doc_generation == doc_generation) else {
+            return false;
+        };
         let mut changed = false;
-        for p in &self.placed {
+        for p in &d.placed {
             let (mut w, mut h) = (p.w_pt * scale, p.h_pt * scale);
             let area = w * h;
             if area > MAX_RASTER_PX {
@@ -260,19 +307,19 @@ impl SignState {
                 h *= k;
             }
             let (w, h) = ((w.ceil() as u32).max(1), (h.ceil() as u32).max(1));
-            if matches!(self.rasters.get(&p.id), Some((rw, rh, _)) if *rw == w && *rh == h) {
+            if matches!(d.rasters.get(&p.id), Some((rw, rh, _)) if *rw == w && *rh == h) {
                 continue;
             }
             let Some(asset) = self.assets.iter().chain(&self.retired).find(|a| a.id == p.asset_id) else { continue };
             let data = sign::rasterize_signature(asset, w, h);
-            match self.rasters.get_mut(&p.id) {
+            match d.rasters.get_mut(&p.id) {
                 Some(entry) => {
                     entry.2.set(w, h, data);
                     entry.0 = w;
                     entry.1 = h;
                 }
                 None => {
-                    self.rasters.insert(p.id, (w, h, Pixels::from_rgba(w, h, data)));
+                    d.rasters.insert(p.id, (w, h, Pixels::from_rgba(w, h, data)));
                 }
             }
             changed = true;
@@ -389,7 +436,9 @@ fn toggle(s: &mut Viewer) {
     s.sign.active = !s.sign.active;
     if !s.sign.active {
         s.sign.armed = None;
-        s.sign.selected = None;
+        for d in s.sign.drafts.values_mut() {
+            d.selected = None;
+        }
         s.sign.grab = Grab::None;
     }
     s.tabs.active_mut().dirty = true;
@@ -420,23 +469,35 @@ fn save_creator(s: &mut Viewer) {
         Tab::Digita => c.typed_asset(id, &s.sign.name_edit.text),
     };
     let Some(asset) = asset else { return };
+    let tab_id = s.tab().id;
+    let encrypted = doc_encrypted(s.tab());
     s.sign.fresh_id();
     s.sign.add_asset(asset);
     s.sign.creator = None;
     s.sign.active = true;
-    s.sign.armed = Some(id);
-    s.sign.selected = None;
+    s.sign.armed = (!encrypted).then_some(id);
+    if let Some(d) = s.sign.drafts.get_mut(&tab_id) {
+        d.selected = None;
+    }
     s.sign.status = None;
     s.tabs.active_mut().dirty = true;
 }
 
+fn tab_scale_px(t: &DocTab) -> f32 {
+    (t.layout.scale_q as f32 / 1000.0).max(0.001)
+}
+
 fn scale_px(s: &Viewer) -> f32 {
-    (s.tab().layout.scale_q as f32 / 1000.0).max(0.001)
+    tab_scale_px(s.tab())
 }
 
 fn sync(s: &mut Viewer) -> bool {
-    let scale = scale_px(s);
-    s.sign.sync_rasters(scale)
+    let mut changed = false;
+    let shown: Vec<(u64, u64, f32)> = s.split.shown().into_iter().filter_map(|id| s.tabs.get(id).map(|t| (t.id, t.generation, tab_scale_px(t)))).collect();
+    for (id, gen, scale) in shown {
+        changed |= s.sign.sync_rasters_for(id, gen, scale);
+    }
+    changed
 }
 
 /// The page under a point of the viewport element and that point in page display points.
@@ -454,19 +515,37 @@ fn page_point(s: &Viewer, vx: f32, vy: f32) -> Option<(usize, f32, f32)> {
 
 /// Drops `asset_id` on `page`, centred on `(cx, cy)` (page points) and kept inside the page.
 fn place_at(s: &mut Viewer, asset_id: u64, page: usize, cx: f32, cy: f32) -> Option<u64> {
+    if doc_encrypted(s.tab()) {
+        s.sign.armed = None;
+        s.sign.status = Some(("I PDF protetti da password non possono essere firmati.".into(), Tone::Bad));
+        return None;
+    }
+    let tab_id = s.tab().id;
+    let gen = s.tab().generation;
     let (pw, ph) = s.tab().doc.as_ref()?.sizes.get(page).copied()?;
     let (w, h) = s.sign.asset(asset_id)?.default_size_pt(pw, ph);
     let id = s.sign.fresh_id();
     let x = (cx - w * 0.5).clamp(0.0, (pw - w).max(0.0));
     let y = (cy - h * 0.5).clamp(0.0, (ph - h).max(0.0));
-    s.sign.placed.push(PlacedSignature { id, page, asset_id, x_pt: x, y_pt: y, w_pt: w, h_pt: h });
-    s.sign.selected = Some(id);
+    let d = s.sign.draft_mut(tab_id, gen);
+    d.placed.push(PlacedSignature { id, page, asset_id, x_pt: x, y_pt: y, w_pt: w, h_pt: h });
+    d.selected = Some(id);
     s.sign.status = None;
     Some(id)
 }
 
+/// Proportional resize delta from `(dx, dy)` along the dominant pointer axis, so dragging
+/// straight left or straight up shrinks the signature smoothly.
+fn resize_width(start_w: f32, aspect: f32, dx: f32, dy: f32, max_w: f32) -> f32 {
+    let dy_s = dy * aspect;
+    let delta = if dx.abs() >= dy_s.abs() { dx } else { dy_s };
+    (start_w + delta).clamp(MIN_W_PT.min(max_w), max_w)
+}
+
 /// Applies the pointer travel of the current grab (`dx`, `dy` in window points).
 fn apply_grab(s: &mut Viewer, dx: f32, dy: f32) {
+    let tab_id = s.tab().id;
+    let gen = s.tab().generation;
     let k = s.tab().layout.dpr.max(0.25) / scale_px(s);
     let (dx, dy) = (dx * k, dy * k);
     let grab = s.sign.grab;
@@ -474,19 +553,21 @@ fn apply_grab(s: &mut Viewer, dx: f32, dy: f32) {
         Grab::Move { id, .. } | Grab::Resize { id, .. } => id,
         Grab::None => return,
     };
-    let Some(i) = s.sign.placed.iter().position(|p| p.id == id) else { return };
-    let Some((pw, ph)) = s.tab().doc.as_ref().and_then(|d| d.sizes.get(s.sign.placed[i].page).copied()) else { return };
-    let p = &mut s.sign.placed[i];
+    let page = match s.sign.draft(tab_id, gen).and_then(|d| d.placed.iter().find(|p| p.id == id)).map(|p| p.page) {
+        Some(page) => page,
+        None => return,
+    };
+    let Some((pw, ph)) = s.tab().doc.as_ref().and_then(|d| d.sizes.get(page).copied()) else { return };
+    let Some(p) = s.sign.drafts.get_mut(&tab_id).and_then(|d| d.placed.iter_mut().find(|p| p.id == id)) else { return };
     match grab {
         Grab::Move { x, y, .. } => {
             p.x_pt = (x + dx).clamp(0.0, (pw - p.w_pt).max(0.0));
             p.y_pt = (y + dy).clamp(0.0, (ph - p.h_pt).max(0.0));
         }
         Grab::Resize { w, .. } => {
-            // Proportional: follow whichever axis the pointer pulled further.
             let aspect = (p.w_pt / p.h_pt.max(1e-3)).max(1e-3);
             let max_w = (pw - p.x_pt).min((ph - p.y_pt) * aspect).max(1.0);
-            let new_w = (w + dx.max(dy * aspect)).clamp(MIN_W_PT.min(max_w), max_w);
+            let new_w = resize_width(w, aspect, dx, dy, max_w);
             p.w_pt = new_w;
             p.h_pt = new_w / aspect;
         }
@@ -496,10 +577,14 @@ fn apply_grab(s: &mut Viewer, dx: f32, dy: f32) {
 
 /// Pointer gesture on a placed signature (`resize`: on its bottom-right handle).
 fn drag_placed(s: &mut Viewer, id: u64, resize: bool, d: &Drag) {
+    let tab_id = s.tab().id;
+    let gen = s.tab().generation;
     match d.phase {
         Phase::Down => {
-            let Some(p) = s.sign.placed.iter().find(|p| p.id == id).copied() else { return };
-            s.sign.selected = Some(id);
+            let Some(p) = s.sign.draft(tab_id, gen).and_then(|dr| dr.placed.iter().find(|p| p.id == id)).copied() else { return };
+            if let Some(dr) = s.sign.drafts.get_mut(&tab_id) {
+                dr.selected = Some(id);
+            }
             s.sign.armed = None;
             s.sign.grab = if resize { Grab::Resize { id, w: p.w_pt } } else { Grab::Move { id, x: p.x_pt, y: p.y_pt } };
         }
@@ -517,22 +602,26 @@ fn drag_placed(s: &mut Viewer, id: u64, resize: bool, d: &Drag) {
 /// Hook at the top of the viewport's drag handler. Returns `true` when Sign Mode consumed
 /// the gesture (placing a signature and dragging it into position).
 pub(super) fn viewport_drag(s: &mut Viewer, d: &Drag) -> bool {
-    if !s.sign.active || s.tab().doc.is_none() {
+    if !s.sign.active || s.tab().doc.is_none() || doc_encrypted(s.tab()) {
         return false;
     }
+    let tab_id = s.tab().id;
+    let gen = s.tab().generation;
     match d.phase {
         Phase::Down => {
             s.sign.grab = Grab::None;
             let target = s.sign.armed.zip(page_point(s, d.x, d.y));
             let Some((asset_id, (page, x, y))) = target else {
                 // A click on the page background deselects; the gesture stays a pan.
-                s.sign.selected = None;
+                if let Some(dr) = s.sign.drafts.get_mut(&tab_id) {
+                    dr.selected = None;
+                }
                 return false;
             };
             let Some(id) = place_at(s, asset_id, page, x, y) else { return false };
             // One click, one signature: keep dragging to fine-tune where it lands.
             s.sign.armed = None;
-            if let Some(p) = s.sign.placed.iter().find(|p| p.id == id) {
+            if let Some(p) = s.sign.draft(tab_id, gen).and_then(|dr| dr.placed.iter().find(|p| p.id == id)) {
                 s.sign.grab = Grab::Move { id, x: p.x_pt, y: p.y_pt };
             }
             sync(s);
@@ -557,7 +646,7 @@ pub(super) fn viewport_drag(s: &mut Viewer, d: &Drag) -> bool {
 
 /// Cursor override for the viewport while a signature waits to be placed.
 pub(super) fn viewport_cursor(s: &Viewer, t: &DocTab) -> Option<Cursor> {
-    (s.sign.active && s.sign.armed.is_some() && t.doc.is_some() && t.id == s.tab().id).then_some(Cursor::Crosshair)
+    (s.sign.active && s.sign.armed.is_some() && t.doc.is_some() && !doc_encrypted(t) && t.id == s.tab().id).then_some(Cursor::Crosshair)
 }
 
 fn write_atomically(path: &str, bytes: &[u8]) -> Result<(), String> {
@@ -585,11 +674,13 @@ fn save_target_override() -> Option<String> {
 
 /// "Salva PDF firmato…": native Save dialog, then signing and writing, all off the UI thread.
 fn start_save(s: &mut Viewer) {
-    if s.sign.saving.is_some() || s.sign.placed.is_empty() {
+    let tab_id = s.tab().id;
+    let doc_generation = s.tab().generation;
+    if s.sign.saving.is_some() || s.sign.placed_count(tab_id, doc_generation) == 0 {
         return;
     }
     let Some(doc) = s.tab().doc.clone() else { return };
-    let placed = s.sign.placed.clone();
+    let placed = s.sign.draft(tab_id, doc_generation).map(|d| d.placed.clone()).unwrap_or_default();
     let assets: Vec<SignatureAsset> = s.sign.assets.iter().chain(&s.sign.retired).filter(|a| placed.iter().any(|p| p.asset_id == a.id)).cloned().collect();
     if s.sync {
         // Headless runs have no dialog and no background threads: save inline, when told where.
@@ -597,14 +688,14 @@ fn start_save(s: &mut Viewer) {
             Some(path) => {
                 let (tx, rx) = mpsc::channel();
                 let _ = tx.send(save_job(&doc, &assets, &placed, path));
-                s.sign.saving = Some(rx);
+                s.sign.saving = Some(SavingJob { tab_id, doc_generation, rx });
             }
             None => s.sign.status = Some(("Il salvataggio richiede la finestra interattiva".into(), Tone::Info)),
         }
         return;
     }
     let (tx, rx) = mpsc::channel();
-    s.sign.saving = Some(rx);
+    s.sign.saving = Some(SavingJob { tab_id, doc_generation, rx });
     s.sign.status = Some(("Scegli dove salvare il PDF firmato\u{2026}".into(), Tone::Info));
     let waker = s.waker.clone();
     let spawned = std::thread::Builder::new().name("sign-save".into()).spawn(move || {
@@ -636,23 +727,28 @@ fn file_name(path: &str) -> String {
     std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string())
 }
 
-/// Hook in the viewer's `poll`: follows document changes, keeps overlay rasters at the
-/// current zoom and collects the outcome of a background save.
+/// Hook in the viewer's `poll`: reconciles per-tab drafts with live documents (without losing
+/// placements on tab/pane switches), keeps overlay rasters at current zoom, and collects the
+/// outcome of a background save.
 pub(super) fn poll(s: &mut Viewer) -> bool {
     let mut changed = false;
-    let gen = s.tab().generation;
-    if s.sign.doc_generation != gen {
-        s.sign.doc_generation = gen;
-        if !s.sign.placed.is_empty() {
-            s.sign.clear_placed();
-            changed = true;
-        }
+    let stale: Vec<u64> = s
+        .sign
+        .drafts
+        .iter()
+        .filter(|(tab_id, d)| s.tabs.get(**tab_id).map(|t| t.generation != d.doc_generation).unwrap_or(true))
+        .map(|(tab_id, _)| *tab_id)
+        .collect();
+    for tab_id in stale {
+        s.sign.clear_tab(tab_id);
+        changed = true;
     }
     let mut finished = false;
-    let mut reopen: Option<String> = None;
-    if let Some(rx) = &s.sign.saving {
+    let mut reopen: Option<(u64, u64, String)> = None;
+    if let Some(job) = &s.sign.saving {
+        let (origin_tab, origin_gen) = (job.tab_id, job.doc_generation);
         loop {
-            match rx.try_recv() {
+            match job.rx.try_recv() {
                 Ok(SaveMsg::Writing(path)) => {
                     s.sign.status = Some((format!("Salvataggio di {}\u{2026}", file_name(&path)), Tone::Info));
                     changed = true;
@@ -663,7 +759,7 @@ pub(super) fn poll(s: &mut Viewer) -> bool {
                 }
                 Ok(SaveMsg::Saved(path)) => {
                     s.sign.status = Some((format!("PDF firmato salvato: {}", file_name(&path)), Tone::Good));
-                    reopen = Some(path);
+                    reopen = Some((origin_tab, origin_gen, path));
                     finished = true;
                 }
                 Ok(SaveMsg::Failed(e)) => {
@@ -682,11 +778,13 @@ pub(super) fn poll(s: &mut Viewer) -> bool {
         s.sign.saving = None;
         changed = true;
     }
-    if let Some(path) = reopen {
-        // The signatures now live in the file: show the saved document itself.
-        s.sign.clear_placed();
-        s.open_here(&path);
-        s.sign.doc_generation = s.tab().generation;
+    if let Some((origin_tab, origin_gen, path)) = reopen {
+        // The signatures now live in the file: clear only the originating tab's draft (if still
+        // showing that document) and explicitly reload the originating tab + any open copy of `path`.
+        if s.sign.draft(origin_tab, origin_gen).is_some() {
+            s.sign.clear_tab(origin_tab);
+        }
+        s.reload_signed_output(origin_tab, origin_gen, &path);
     }
     changed |= sync(s);
     changed
@@ -697,16 +795,20 @@ pub(super) fn on_key(s: &mut Viewer, e: &KeyEvent) -> bool {
     if !s.sign.active || s.sign.creator.is_some() {
         return false;
     }
+    let tab_id = s.tab().id;
+    let gen = s.tab().generation;
     match &e.key {
-        Key::Delete | Key::Backspace => match s.sign.selected {
+        Key::Delete | Key::Backspace => match s.sign.draft(tab_id, gen).and_then(|d| d.selected) {
             Some(id) => {
-                s.sign.remove_placed(id);
+                s.sign.remove_placed(tab_id, id);
                 true
             }
             None => false,
         },
         Key::Escape => {
-            if s.sign.armed.take().is_some() || s.sign.selected.take().is_some() {
+            let had_armed = s.sign.armed.take().is_some();
+            let had_sel = s.sign.drafts.get_mut(&tab_id).and_then(|d| d.selected.take()).is_some();
+            if had_armed || had_sel {
                 s.sign.grab = Grab::None;
                 true
             } else {
@@ -776,22 +878,23 @@ pub(super) fn toolbar_button(s: &Viewer, p: &Palette) -> El {
         b = b.child(el().size(6.0, 6.0).radius(3.0).fill(p.accent));
     }
     b = b.child(text("Firma").font(font_ui(12.0, if active { 600.0 } else { 500.0 })).color(if active { p.accent } else { p.ink }).nowrap());
-    if !s.sign.placed.is_empty() {
+    let placed_n = s.sign.placed_count(s.tab().id, s.tab().generation);
+    if placed_n > 0 {
         b = b.child(
             el().h(16.0)
                 .px(5.0)
                 .radius(8.0)
                 .center()
                 .fill(p.accent)
-                .child(text(s.sign.placed.len().to_string()).font(font_num(10.5, 600.0)).color(Color::WHITE).nowrap()),
+                .child(text(placed_n.to_string()).font(font_num(10.5, 600.0)).color(Color::WHITE).nowrap()),
         );
     }
     b
 }
 
-fn chip(s: &Viewer, p: &Palette, asset: &SignatureAsset) -> El {
+fn chip(s: &Viewer, p: &Palette, asset: &SignatureAsset, enabled: bool) -> El {
     let id = asset.id;
-    let armed = s.sign.armed == Some(id);
+    let armed = enabled && s.sign.armed == Some(id);
     let mut c = el()
         .key(format!("sign-chip-{id}"))
         .role("button")
@@ -799,13 +902,19 @@ fn chip(s: &Viewer, p: &Palette, asset: &SignatureAsset) -> El {
         .size(CHIP_W, CHIP_H)
         .radius(7.0)
         .fill(hex("#F4F4F1"))
-        .border(if armed { 2.0 } else { 1.0 }, if armed { p.accent } else { p.page_border })
-        .cursor(Cursor::Pointer)
-        .on_press_tx(move |s: &mut Viewer, _| {
+        .border(if armed { 2.0 } else { 1.0 }, if armed { p.accent } else { p.page_border });
+    if enabled {
+        c = c.cursor(Cursor::Pointer).on_press_tx(move |s: &mut Viewer, _| {
             s.sign.armed = if s.sign.armed == Some(id) { None } else { Some(id) };
-            s.sign.selected = None;
+            let tab_id = s.tab().id;
+            if let Some(d) = s.sign.drafts.get_mut(&tab_id) {
+                d.selected = None;
+            }
             s.sign.status = None;
         });
+    } else {
+        c = c.opacity(0.45);
+    }
     if let Some(px) = s.sign.thumbs.get(&id) {
         c = c.child(el().absolute(8.0, 5.0).size(CHIP_W - 16.0 - CHIP_BADGE, CHIP_H - 10.0).pixels_fit(px, SurfaceFit::Fit));
     }
@@ -830,11 +939,22 @@ pub(super) fn bar(s: &Viewer, p: &Palette) -> Option<El> {
     if !(s.sign.active && s.tab().doc.is_some()) {
         return None;
     }
-    let mut library = row().key("sign-library").gap(8.0).items_center().min_w(0.0).shrink().clip_soft(0.0);
+    let tab_id = s.tab().id;
+    let gen = s.tab().generation;
+    let encrypted = doc_encrypted(s.tab());
+    let mut library_row = row().key("sign-library-row").h(CHIP_H).gap(8.0).items_center();
     for a in &s.sign.assets {
-        library = library.child(chip(s, p, a));
+        library_row = library_row.child(chip(s, p, a, !encrypted));
     }
-    let new_btn = el()
+    let library = el()
+        .key("sign-library")
+        .h(CHIP_H + 4.0)
+        .min_w(0.0)
+        .shrink()
+        .items_center()
+        .scroll_x()
+        .child(library_row);
+    let mut new_btn = el()
         .key("sign-new")
         .role("button")
         .label("Nuova firma")
@@ -842,26 +962,33 @@ pub(super) fn bar(s: &Viewer, p: &Palette) -> Option<El> {
         .px(14.0)
         .radius(7.0)
         .center()
-        .cursor(Cursor::Pointer)
         .fill(Color::TRANSPARENT)
-        .hover_fill(p.surface)
         .border(1.0, p.page_border)
-        .on_press_tx(|s: &mut Viewer, _| open_creator(s))
-        .child(text("+ Nuova firma").font(font_ui(12.0, 500.0)).color(p.ink).nowrap());
+        .child(text("+ Nuova firma").font(font_ui(12.0, 500.0)).color(if encrypted { p.ink_subtle } else { p.ink }).nowrap());
+    if encrypted {
+        new_btn = new_btn.opacity(0.45);
+    } else {
+        new_btn = new_btn.cursor(Cursor::Pointer).hover_fill(p.surface).on_press_tx(|s: &mut Viewer, _| open_creator(s));
+    }
 
-    let (message, tone) = match &s.sign.status {
-        Some((m, t)) => (m.clone(), *t),
-        None => {
-            let hint = if s.sign.armed.is_some() {
-                "Clicca sulla pagina per posizionare la firma"
-            } else if s.sign.selected.is_some() {
-                "Trascina per spostare \u{00B7} Canc per rimuovere"
-            } else if s.sign.assets.is_empty() {
-                "Crea la tua prima firma con \u{201C}+ Nuova firma\u{201D}"
-            } else {
-                "Seleziona una firma, poi clicca sulla pagina"
-            };
-            (hint.to_string(), Tone::Info)
+    let selected = s.sign.draft(tab_id, gen).and_then(|d| d.selected);
+    let (message, tone) = if encrypted {
+        ("I PDF protetti da password non possono essere firmati.".to_string(), Tone::Bad)
+    } else {
+        match &s.sign.status {
+            Some((m, t)) => (m.clone(), *t),
+            None => {
+                let hint = if s.sign.armed.is_some() {
+                    "Clicca sulla pagina per posizionare la firma"
+                } else if selected.is_some() {
+                    "Trascina per spostare \u{00B7} Canc per rimuovere"
+                } else if s.sign.assets.is_empty() {
+                    "Crea la tua prima firma con \u{201C}+ Nuova firma\u{201D}"
+                } else {
+                    "Seleziona una firma, poi clicca sulla pagina"
+                };
+                (hint.to_string(), Tone::Info)
+            }
         }
     };
     let message_color = match tone {
@@ -875,7 +1002,7 @@ pub(super) fn bar(s: &Viewer, p: &Palette) -> Option<El> {
     }
     note = note.child(text(message).key("sign-status").font(font_ui(11.5, 450.0)).color(message_color).nowrap());
 
-    let n = s.sign.placed.len();
+    let n = s.sign.placed_count(tab_id, gen);
     let count = row()
         .key("sign-count")
         .h(26.0)
@@ -889,12 +1016,14 @@ pub(super) fn bar(s: &Viewer, p: &Palette) -> Option<El> {
         .child(text(if n == 1 { "firma posizionata" } else { "firme posizionate" }).font(font_ui(11.0, 450.0)).color(p.ink_dim).nowrap());
 
     let saving = s.sign.saving.is_some();
-    let undo = button(p, "sign-undo", "Annulla ultima", Kind::Ghost, n > 0 && !saving, |s, _| {
-        if let Some(last) = s.sign.placed.last().map(|p| p.id) {
-            s.sign.remove_placed(last);
+    let undo = button(p, "sign-undo", "Annulla ultima", Kind::Ghost, n > 0 && !saving && !encrypted, |s, _| {
+        let tab_id = s.tab().id;
+        let gen = s.tab().generation;
+        if let Some(last) = s.sign.draft(tab_id, gen).and_then(|d| d.placed.last()).map(|p| p.id) {
+            s.sign.remove_placed(tab_id, last);
         }
     });
-    let save = button(p, "sign-save", "Salva PDF firmato\u{2026}", Kind::Primary, n > 0 && !saving, |s, _| start_save(s));
+    let save = button(p, "sign-save", "Salva PDF firmato\u{2026}", Kind::Primary, n > 0 && !saving && !encrypted, |s, _| start_save(s));
 
     let bar = row()
         .key("sign-bar")
@@ -1138,15 +1267,18 @@ pub(super) fn modal(s: &Viewer, p: &Palette) -> Option<El> {
 }
 
 /// Adds the placed signatures of the visible pages on top of the page tiles: the ink at
-/// the exact zoom/scroll position and, in Sign Mode, selection chrome with a resize handle
-/// and a remove badge.
+/// the exact zoom/scroll position and, in Sign Mode on the focused tab, selection chrome with a
+/// resize handle and a remove badge.
 pub(super) fn page_overlays(s: &Viewer, p: &Palette, t: &DocTab, items: &mut Vec<El>) {
-    if t.generation != s.sign.doc_generation || t.id != s.tab().id {
+    let Some(draft) = s.sign.draft(t.id, t.generation) else {
         return;
-    }
+    };
+    let focused = t.id == s.tab().id;
+    let interactive = s.sign.active && focused;
     let dpr = t.layout.dpr.max(0.25);
     let scale = (t.layout.scale_q as f32 / 1000.0).max(0.001);
-    for pl in &s.sign.placed {
+    let tab_id = t.id;
+    for pl in &draft.placed {
         if pl.page < t.vis.0 || pl.page >= t.vis.1 {
             continue;
         }
@@ -1155,12 +1287,12 @@ pub(super) fn page_overlays(s: &Viewer, p: &Palette, t: &DocTab, items: &mut Vec
         let y = (b.y as f32 + pl.y_pt * scale) / dpr;
         let (w, h) = (pl.w_pt * scale / dpr, pl.h_pt * scale / dpr);
         let id = pl.id;
-        let selected = s.sign.active && s.sign.selected == Some(id);
+        let selected = interactive && draft.selected == Some(id);
         let mut ink = el().key(format!("sig-{id}")).label("Firma posizionata").absolute(x, y).size(w, h);
-        if let Some((_, _, px)) = s.sign.rasters.get(&id) {
+        if let Some((_, _, px)) = draft.rasters.get(&id) {
             ink = ink.pixels(px);
         }
-        if s.sign.active {
+        if interactive {
             ink = ink
                 .radius(2.0)
                 .border(if selected { 1.5 } else { 1.0 }, if selected { p.accent } else { p.accent.alpha(0.32) })
@@ -1192,7 +1324,7 @@ pub(super) fn page_overlays(s: &Viewer, p: &Palette, t: &DocTab, items: &mut Vec
                     .fill(p.danger)
                     .hover_fill(hex("#EF4444"))
                     .border(1.5, p.chrome)
-                    .on_press_tx(move |s: &mut Viewer, _| s.sign.remove_placed(id))
+                    .on_press_tx(move |s: &mut Viewer, _| s.sign.remove_placed(tab_id, id))
                     .child(text("\u{00D7}").font(font_ui(12.0, 700.0)).color(Color::WHITE)),
             );
         }
@@ -1240,7 +1372,6 @@ pub(super) fn scene_firma(s: &mut Viewer) {
     s.open_bench_here(0);
     demo_library(s);
     s.sign.active = true;
-    s.sign.doc_generation = s.tab().generation;
     let ids: Vec<u64> = s.sign.assets.iter().map(|a| a.id).collect();
     if let Some((pw, ph)) = s.tab().doc.as_ref().and_then(|d| d.sizes.first().copied()) {
         if let Some(a) = ids.first() {
@@ -1288,16 +1419,19 @@ mod tests {
         st
     }
 
+    const TEST_TAB: u64 = 1;
+    const TEST_GEN: u64 = 1;
+
     fn place(st: &mut SignState, asset_id: u64, w: f32, h: f32) -> u64 {
         let id = st.fresh_id();
-        st.placed.push(PlacedSignature { id, page: 0, asset_id, x_pt: 10.0, y_pt: 20.0, w_pt: w, h_pt: h });
+        st.draft_mut(TEST_TAB, TEST_GEN).placed.push(PlacedSignature { id, page: 0, asset_id, x_pt: 10.0, y_pt: 20.0, w_pt: w, h_pt: h });
         id
     }
 
     #[test]
     fn headless_state_starts_empty_and_never_touches_the_user_library() {
         let st = SignState::new(true);
-        assert!(st.assets.is_empty() && st.placed.is_empty() && st.store.is_none());
+        assert!(st.assets.is_empty() && st.drafts.is_empty() && st.store.is_none());
         assert!(!st.active && st.armed.is_none() && st.status.is_none());
     }
 
@@ -1313,9 +1447,9 @@ mod tests {
         assert_eq!(st.assets.iter().map(|a| a.id).collect::<Vec<_>>(), vec![other], "gone from the library");
         assert!(st.armed.is_none() && !st.thumbs.contains_key(&asset));
         assert!(st.asset(asset).is_some(), "still resolvable for the placed copies");
-        st.remove_placed(a);
+        st.remove_placed(TEST_TAB, a);
         assert!(st.asset(asset).is_some());
-        st.remove_placed(b);
+        st.remove_placed(TEST_TAB, b);
         assert!(st.asset(asset).is_none() && st.retired.is_empty(), "dropped with its last placement");
         // Deleting a signature that is not placed anywhere retires nothing.
         st.delete_asset(other);
@@ -1328,15 +1462,16 @@ mod tests {
         let asset = st.assets[0].id;
         let id = place(&mut st, asset, 160.0, 40.0);
         let keep = place(&mut st, asset, 80.0, 20.0);
-        assert!(st.sync_rasters(1.0));
-        st.selected = Some(id);
+        assert!(st.sync_rasters_for(TEST_TAB, TEST_GEN, 1.0));
+        st.draft_mut(TEST_TAB, TEST_GEN).selected = Some(id);
         st.grab = Grab::Move { id, x: 0.0, y: 0.0 };
-        st.remove_placed(id);
-        assert!(st.selected.is_none() && st.grab == Grab::None);
-        assert!(!st.rasters.contains_key(&id) && st.rasters.contains_key(&keep));
-        assert_eq!(st.placed.len(), 1);
-        st.clear_placed();
-        assert!(st.placed.is_empty() && st.rasters.is_empty());
+        st.remove_placed(TEST_TAB, id);
+        let d = st.draft(TEST_TAB, TEST_GEN).unwrap();
+        assert!(d.selected.is_none() && st.grab == Grab::None);
+        assert!(!d.rasters.contains_key(&id) && d.rasters.contains_key(&keep));
+        assert_eq!(d.placed.len(), 1);
+        st.clear_tab(TEST_TAB);
+        assert!(st.draft(TEST_TAB, TEST_GEN).is_none());
     }
 
     #[test]
@@ -1344,28 +1479,101 @@ mod tests {
         let mut st = state_with_library();
         let asset = st.assets[0].id;
         let id = place(&mut st, asset, 160.5, 40.0);
-        assert!(st.sync_rasters(1.0));
-        assert_eq!(st.rasters[&id].0, 161);
-        assert_eq!(st.rasters[&id].1, 40);
-        assert!(!st.sync_rasters(1.0), "nothing to do at the same zoom");
-        assert!(st.sync_rasters(2.5));
-        assert_eq!((st.rasters[&id].0, st.rasters[&id].1), (402, 100));
+        assert!(st.sync_rasters_for(TEST_TAB, TEST_GEN, 1.0));
+        assert_eq!(st.draft(TEST_TAB, TEST_GEN).unwrap().rasters[&id].0, 161);
+        assert_eq!(st.draft(TEST_TAB, TEST_GEN).unwrap().rasters[&id].1, 40);
+        assert!(!st.sync_rasters_for(TEST_TAB, TEST_GEN, 1.0), "nothing to do at the same zoom");
+        assert!(st.sync_rasters_for(TEST_TAB, TEST_GEN, 2.5));
+        assert_eq!((st.draft(TEST_TAB, TEST_GEN).unwrap().rasters[&id].0, st.draft(TEST_TAB, TEST_GEN).unwrap().rasters[&id].1), (402, 100));
         // A resize is picked up too.
-        st.placed[0].w_pt = 80.0;
-        st.placed[0].h_pt = 20.0;
-        assert!(st.sync_rasters(2.5));
-        assert_eq!((st.rasters[&id].0, st.rasters[&id].1), (200, 50));
+        st.draft_mut(TEST_TAB, TEST_GEN).placed[0].w_pt = 80.0;
+        st.draft_mut(TEST_TAB, TEST_GEN).placed[0].h_pt = 20.0;
+        assert!(st.sync_rasters_for(TEST_TAB, TEST_GEN, 2.5));
+        assert_eq!((st.draft(TEST_TAB, TEST_GEN).unwrap().rasters[&id].0, st.draft(TEST_TAB, TEST_GEN).unwrap().rasters[&id].1), (200, 50));
         // Extreme zoom on a large signature never allocates an unbounded image.
-        st.placed[0].w_pt = 500.0;
-        st.placed[0].h_pt = 200.0;
-        assert!(st.sync_rasters(64.0));
-        let (w, h, _) = &st.rasters[&id];
+        st.draft_mut(TEST_TAB, TEST_GEN).placed[0].w_pt = 500.0;
+        st.draft_mut(TEST_TAB, TEST_GEN).placed[0].h_pt = 200.0;
+        assert!(st.sync_rasters_for(TEST_TAB, TEST_GEN, 64.0));
+        let (w, h, _) = &st.draft(TEST_TAB, TEST_GEN).unwrap().rasters[&id];
         assert!((*w as f32) * (*h as f32) <= MAX_RASTER_PX * 1.01, "{w}x{h}");
         assert!((*w as f32 / *h as f32 - 2.5).abs() < 0.01, "aspect kept: {w}x{h}");
         // A placement whose asset is unknown is skipped instead of panicking.
         place(&mut st, 9999, 50.0, 20.0);
-        st.sync_rasters(1.0);
-        assert_eq!(st.rasters.len(), 1);
+        st.sync_rasters_for(TEST_TAB, TEST_GEN, 1.0);
+        assert_eq!(st.draft(TEST_TAB, TEST_GEN).unwrap().rasters.len(), 1);
+    }
+
+    #[test]
+    fn resize_shrinks_when_dragging_straight_left_or_straight_up() {
+        assert_eq!(resize_width(120.0, 2.0, -30.0, 0.0, 400.0), 90.0);
+        assert_eq!(resize_width(120.0, 2.0, 0.0, -20.0, 400.0), 80.0);
+        assert_eq!(resize_width(120.0, 2.0, 25.0, 5.0, 400.0), 145.0);
+        assert_eq!(resize_width(120.0, 2.0, -500.0, 0.0, 400.0), MIN_W_PT);
+    }
+
+    #[test]
+    fn switching_tabs_preserves_placements_and_save_targets_originating_tab() {
+        use crate::tests::tiny_pdf_file;
+        let a = tiny_pdf_file("sign-tab-a", 1);
+        let b = tiny_pdf_file("sign-tab-b", 1);
+        let mut v = super::super::init();
+        v.sync = true;
+        v.open_path(&a);
+        let tab_a = v.tab().id;
+        let gen_a = v.tab().generation;
+        demo_library(&mut v);
+        v.sign.active = true;
+        let asset_id = v.sign.assets[0].id;
+        assert!(place_at(&mut v, asset_id, 0, 200.0, 200.0).is_some());
+        assert_eq!(v.sign.placed_count(tab_a, gen_a), 1);
+
+        // Open and switch to tab B, then poll: tab A's unsaved placement must survive!
+        v.open_path(&b);
+        let tab_b = v.tab().id;
+        let gen_b = v.tab().generation;
+        assert_ne!(tab_a, tab_b);
+        poll(&mut v);
+        assert_eq!(v.sign.placed_count(tab_a, gen_a), 1, "switching tabs must not wipe placements");
+        assert_eq!(v.sign.placed_count(tab_b, gen_b), 0);
+
+        // Simulate a background save that originated on tab A overwriting `a` while tab B is active:
+        // tab B must stay untouched on `b`, and tab A must reload `a` with its draft cleared.
+        let (tx, rx) = mpsc::channel();
+        let doc_a = v.tabs.get(tab_a).unwrap().doc.clone().unwrap();
+        let placed = v.sign.draft(tab_a, gen_a).unwrap().placed.clone();
+        let assets = v.sign.assets.clone();
+        let _ = tx.send(save_job(&doc_a, &assets, &placed, a.clone()));
+        v.sign.saving = Some(SavingJob { tab_id: tab_a, doc_generation: gen_a, rx });
+        poll(&mut v);
+        assert_eq!(v.tabs.get(tab_b).unwrap().doc.as_ref().unwrap().path, b, "active tab B untouched");
+        let reloaded_a = v.tabs.get(tab_a).unwrap();
+        assert_ne!(reloaded_a.generation, gen_a, "originating tab A explicitly reloaded over source");
+        assert!(reloaded_a.doc.as_ref().unwrap().pdf.file_size > doc_a.pdf.file_size, "signed copy loaded");
+        assert_eq!(v.sign.placed_count(tab_a, reloaded_a.generation), 0);
+    }
+
+    #[test]
+    fn encrypted_document_refuses_signature_placement_before_save() {
+        use crate::pdf::writer::fixtures::{sample_pdf, test_rng};
+        use crate::pdf::writer::{write_encrypted, EncryptOptions, EncryptionAlgo, PdfPermissions};
+        use crate::pdf::Pdf;
+        let dir = std::env::temp_dir().join(format!("fast-pdf-sign-enc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = Pdf::from_bytes(sample_pdf()).unwrap();
+        let opts = EncryptOptions { user_password: String::new(), owner_password: "owner".into(), permissions: PdfPermissions::default(), algorithm: EncryptionAlgo::Aes256 };
+        let path = dir.join("locked.pdf").to_string_lossy().to_string();
+        std::fs::write(&path, write_encrypted(&plain.doc, &opts, &mut test_rng(9)).unwrap()).unwrap();
+
+        let mut v = super::super::init();
+        v.sync = true;
+        v.open_path(&path);
+        demo_library(&mut v);
+        v.sign.active = true;
+        let asset_id = v.sign.assets[0].id;
+        assert!(doc_encrypted(v.tab()));
+        assert!(place_at(&mut v, asset_id, 0, 150.0, 150.0).is_none());
+        assert_eq!(v.sign.placed_count(v.tab().id, v.tab().generation), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
