@@ -631,12 +631,7 @@ impl Document {
                 "RunLengthDecode" | "RL" => filters::run_length_decode(input),
                 "CCITTFaxDecode" | "CCF" => {
                     let cp = self.ccitt_params(p.as_deref());
-                    let max_rows = self
-                        .get_int(&s.dict, "Height")
-                        .or_else(|| self.get_int(&s.dict, "H"))
-                        .filter(|&h| h > 0)
-                        .map(|h| h as usize);
-                    ccitt::decode(input, &cp, max_rows)
+                    ccitt::decode(input, &cp)
                 }
                 "Crypt" => input.to_vec(),
                 _ => return cur.unwrap_or_else(|| raw.to_vec()),
