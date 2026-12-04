@@ -6,10 +6,10 @@
 //! - Studio Graphite visual design (quiet 3-zone topbar, unified center navigation/zoom island,
 //!   segmented benchmark switcher, strictly clipped thumbnail cards, zero-halo dark-page framing,
 //!   compact `LiveText` telemetry pill, drag-and-drop PDF opening, drag-to-pan, Monitor #1 launch).
+//! - Tabs: every open document lives in a `DocTab` (see `tab.rs`); the `Viewer` here only owns
+//!   what is shared by all of them (window geometry, engine, HUD) and forwards to the active tab.
 
-use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, VecDeque};
-use std::hash::{Hash, Hasher};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
@@ -17,31 +17,27 @@ use std::time::Instant;
 
 use rune::{
     col, el, row, spacer, text, text_input, App, AppSpec, Color, Cursor, Cx, Drag, El,
-    ImageFilter, Key, KeyEvent, LiveText, Phase, Pixels, ScrollPos, ScrollSpec, SurfaceFit,
-    TextEdit, TextStyle, Tx, WheelEvent, WindowOptions,
+    ImageFilter, Key, KeyEvent, LiveText, Phase, ScrollPos, ScrollSpec, SurfaceFit, TextEdit,
+    TextStyle, Tx, WheelEvent, WindowOptions,
 };
 
 use crate::cli;
 use crate::engine::{DocState, Engine, JobKey, Msg, Waker, TILE};
 use crate::sys;
+use crate::tab::{Discarded, DocTab, Fit, Opening, Pane, TabSet, THUMB_LABEL_GAP, THUMB_LABEL_H, THUMB_PAD_TOP, THUMB_W};
 
-const MARGIN: f32 = 24.0;
-const GAP: f32 = 16.0;
+const TABBAR_H: f32 = 36.0;
+const TAB_H: f32 = 30.0;
+const TAB_MIN_W: f32 = 120.0;
+const TAB_MAX_W: f32 = 220.0;
+const TAB_GAP: f32 = 2.0;
+const TABBAR_PAD: f32 = 8.0;
+const NEW_TAB_W: f32 = 26.0;
 const TOOLBAR_H: f32 = 48.0;
 const STATUSBAR_H: f32 = 28.0;
 const SIDEBAR_W: f32 = 196.0;
-const THUMB_W: f32 = 140.0;
 const THUMB_CARD_W: f32 = 166.0;
-const THUMB_PAD_TOP: f32 = 8.0;
-const THUMB_PAD_BOT: f32 = 6.0;
-const THUMB_LABEL_GAP: f32 = 5.0;
-const THUMB_LABEL_H: f32 = 15.0;
-const THUMB_GAP: f32 = 8.0;
-const TILE_BUDGET: usize = 256 << 20;
-const ZOOMS: [f32; 20] = [
-    0.1, 0.17, 0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0,
-    5.0, 6.0, 8.0,
-];
+const APP_TITLE: &str = "PDF Viewer";
 const BENCH_LABELS: [&str; 4] = ["Iron Planter", "Domino", "Complementi", "OndaDomino"];
 
 // ============================================================================
@@ -125,6 +121,8 @@ struct SyncBridge {
     sy: AtomicU32,
     thumbs_y: AtomicU32,
     thumbs_h: AtomicU32,
+    /// Horizontal scroll offset of the tab strip.
+    tabs_x: AtomicU32,
     dpr: AtomicU32,
     /// Longest `view` build since the last HUD refresh, in microseconds.
     view_us: AtomicU32,
@@ -135,64 +133,6 @@ fn put(a: &AtomicU32, v: f32) {
 }
 fn get(a: &AtomicU32) -> f32 {
     f32::from_bits(a.load(Ordering::Relaxed))
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Fit {
-    None,
-    Width,
-    Page,
-}
-
-/// A page rectangle in content space, device pixels.
-#[derive(Clone, Copy, Default)]
-struct PageBox {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-}
-
-#[derive(Default)]
-struct Layout {
-    /// Device pixels per PDF point, in 1/1000.
-    scale_q: u32,
-    pages: Vec<PageBox>,
-    w: i32,
-    h: i32,
-}
-
-struct TileEntry {
-    pixels: Pixels,
-    w: u32,
-    h: u32,
-    used: u64,
-}
-
-struct ShowTile {
-    page: u32,
-    tx: u32,
-    ty: u32,
-    w: u32,
-    h: u32,
-    pixels: Pixels,
-}
-
-/// A tile of the previous zoom level, kept on screen (scaled) until the new tiles arrive.
-struct OldTile {
-    page: usize,
-    /// Rectangle in page points.
-    rect: [f32; 4],
-    pixels: Pixels,
-    id: u64,
-}
-
-/// Precomputed thumbnail card placement inside the virtualized sidebar.
-#[derive(Clone, Copy)]
-struct ThumbBox {
-    y: f32,
-    img_h: f32,
-    card_h: f32,
 }
 
 #[derive(Default)]
@@ -219,48 +159,28 @@ pub struct Viewer {
     bridge: Arc<SyncBridge>,
     waker: Option<Waker>,
     sync: bool,
-    generation: u64,
-    doc: Option<Arc<DocState>>,
-    loading: Option<String>,
-    error: Option<String>,
-    zoom: f32,
-    fit: Fit,
+    /// The open documents; everything per-document lives in there.
+    tabs: TabSet,
     dpr: f32,
-    layout: Layout,
     vw: f32,
     vh: f32,
-    sx: f32,
-    sy: f32,
-    pending: Option<(f32, f32, bool)>,
-    expect: Option<(f32, f32, u8)>,
-    glide_y: Option<(f32, f64)>,
-    dragging: bool,
-    drag_start_scroll: (f32, f32),
-    dirty: bool,
-    refit: bool,
-    tiles: HashMap<JobKey, TileEntry>,
-    tile_bytes: usize,
-    tick: u64,
-    previews: Vec<Option<Pixels>>,
-    show: Vec<ShowTile>,
-    old: Vec<OldTile>,
-    old_until: f64,
-    vis: (usize, usize),
-    missing_visible: usize,
-    current: usize,
-    sig: u64,
-    page_edit: TextEdit,
     sidebar: bool,
-    thumbs: Vec<ThumbBox>,
-    thumbs_h: f32,
-    thumb_follow: Option<f32>,
+    /// Width of the tab bar as laid out.
+    tabbar_w: f32,
+    /// The tab strip must scroll to show the active tab.
+    reveal_tab: bool,
+    /// A layout measurement changed something the view is built from.
+    relaid: bool,
+    /// Scroll offset of the thumbnail rail its cards were last built for.
+    rail_seen: f32,
     hud: Hud,
     live_hud: LiveText,
     live_detail: LiveText,
     now: f64,
     dialog: Option<mpsc::Receiver<Option<String>>>,
     bench: Vec<String>,
-    title: Option<String>,
+    /// Window title as last set.
+    title: String,
     trace: bool,
 }
 
@@ -272,41 +192,15 @@ fn init() -> Viewer {
         bridge: Arc::new(SyncBridge::default()),
         waker: None,
         sync,
-        generation: 0,
-        doc: None,
-        loading: None,
-        error: None,
-        zoom: 1.0,
-        fit: Fit::Width,
+        tabs: TabSet::new(),
         dpr: 1.0,
-        layout: Layout::default(),
         vw: 1440.0 - SIDEBAR_W,
-        vh: 900.0 - TOOLBAR_H - STATUSBAR_H,
-        sx: 0.0,
-        sy: 0.0,
-        pending: None,
-        expect: None,
-        glide_y: None,
-        dragging: false,
-        drag_start_scroll: (0.0, 0.0),
-        dirty: true,
-        refit: true,
-        tiles: HashMap::new(),
-        tile_bytes: 0,
-        tick: 0,
-        previews: Vec::new(),
-        show: Vec::new(),
-        old: Vec::new(),
-        old_until: 0.0,
-        vis: (0, 0),
-        missing_visible: 0,
-        current: 0,
-        sig: 0,
-        page_edit: TextEdit::new("1"),
+        vh: 900.0 - TABBAR_H - TOOLBAR_H - STATUSBAR_H,
         sidebar: true,
-        thumbs: Vec::new(),
-        thumbs_h: 0.0,
-        thumb_follow: None,
+        tabbar_w: 1440.0,
+        reveal_tab: false,
+        relaid: false,
+        rail_seen: 0.0,
         hud: Hud {
             pill_text: "60 fps  ·  0.0 ms".into(),
             detail_text: "Ctrl+Rotella zoom  ·  Trascina PDF per aprire".into(),
@@ -317,46 +211,108 @@ fn init() -> Viewer {
         now: 0.0,
         dialog: None,
         bench: cli::bench_paths(),
-        title: None,
+        title: APP_TITLE.to_string(),
         trace: std::env::var_os("PDFRS_TRACE").is_some(),
     };
     put(&v.bridge.dpr, 1.0);
-    let arg = rune::extra_args()
+    // Every PDF on the command line gets a tab of its own; the first one is shown.
+    let args: Vec<String> = rune::extra_args()
         .iter()
-        .find(|a| !a.starts_with("--") && a.to_ascii_lowercase().ends_with(".pdf"))
-        .cloned();
-    if let Some(path) = arg.or_else(|| v.bench.first().cloned()) {
+        .filter(|a| !a.starts_with("--") && a.to_ascii_lowercase().ends_with(".pdf"))
+        .cloned()
+        .collect();
+    if !args.is_empty() {
+        v.open_paths(&args);
+    } else if let Some(path) = v.bench.first().cloned() {
         v.open_path(&path);
     }
     v
 }
 
+/// Width of one tab and visible width of the strip, for `count` tabs in a bar `bar_w` wide.
+/// Tabs shrink down to `TAB_MIN_W`; past that the strip scrolls horizontally.
+fn tab_metrics(bar_w: f32, count: usize) -> (f32, f32) {
+    let avail = (bar_w - 2.0 * TABBAR_PAD - TAB_GAP - NEW_TAB_W).max(TAB_MIN_W);
+    let n = count.max(1) as f32;
+    let tab_w = ((avail - (n - 1.0) * TAB_GAP) / n).clamp(TAB_MIN_W, TAB_MAX_W).floor();
+    let content = n * tab_w + (n - 1.0) * TAB_GAP;
+    (tab_w, content.min(avail))
+}
+
 impl Viewer {
-    fn open_path(&mut self, path: &str) {
-        self.generation += 1;
-        self.error = None;
-        let name = std::path::Path::new(path)
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| path.to_string());
-        if self.sync {
-            match DocState::open(path, self.generation) {
-                Ok(d) => self.install(Arc::new(d)),
-                Err(e) => {
-                    self.doc = None;
-                    self.error = Some(e);
-                }
-            }
-        } else {
-            self.loading = Some(name);
-            self.engine.open(path.to_string(), self.generation);
+    /// The viewport every tab is currently shown in.
+    fn pane(&self) -> Pane {
+        Pane {
+            vw: self.vw,
+            vh: self.vh,
+            dpr: self.dpr,
+            now: self.now,
+            sidebar: self.sidebar,
+            thumbs_y: get(&self.bridge.thumbs_y),
+            thumbs_h: get(&self.bridge.thumbs_h),
         }
-        self.dirty = true;
+    }
+
+    fn tab(&self) -> &DocTab {
+        self.tabs.active()
+    }
+
+    fn rail_y(&self) -> f32 {
+        get(&self.bridge.thumbs_y)
+    }
+
+    /// Drops the contents of a closed or replaced tab without stalling the UI thread.
+    fn discard(&self, garbage: Discarded) {
+        if self.sync {
+            drop(garbage);
+        } else {
+            let _ = std::thread::Builder::new().name("pdf-drop".into()).spawn(move || drop(garbage));
+        }
+    }
+
+    /// Carries out what the tab set decided for an open request.
+    fn start(&mut self, opening: Opening, path: &str) {
+        self.reveal_tab = true;
+        let Opening::Load { generation, .. } = opening else {
+            return;
+        };
+        if self.sync {
+            let result = DocState::open(path, generation).map(Arc::new);
+            self.finish_open(generation, result);
+        } else {
+            self.engine.open(path.to_string(), generation);
+        }
+    }
+
+    /// Opens `path` in a tab and shows it; a document that is already open is only focused.
+    fn open_path(&mut self, path: &str) {
+        let opening = self.tabs.open(path, true, self.rail_y());
+        self.start(opening, path);
+    }
+
+    /// Opens several documents, each in its own tab; the first one is shown.
+    fn open_paths(&mut self, paths: &[String]) {
+        for (i, path) in paths.iter().enumerate() {
+            let opening = self.tabs.open(path, i == 0, self.rail_y());
+            self.start(opening, path);
+        }
+    }
+
+    /// Opens `path` in the active tab, in place of its document.
+    fn open_here(&mut self, path: &str) {
+        let opening = self.tabs.open_in_active(path, self.rail_y());
+        self.start(opening, path);
     }
 
     fn open_bench(&mut self, i: usize) {
         if let Some(p) = self.bench.get(i).cloned() {
             self.open_path(&p);
+        }
+    }
+
+    fn open_bench_here(&mut self, i: usize) {
+        if let Some(p) = self.bench.get(i).cloned() {
+            self.open_here(&p);
         }
     }
 
@@ -368,6 +324,7 @@ impl Viewer {
         self.dialog = Some(rx);
         let waker = self.waker.clone();
         let dir = self
+            .tab()
             .doc
             .as_ref()
             .and_then(|d| std::path::Path::new(&d.path).parent().map(|p| p.to_string_lossy().to_string()))
@@ -381,202 +338,110 @@ impl Viewer {
         });
     }
 
-    fn install(&mut self, doc: Arc<DocState>) {
-        self.engine.clear();
-        let garbage = (
-            std::mem::take(&mut self.tiles),
-            std::mem::take(&mut self.show),
-            std::mem::take(&mut self.old),
-            std::mem::replace(&mut self.previews, vec![None; doc.page_count()]),
-            self.doc.take(),
-        );
-        if self.sync {
-            drop(garbage);
-        } else {
-            let _ = std::thread::Builder::new().name("pdf-drop".into()).spawn(move || drop(garbage));
-        }
-        self.tile_bytes = 0;
-        self.loading = None;
-        self.error = None;
-        self.title = Some(format!("{} \u{2014} PDF Viewer", doc.name));
-
-        // Precompute virtualized thumbnail card positions.
-        self.thumbs.clear();
-        let mut y = 12.0;
-        for (w, h) in &doc.sizes {
-            let img_h = (THUMB_W * h / w.max(1.0)).clamp(48.0, 220.0);
-            let card_h = THUMB_PAD_TOP + img_h + THUMB_LABEL_GAP + THUMB_LABEL_H + THUMB_PAD_BOT;
-            self.thumbs.push(ThumbBox { y, img_h, card_h });
-            y += card_h + THUMB_GAP;
-        }
-        self.thumbs_h = y + 8.0;
-
-        self.hud.page_ms = 0.0;
-        self.hud.tile_ms = 0.0;
-        self.hud.tile_max_ms = 0.0;
-        self.doc = Some(doc);
-        self.current = 0;
-        self.page_edit = TextEdit::new("1");
-        self.fit = Fit::Width;
-        self.zoom = self.fit_zoom().unwrap_or(1.0);
-        self.relayout();
-        self.sx = 0.0;
-        self.sy = 0.0;
-        self.pending = Some((0.0, 0.0, false));
-        self.thumb_follow = Some(0.0);
-        self.dirty = true;
-    }
-
-    fn fit_zoom(&self) -> Option<f32> {
-        let doc = self.doc.as_ref()?;
-        match self.fit {
-            Fit::None => None,
-            Fit::Width => {
-                let maxw = doc.sizes.iter().map(|s| s.0).fold(1.0f32, f32::max);
-                Some(((self.vw - 2.0 * MARGIN - 2.0) / maxw).clamp(0.05, 12.0))
-            }
-            Fit::Page => {
-                let (w, h) = doc.sizes.get(self.current).copied().unwrap_or((595.0, 842.0));
-                Some(((self.vw - 2.0 * MARGIN) / w).min((self.vh - 2.0 * MARGIN) / h).clamp(0.05, 12.0))
-            }
-        }
-    }
-
-    fn relayout(&mut self) {
-        let Some(doc) = self.doc.clone() else {
-            self.layout = Layout::default();
-            return;
+    /// Delivers a finished open to the tab that asked for it.
+    fn finish_open(&mut self, generation: u64, result: Result<Arc<DocState>, String>) -> bool {
+        let pane = self.pane();
+        let Some((index, garbage)) = self.tabs.finish_open(generation, result, &pane) else {
+            return false;
         };
-        let dpr = self.dpr.max(0.25);
-        let scale_q = ((self.zoom * dpr * 1000.0).round() as u32).clamp(20, 64_000);
-        let s = scale_q as f32 / 1000.0;
-        let margin = (MARGIN * dpr).round() as i32;
-        let gap = (GAP * dpr).round() as i32;
-        let vw_px = (self.vw * dpr).floor() as i32;
-        let sizes: Vec<(i32, i32)> = (0..doc.page_count()).map(|i| doc.page_px(i, s)).collect();
-        let maxw = sizes.iter().map(|s| s.0).max().unwrap_or(1);
-        let cw = (maxw + 2 * margin).max(vw_px);
-        let mut y = margin;
-        let mut pages = Vec::with_capacity(sizes.len());
-        for (w, h) in sizes {
-            pages.push(PageBox { x: (cw - w) / 2, y, w, h });
-            y += h + gap;
+        if let Some(garbage) = garbage {
+            self.discard(garbage);
         }
-        if scale_q != self.layout.scale_q && self.layout.scale_q != 0 && !self.show.is_empty() {
-            if self.missing_visible == 0 || self.old.is_empty() {
-                let os = self.layout.scale_q as f32 / 1000.0;
-                let t = TILE as f32;
-                self.old = self
-                    .show
-                    .iter()
-                    .map(|st| OldTile {
-                        page: st.page as usize,
-                        rect: [st.tx as f32 * t / os, st.ty as f32 * t / os, st.w as f32 / os, st.h as f32 / os],
-                        pixels: st.pixels.clone(),
-                        id: ((st.page as u64) << 44) ^ ((self.layout.scale_q as u64) << 24) ^ ((st.tx as u64) << 12) ^ st.ty as u64,
-                    })
-                    .collect();
-            }
-            self.old_until = self.now + 2.0;
+        if index == self.tabs.active_index() {
+            self.hud.page_ms = 0.0;
+            self.hud.tile_ms = 0.0;
+            self.hud.tile_max_ms = 0.0;
         }
-        self.layout = Layout { scale_q, pages, w: cw, h: (y - gap + margin).max(1) };
-        self.dirty = true;
+        true
     }
 
-    fn locate(&self, x: f32, y: f32) -> (usize, f32, f32) {
-        let (px, py) = (x * self.dpr, y * self.dpr);
-        let pages = &self.layout.pages;
-        if pages.is_empty() {
-            return (0, 0.0, 0.0);
-        }
-        let mut idx = pages.partition_point(|b| (b.y + b.h) as f32 <= py);
-        if idx >= pages.len() {
-            idx = pages.len() - 1;
-        }
-        let b = pages[idx];
-        (idx, (px - b.x as f32) / b.w.max(1) as f32, (py - b.y as f32) / b.h.max(1) as f32)
-    }
+    // ---- tabs
 
-    fn place(&self, at: (usize, f32, f32)) -> (f32, f32) {
-        match self.layout.pages.get(at.0) {
-            Some(b) => ((b.x as f32 + at.1 * b.w as f32) / self.dpr, (b.y as f32 + at.2 * b.h as f32) / self.dpr),
-            None => (0.0, 0.0),
+    fn switch_tab(&mut self, index: usize) {
+        if self.tabs.activate(index, self.rail_y()) {
+            self.reveal_tab = true;
         }
     }
 
-    fn max_scroll(&self) -> (f32, f32) {
-        (
-            (self.layout.w as f32 / self.dpr - self.vw).max(0.0),
-            (self.layout.h as f32 / self.dpr - self.vh).max(0.0),
-        )
+    fn switch_tab_id(&mut self, id: u64) {
+        if let Some(index) = self.tabs.index_of(id) {
+            self.switch_tab(index);
+        }
     }
 
-    fn scroll_to(&mut self, x: f32, y: f32, smooth: bool) {
-        let (mx, my) = self.max_scroll();
-        let (x, y) = (x.clamp(0.0, mx), y.clamp(0.0, my));
-        self.pending = Some((x, y, smooth));
-        if !smooth {
-            self.sx = x;
-            self.sy = y;
-            self.glide_y = None;
+    fn cycle_tab(&mut self, step: i32) {
+        if self.tabs.cycle(step, self.rail_y()) {
+            self.reveal_tab = true;
         }
-        self.dirty = true;
+    }
+
+    fn new_tab(&mut self) {
+        self.tabs.new_tab(self.rail_y());
+        self.reveal_tab = true;
+    }
+
+    fn close_tab(&mut self, index: usize) {
+        if let Some(garbage) = self.tabs.close(index) {
+            self.discard(garbage);
+        }
+        self.tabs.active_mut().dirty = true;
+        self.reveal_tab = true;
+    }
+
+    fn close_tab_id(&mut self, id: u64) {
+        if let Some(index) = self.tabs.index_of(id) {
+            self.close_tab(index);
+        }
+    }
+
+    // ---- navigation of the active tab
+
+    fn goto_page(&mut self, page: usize) {
+        let pane = self.pane();
+        self.tabs.active_mut().goto_page(&pane, page);
+    }
+
+    fn step_page(&mut self, step: i32) {
+        let t = self.tab();
+        let last = t.page_count().saturating_sub(1);
+        let page = if step < 0 { t.current.saturating_sub(1) } else { (t.current + 1).min(last) };
+        self.goto_page(page);
     }
 
     fn scroll_by(&mut self, dy: f32) {
-        let base = match self.glide_y {
-            Some((y, until)) if self.now < until => y,
-            _ => self.sy,
-        };
-        let (_, my) = self.max_scroll();
-        let y = (base + dy).clamp(0.0, my);
-        self.glide_y = Some((y, self.now + 0.6));
-        self.pending = Some((self.sx, y, true));
+        let pane = self.pane();
+        self.tabs.active_mut().scroll_by(&pane, dy);
     }
 
     fn zoom_to(&mut self, zoom: f32, anchor: Option<(f32, f32)>) {
-        let zoom = zoom.clamp(0.05, 12.0);
-        let (ax, ay) = anchor.unwrap_or((self.vw * 0.5, self.vh * 0.5));
-        let at = self.locate(self.sx + ax, self.sy + ay);
-        self.zoom = zoom;
-        self.relayout();
-        let (cx, cy) = self.place(at);
-        self.scroll_to(cx - ax, cy - ay, false);
+        let pane = self.pane();
+        self.tabs.active_mut().zoom_to(&pane, zoom, anchor);
     }
 
-    fn set_fit(&mut self, fit: Fit) {
-        self.fit = fit;
-        if let Some(z) = self.fit_zoom() {
-            let page = self.current;
-            self.zoom = z;
-            self.relayout();
-            self.goto_page(page);
-        }
+    /// Leaves any fit mode and shows the document at 100%.
+    fn zoom_actual(&mut self) {
+        self.tabs.active_mut().fit = Fit::None;
+        self.zoom_to(1.0, None);
     }
 
     fn zoom_step(&mut self, dir: i32) {
-        let z = self.zoom;
-        let next = if dir > 0 {
-            ZOOMS.iter().copied().find(|v| *v > z * 1.01).unwrap_or(z)
-        } else {
-            ZOOMS.iter().rev().copied().find(|v| *v < z * 0.99).unwrap_or(z)
-        };
-        self.fit = Fit::None;
-        self.zoom_to(next, None);
+        let pane = self.pane();
+        self.tabs.active_mut().zoom_step(&pane, dir);
     }
 
-    fn goto_page(&mut self, page: usize) {
-        let Some(b) = self
-            .layout
-            .pages
-            .get(page.min(self.layout.pages.len().saturating_sub(1)))
-            .copied()
-        else {
-            return;
-        };
-        let y = (b.y as f32 - MARGIN * self.dpr * 0.5) / self.dpr;
-        let x = if self.layout.w as f32 / self.dpr > self.vw + 1.0 { self.sx } else { 0.0 };
-        self.scroll_to(x, y, false);
+    fn set_fit(&mut self, fit: Fit) {
+        let pane = self.pane();
+        self.tabs.active_mut().set_fit(&pane, fit);
+    }
+
+    fn toggle_sidebar(&mut self) {
+        self.sidebar = !self.sidebar;
+        let rail_h = get(&self.bridge.thumbs_h);
+        let t = self.tabs.active_mut();
+        if self.sidebar {
+            t.thumb_follow = t.thumb_target(rail_h);
+        }
+        t.dirty = true;
     }
 
     fn viewport_resized(&mut self, w: f32, h: f32) {
@@ -585,41 +450,20 @@ impl Viewer {
         }
         self.vw = w.max(50.0);
         self.vh = h.max(50.0);
-        self.refit = true;
-        self.dirty = true;
-    }
-
-    fn apply_refit(&mut self) {
-        self.refit = false;
-        if self.doc.is_none() {
-            return;
-        }
-        let at = self.locate(self.sx, self.sy);
-        if let Some(z) = self.fit_zoom() {
-            self.zoom = z;
-        }
-        self.relayout();
-        let (x, y) = self.place(at);
-        self.scroll_to(x, y, false);
+        // Every tab adapts, the background ones when they come back on screen.
+        self.tabs.mark_refit();
     }
 
     fn accept(&mut self, msg: Msg) -> bool {
         match msg {
-            Msg::Opened { generation, result } => {
-                if generation != self.generation {
-                    return false;
-                }
-                match result {
-                    Ok(doc) => self.install(doc),
-                    Err(e) => {
-                        self.loading = None;
-                        self.error = Some(e);
-                    }
-                }
-                true
-            }
+            Msg::Opened { generation, result } => self.finish_open(generation, result),
             Msg::Tile { generation, key, w, h, data, ms, dl_ms } => {
-                if generation != self.generation || self.tiles.contains_key(&key) {
+                // A tile goes to the tab of its document even when that tab is in the background.
+                let active = self.tabs.active_index();
+                let Some((index, tab)) = self.tabs.showing_generation_mut(generation) else {
+                    return false;
+                };
+                if !tab.accept_tile(key, w, h, data) {
                     return false;
                 }
                 let ms = ms as f32;
@@ -629,159 +473,35 @@ impl Viewer {
                 if let Some(d) = dl_ms {
                     self.hud.page_ms = d as f32;
                 }
-                self.tile_bytes += data.len();
-                self.tiles.insert(key, TileEntry { pixels: Pixels::from_rgba(w, h, data), w, h, used: self.tick });
-                self.dirty = true;
-                true
+                index == active
             }
             Msg::Preview { generation, page, w, h, data, .. } => {
-                if generation != self.generation {
+                let active = self.tabs.active_index();
+                let Some((index, tab)) = self.tabs.showing_generation_mut(generation) else {
                     return false;
-                }
-                if let Some(slot) = self.previews.get_mut(page as usize) {
-                    *slot = Some(Pixels::from_rgba(w, h, data));
-                }
-                self.dirty = true;
-                true
+                };
+                tab.accept_preview(page, w, h, data) && index == active
             }
         }
     }
 
-    fn evict(&mut self) {
-        while self.tile_bytes > TILE_BUDGET {
-            let tick = self.tick;
-            let victim = self
-                .tiles
-                .iter()
-                .filter(|(_, t)| t.used < tick)
-                .min_by_key(|(_, t)| t.used)
-                .map(|(k, _)| *k);
-            match victim {
-                Some(k) => {
-                    if let Some(t) = self.tiles.remove(&k) {
-                        self.tile_bytes -= (t.w * t.h * 4) as usize;
-                    }
-                }
-                None => break,
-            }
-        }
-    }
-
+    /// Recomputes what the active tab shows and tells the engine what is still missing.
     fn refresh(&mut self) -> bool {
-        let Some(doc) = self.doc.clone() else {
-            self.show.clear();
-            let sig = 1 + self.loading.is_some() as u64 + 2 * self.error.is_some() as u64;
-            let changed = sig != self.sig;
-            self.sig = sig;
-            return changed;
-        };
+        let pane = self.pane();
+        let mut jobs: Vec<(JobKey, u32)> = Vec::new();
         let mut rounds = 0;
         loop {
-            self.tick += 1;
-            let tick = self.tick;
-            let dpr = self.dpr;
-            let scale_q = self.layout.scale_q;
-            let t = TILE as i32;
-            let (vx0, vy0) = ((self.sx * dpr) as i32, (self.sy * dpr) as i32);
-            let (vw, vh) = ((self.vw * dpr).ceil() as i32, (self.vh * dpr).ceil() as i32);
-            let (vx1, vy1) = (vx0 + vw, vy0 + vh);
-            let (px0, px1) = (vx0 - vw / 4, vx1 + vw / 4);
-            let (py0, py1) = (vy0 - vh * 3 / 4, vy1 + vh * 5 / 4);
-            let pages = &self.layout.pages;
-            let first = pages.partition_point(|b| b.y + b.h <= py0);
-            let mut last = first;
-            let mut wanted: Vec<(JobKey, u32)> = Vec::new();
-            let mut show: Vec<ShowTile> = Vec::new();
-            let mut missing_visible = 0usize;
-            let (ccx, ccy) = ((vx0 + vx1) / 2, (vy0 + vy1) / 2);
-            let mut current = self.current;
-            let mut best = -1i64;
-            while last < pages.len() && pages[last].y < py1 {
-                let b = pages[last];
-                let page = last as u32;
-                let page_visible = b.y < vy1 && b.y + b.h > vy0;
-                if page_visible {
-                    let overlap = ((b.y + b.h).min(vy1) - b.y.max(vy0)) as i64;
-                    if overlap > best + (vh as i64 / 6) {
-                        best = overlap;
-                        current = last;
-                    }
-                }
-                if self.previews.get(last).map(|p| p.is_none()).unwrap_or(false) {
-                    wanted.push((JobKey::Preview { page }, if page_visible { 0 } else { 40 }));
-                }
-                let tx0 = ((px0 - b.x).max(0)) / t;
-                let tx1 = ((px1 - b.x).min(b.w) + t - 1) / t;
-                let ty0 = ((py0 - b.y).max(0)) / t;
-                let ty1 = ((py1 - b.y).min(b.h) + t - 1) / t;
-                for ty in ty0..ty1.max(ty0) {
-                    for tx in tx0..tx1.max(tx0) {
-                        let (x0, y0) = (b.x + tx * t, b.y + ty * t);
-                        let (w, h) = (t.min(b.w - tx * t), t.min(b.h - ty * t));
-                        if w <= 0 || h <= 0 {
-                            continue;
-                        }
-                        let visible = x0 < vx1 && x0 + w > vx0 && y0 < vy1 && y0 + h > vy0;
-                        let key = JobKey::Tile { page, scale: scale_q, tx: tx as u32, ty: ty as u32 };
-                        if let Some(te) = self.tiles.get_mut(&key) {
-                            te.used = tick;
-                            show.push(ShowTile { page, tx: tx as u32, ty: ty as u32, w: te.w, h: te.h, pixels: te.pixels.clone() });
-                        } else {
-                            let dist = (((x0 + w / 2 - ccx).abs() + (y0 + h / 2 - ccy).abs()) / 64) as u32;
-                            if visible {
-                                missing_visible += 1;
-                                wanted.push((key, 10 + dist.min(900)));
-                            } else {
-                                wanted.push((key, 1000 + dist.min(100_000)));
-                            }
-                        }
-                    }
-                }
-                last += 1;
-            }
-            if self.sidebar && !self.thumbs.is_empty() {
-                let ty = get(&self.bridge.thumbs_y);
-                let th = get(&self.bridge.thumbs_h).max(self.vh);
-                let a = self.thumbs.partition_point(|tb| tb.y + tb.card_h < ty - 300.0);
-                let mut i = a;
-                while i < self.thumbs.len() && self.thumbs[i].y < ty + th + 600.0 {
-                    if self.previews[i].is_none()
-                        && !wanted.iter().any(|(k, _)| *k == JobKey::Preview { page: i as u32 })
-                    {
-                        wanted.push((
-                            JobKey::Preview { page: i as u32 },
-                            500 + (i as i64 - current as i64).unsigned_abs().min(400) as u32,
-                        ));
-                    }
-                    i += 1;
-                }
-            }
-            self.missing_visible = missing_visible;
-            if missing_visible == 0 || self.now > self.old_until {
-                self.old.clear();
-            }
-            self.vis = (first, last);
-            let cur_changed = current != self.current;
-            self.current = current;
-            if cur_changed {
-                if !self.page_edit.focused {
-                    self.page_edit = TextEdit::new((current + 1).to_string());
-                }
-                if let Some(tb) = self.thumbs.get(current).copied() {
-                    let ty = get(&self.bridge.thumbs_y);
-                    let th = get(&self.bridge.thumbs_h).max(100.0);
-                    if tb.y < ty + 8.0 || tb.y + tb.card_h > ty + th - 16.0 {
-                        self.thumb_follow = Some((tb.y - th * 0.35).max(0.0));
-                    }
-                }
-            }
-            self.show = show;
+            let tab = self.tabs.active_mut();
+            tab.collect(&pane, &mut jobs);
+            let doc = tab.doc.clone();
             if self.sync {
                 let mut did = false;
-                for (key, prio) in &wanted {
-                    if *prio < 1000 {
-                        if let Some(msg) = Engine::run_inline(&doc, *key) {
-                            did |= self.accept(msg);
+                if let Some(doc) = &doc {
+                    for (key, prio) in &jobs {
+                        if *prio < 1000 {
+                            if let Some(msg) = Engine::run_inline(doc, *key) {
+                                did |= self.accept(msg);
+                            }
                         }
                     }
                 }
@@ -790,31 +510,38 @@ impl Viewer {
                     continue;
                 }
             } else {
-                self.engine.set_wanted(&doc, &wanted);
+                // Only the tab on screen asks for work. A split view passes the jobs of both of
+                // its panes to `set_wanted_multi` instead.
+                match &doc {
+                    Some(doc) => self.engine.set_wanted(doc, &jobs),
+                    None => self.engine.set_wanted_multi(&[]),
+                }
             }
             break;
         }
-        self.evict();
+        let shown = [self.tab().id];
+        self.tabs.enforce_budgets(&shown);
+        self.tabs.active_mut().signature()
+    }
 
-        let mut hsh = DefaultHasher::new();
-        self.layout.scale_q.hash(&mut hsh);
-        (self.layout.w, self.layout.h).hash(&mut hsh);
-        self.vis.hash(&mut hsh);
-        self.current.hash(&mut hsh);
-        for st in &self.show {
-            (st.page, st.tx, st.ty).hash(&mut hsh);
+    fn window_title(&self) -> String {
+        match &self.tab().doc {
+            Some(doc) => format!("{} \u{2014} {APP_TITLE}", doc.name),
+            None => APP_TITLE.to_string(),
         }
-        for o in &self.old {
-            o.id.hash(&mut hsh);
+    }
+
+    /// Scrolls the tab strip just enough to show the active tab.
+    fn reveal_active_tab(&self, tx: &mut Tx) {
+        let (tab_w, strip_w) = tab_metrics(self.tabbar_w, self.tabs.len());
+        let x0 = self.tabs.active_index() as f32 * (tab_w + TAB_GAP);
+        let x1 = x0 + tab_w;
+        let offset = get(&self.bridge.tabs_x);
+        if x0 < offset {
+            tx.scroll_to_x("tabstrip", x0);
+        } else if x1 > offset + strip_w {
+            tx.scroll_to_x("tabstrip", x1 - strip_w);
         }
-        for i in self.vis.0..self.vis.1 {
-            self.previews.get(i).map(|p| p.is_some()).hash(&mut hsh);
-        }
-        self.previews.iter().filter(|p| p.is_some()).count().hash(&mut hsh);
-        let sig = hsh.finish();
-        let changed = sig != self.sig;
-        self.sig = sig;
-        changed
     }
 
     /// Updates compact `LiveText` telemetry without triggering full view rebuilds!
@@ -844,13 +571,14 @@ impl Viewer {
             format!("{:.0} fps  \u{00B7}  {:.1} ms", self.hud.fps.max(1.0), self.hud.frame_ms)
         };
 
-        let cache = self.doc.as_ref().map(|d| d.pdf.image_cache.bytes()).unwrap_or(0);
+        // Tiles and decoded images of every open tab.
+        let cache = self.tabs.tile_bytes() + self.tabs.image_cache_bytes();
         let detail = if self.sync {
             format!(
                 "tile {:.1} ms (max {:.1})  \u{00B7}  cache {} MB  \u{00B7}  RAM {:.0} MB  \u{00B7}  Ctrl+Rotella zoom  \u{00B7}  Trascina PDF",
                 self.hud.tile_ms,
                 self.hud.tile_max_ms,
-                (self.tile_bytes + cache) >> 20,
+                cache >> 20,
                 ws,
             )
         } else {
@@ -858,7 +586,7 @@ impl Viewer {
                 "tile {:.1} ms  \u{00B7}  UI {:.1} ms  \u{00B7}  cache {} MB  \u{00B7}  RAM {:.0} MB  \u{00B7}  {} thread  \u{00B7}  Ctrl+Rotella zoom",
                 self.hud.tile_ms,
                 self.hud.ui_ms,
-                (self.tile_bytes + cache) >> 20,
+                cache >> 20,
                 ws,
                 self.engine.threads,
             )
@@ -872,8 +600,8 @@ impl Viewer {
             if self.trace {
                 eprintln!(
                     "[pdf-viewer {t:8.3}] p{} z{:.0}% | {} | {} (annullati {})",
-                    self.current + 1,
-                    self.zoom * 100.0,
+                    self.tab().current + 1,
+                    self.tab().zoom * 100.0,
                     self.hud.pill_text,
                     detail,
                     self.engine.cancelled()
@@ -925,11 +653,8 @@ fn poll_inner(s: &mut Viewer, t: f64, tx: &mut Tx) -> bool {
 
     let dpr = get(&s.bridge.dpr);
     if dpr > 0.1 && (dpr - s.dpr).abs() > 1e-3 {
-        let at = s.locate(s.sx, s.sy);
         s.dpr = dpr;
-        s.relayout();
-        let (x, y) = s.place(at);
-        s.scroll_to(x, y, false);
+        s.tabs.mark_refit();
         changed = true;
     }
 
@@ -951,55 +676,76 @@ fn poll_inner(s: &mut Viewer, t: f64, tx: &mut Tx) -> bool {
         }
     }
 
-    if let Some(title) = s.title.take() {
+    let title = s.window_title();
+    if title != s.title {
+        s.title = title.clone();
         tx.set_title(title);
     }
-    if s.refit {
-        s.apply_refit();
+    if std::mem::take(&mut s.relaid) {
+        changed = true;
+    }
+    if std::mem::take(&mut s.reveal_tab) {
+        s.reveal_active_tab(tx);
         changed = true;
     }
 
-    if let Some((x, y, smooth)) = s.pending.take() {
+    // From here on everything concerns the tab on screen.
+    let pane = s.pane();
+    let (lx, ly) = (get(&s.bridge.sx), get(&s.bridge.sy));
+    let tab = s.tabs.active_mut();
+    if tab.refit {
+        tab.apply_refit(&pane);
+        changed = true;
+    }
+
+    if let Some((x, y, smooth)) = tab.pending.take() {
         if smooth {
             tx.scroll_to("viewport", x, y);
         } else {
             tx.scroll_to_instant("viewport", x, y);
-            s.expect = Some((x, y, 4));
+            tab.expect = Some((x, y, 4));
         }
-        s.dirty = true;
+        tab.dirty = true;
         changed = true;
     } else {
-        let (lx, ly) = (get(&s.bridge.sx), get(&s.bridge.sy));
-        match s.expect {
+        match tab.expect {
             Some((x, y, n)) => {
                 if (lx - x).abs() < 1.0 && (ly - y).abs() < 1.0 {
-                    s.expect = None;
+                    tab.expect = None;
                 } else if n == 0 {
-                    s.expect = None;
-                    s.sx = lx;
-                    s.sy = ly;
-                    s.dirty = true;
+                    tab.expect = None;
+                    tab.sx = lx;
+                    tab.sy = ly;
+                    tab.dirty = true;
                 } else {
-                    s.expect = Some((x, y, n - 1));
+                    tab.expect = Some((x, y, n - 1));
                     tx.scroll_to_instant("viewport", x, y);
                     tx.request_poll();
                 }
             }
             None => {
-                if lx != s.sx || ly != s.sy {
-                    s.sx = lx;
-                    s.sy = ly;
-                    s.dirty = true;
+                if lx != tab.sx || ly != tab.sy {
+                    tab.sx = lx;
+                    tab.sy = ly;
+                    tab.dirty = true;
                 }
             }
         }
     }
 
-    if let Some(y) = s.thumb_follow.take() {
+    if let Some(y) = tab.thumb_follow.take() {
         tx.scroll_to("thumbs", 0.0, y);
     }
-    if s.dirty {
-        s.dirty = false;
+    // The thumbnail rail only holds the cards around its scroll offset: once it has travelled
+    // (by hand, following the page, or to where the tab coming back had left it) build the
+    // cards of where it is now and ask for their previews.
+    if pane.sidebar && tab.doc.is_some() && (pane.thumbs_y - s.rail_seen).abs() > 96.0 {
+        s.rail_seen = pane.thumbs_y;
+        tab.dirty = true;
+        changed = true;
+    }
+    if tab.dirty {
+        tab.dirty = false;
         changed |= s.refresh();
     }
     s.update_hud(t, s.sync);
@@ -1007,21 +753,46 @@ fn poll_inner(s: &mut Viewer, t: f64, tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut Viewer, e: &KeyEvent, tx: &mut Tx) -> bool {
-    let n = s.doc.as_ref().map(|d| d.page_count()).unwrap_or(0);
+    let ctrl = e.mods.cmd || e.mods.ctrl;
+    // Tabs first: with Ctrl held, Tab and the page keys move between documents.
+    match &e.key {
+        Key::Command('t') => {
+            s.new_tab();
+            return true;
+        }
+        Key::Command('w') => {
+            // With nothing left to close the key goes back to the window (which closes).
+            if s.tabs.len() == 1 && s.tab().is_empty() {
+                return false;
+            }
+            s.close_tab(s.tabs.active_index());
+            return true;
+        }
+        Key::Tab if ctrl => {
+            s.cycle_tab(if e.mods.shift { -1 } else { 1 });
+            return true;
+        }
+        Key::PageDown if ctrl => {
+            s.cycle_tab(1);
+            return true;
+        }
+        Key::PageUp if ctrl => {
+            s.cycle_tab(-1);
+            return true;
+        }
+        Key::Command(c @ '1'..='9') => {
+            s.switch_tab(*c as usize - '1' as usize);
+            return true;
+        }
+        _ => {}
+    }
+    let n = s.tab().page_count();
     match &e.key {
         Key::Command('o') => s.open_dialog(),
         Key::Command('+') | Key::Command('=') => s.zoom_step(1),
         Key::Command('-') => s.zoom_step(-1),
-        Key::Command('0') => {
-            s.fit = Fit::None;
-            s.zoom_to(1.0, None);
-        }
-        Key::Command('1') => s.set_fit(Fit::Page),
-        Key::Command('2') => s.set_fit(Fit::Width),
-        Key::Command('b') => {
-            s.sidebar = !s.sidebar;
-            s.dirty = true;
-        }
+        Key::Command('0') => s.zoom_actual(),
+        Key::Command('b') => s.toggle_sidebar(),
         Key::Command('g') => tx.focus("page-field", true),
         Key::Text(t) if !e.mods.cmd && !e.mods.alt => match t.as_str() {
             "+" | "=" => s.zoom_step(1),
@@ -1038,8 +809,8 @@ fn on_key(s: &mut Viewer, e: &KeyEvent, tx: &mut Tx) -> bool {
             "4" => s.open_bench(3),
             _ => return false,
         },
-        Key::Left => s.goto_page(s.current.saturating_sub(1)),
-        Key::Right => s.goto_page((s.current + 1).min(n.saturating_sub(1))),
+        Key::Left => s.step_page(-1),
+        Key::Right => s.step_page(1),
         Key::Up => s.scroll_by(-90.0),
         Key::Down => s.scroll_by(90.0),
         Key::PageUp => s.scroll_by(-0.9 * s.vh),
@@ -1095,8 +866,137 @@ fn seg_btn(p: &Palette, key: &str, label: &str, active: bool, f: impl Fn(&mut Vi
         )
 }
 
+/// One tab of the strip: document mark, file name, close button.
+fn tab_chip(p: &Palette, t: &DocTab, active: bool, w: f32) -> El {
+    let id = t.id;
+    let title = t.title();
+    let failed = t.error.is_some() && t.doc.is_none();
+    let mark_color = if failed {
+        p.danger
+    } else if active && t.doc.is_some() {
+        p.accent
+    } else {
+        p.ink_subtle
+    };
+    // A small sheet for a PDF, a ring for the empty start slot.
+    let mark = if t.path.is_some() {
+        el().size(9.0, 11.0).radius(2.0).border(1.25, mark_color)
+    } else {
+        el().size(8.0, 8.0).radius(4.0).border(1.25, mark_color)
+    };
+
+    let label = text(title.clone())
+        .key(format!("tab-title-{id}"))
+        .font(font_ui(12.0, if active { 550.0 } else { 450.0 }))
+        .color(if active { p.ink } else { p.ink_dim })
+        // File names tend to differ at the end: keep both ends when the tab is narrow.
+        .truncate_middle()
+        .grow(1.0);
+
+    let close = el()
+        .key(format!("tab-close-{id}"))
+        .role("button")
+        .label(format!("Chiudi {title}"))
+        .size(18.0, 18.0)
+        .radius(4.0)
+        .center()
+        .cursor(Cursor::Pointer)
+        .hover_fill(p.surface_hover)
+        .on_press_tx(move |s: &mut Viewer, _| s.close_tab_id(id))
+        .child(
+            text("\u{00D7}")
+                .font(font_ui(13.0, 500.0))
+                .color(if active { p.ink_dim } else { p.ink_subtle }),
+        );
+
+    let mut chip = row()
+        .key(format!("tab-{id}"))
+        .role("button")
+        .label(title)
+        .w(w)
+        .h(TAB_H)
+        .pl(10.0)
+        .pr(6.0)
+        .gap(7.0)
+        .items_center()
+        .corners([7.0, 7.0, 0.0, 0.0])
+        .cursor(Cursor::Pointer)
+        .fill(if active { p.chrome } else { Color::TRANSPARENT })
+        .hover_fill(if active { p.chrome } else { p.surface })
+        .on_press_tx(move |s: &mut Viewer, _| s.switch_tab_id(id))
+        .on_middle_press(move |s: &mut Viewer, _| s.close_tab_id(id))
+        .child(mark)
+        .child(label)
+        .child(close);
+    if let Some(path) = &t.path {
+        chip = chip.help(path.clone());
+    }
+    if active {
+        // Accent highlight along the top edge of the active tab.
+        chip = chip.child(el().absolute(8.0, 0.0).size((w - 16.0).max(0.0), 2.0).radius(1.0).fill(p.accent));
+    }
+    chip
+}
+
+/// The tab strip: one chip per open document, then the "+" that opens an empty tab.
+fn tab_bar(s: &Viewer, p: &Palette) -> El {
+    let (tab_w, strip_w) = tab_metrics(s.tabbar_w, s.tabs.len());
+    let active = s.tabs.active_index();
+    let mut chips = row().key("tabstrip-row").h_full().gap(TAB_GAP).items_end();
+    for (i, t) in s.tabs.iter().enumerate() {
+        chips = chips.child(tab_chip(p, t, i == active, tab_w));
+    }
+
+    let bridge = s.bridge.clone();
+    let strip = el()
+        .key("tabstrip")
+        .w(strip_w)
+        .h_full()
+        .instant_changes()
+        .scroll_x()
+        .on_scroll_offset(move |pos: ScrollPos| put(&bridge.tabs_x, pos.offset[0]))
+        .child(chips);
+
+    let new_tab = el()
+        .key("tab-new")
+        .role("button")
+        .label("Nuova scheda")
+        .help("Nuova scheda (Ctrl+T)")
+        .size(NEW_TAB_W, 24.0)
+        .mb(3.0)
+        .radius(6.0)
+        .center()
+        .cursor(Cursor::Pointer)
+        .hover_fill(p.surface_hover)
+        .on_press_tx(|s: &mut Viewer, _| s.new_tab())
+        .child(text("+").font(font_ui(15.0, 450.0)).color(p.ink_dim));
+
+    row()
+        .key("tabbar")
+        .w_full()
+        .h(TABBAR_H)
+        .px(TABBAR_PAD)
+        .gap(TAB_GAP)
+        .items_end()
+        .fill(p.rail)
+        .clip_soft(0.0)
+        // Tabs and the "+" land where layout puts them: nothing slides over a neighbour.
+        .instant_changes()
+        .on_layout_tx(|s: &mut Viewer, r: [f32; 4], tx: &mut Tx| {
+            if (r[2] - s.tabbar_w).abs() > 0.5 {
+                s.tabbar_w = r[2];
+                s.relaid = true;
+                s.reveal_tab = true;
+                tx.request_poll();
+            }
+        })
+        .child(strip)
+        .child(new_tab)
+}
+
 fn toolbar(s: &Viewer, p: &Palette) -> El {
-    let n = s.doc.as_ref().map(|d| d.page_count()).unwrap_or(0);
+    let t = s.tab();
+    let n = t.page_count();
 
     // Left zone: sidebar toggle + Open button + segmented benchmark strip
     let sidebar_toggle = el()
@@ -1109,10 +1009,7 @@ fn toolbar(s: &Viewer, p: &Palette) -> El {
         .cursor(Cursor::Pointer)
         .fill(if s.sidebar { p.surface_active } else { Color::TRANSPARENT })
         .hover_fill(p.surface_hover)
-        .on_press_tx(|s: &mut Viewer, _| {
-            s.sidebar = !s.sidebar;
-            s.dirty = true;
-        })
+        .on_press_tx(|s: &mut Viewer, _| s.toggle_sidebar())
         .child(
             text("\u{2630}")
                 .font(font_ui(13.0, 500.0))
@@ -1148,7 +1045,7 @@ fn toolbar(s: &Viewer, p: &Palette) -> El {
             .border(1.0, p.hairline);
         for (i, path) in s.bench.iter().enumerate() {
             let label = BENCH_LABELS.get(i).copied().unwrap_or("PDF");
-            let active = s.doc.as_ref().map(|d| &d.path == path).unwrap_or(false);
+            let active = t.doc.as_ref().map(|d| &d.path == path).unwrap_or(false);
             doc_strip = doc_strip.child(seg_btn(p, &format!("bench-{i}"), label, active, move |s, _| {
                 s.open_bench(i);
             }));
@@ -1157,29 +1054,25 @@ fn toolbar(s: &Viewer, p: &Palette) -> El {
     }
 
     // Center unified island: Page navigation | Zoom | Fit presets
-    let prev_btn = icon_btn(p, "prev", "\u{2039}", false, |s, _| {
-        s.goto_page(s.current.saturating_sub(1));
-    });
-    let next_btn = icon_btn(p, "next", "\u{203A}", false, |s, _| {
-        let n = s.doc.as_ref().map(|d| d.page_count()).unwrap_or(1);
-        s.goto_page((s.current + 1).min(n.saturating_sub(1)));
-    });
+    let prev_btn = icon_btn(p, "prev", "\u{2039}", false, |s, _| s.step_page(-1));
+    let next_btn = icon_btn(p, "next", "\u{203A}", false, |s, _| s.step_page(1));
 
-    let page_field = text_input(&s.page_edit, font_num(12.0, 500.0))
+    let page_field = text_input(&t.page_edit, font_num(12.0, 500.0))
         .key("page-field")
         .label("Vai alla pagina")
         .single_line()
         .w(34.0)
         .color(p.ink)
-        .on_edit(|s: &mut Viewer| &mut s.page_edit)
+        .on_edit(|s: &mut Viewer| &mut s.tabs.active_mut().page_edit)
         .on_submit(|s: &mut Viewer, tx: &mut Tx| {
-            let n = s.doc.as_ref().map(|d| d.page_count()).unwrap_or(0);
-            if let Ok(v) = s.page_edit.text.trim().parse::<usize>() {
+            let n = s.tab().page_count();
+            if let Ok(v) = s.tab().page_edit.text.trim().parse::<usize>() {
                 if n > 0 {
                     s.goto_page(v.clamp(1, n) - 1);
                 }
             }
-            s.page_edit = TextEdit::new((s.current + 1).to_string());
+            let t = s.tabs.active_mut();
+            t.page_edit = TextEdit::new((t.current + 1).to_string());
             tx.blur();
         });
     let page_box = el()
@@ -1200,7 +1093,7 @@ fn toolbar(s: &Viewer, p: &Palette) -> El {
 
     let zoom_out = icon_btn(p, "zoom-out", "\u{2212}", false, |s, _| s.zoom_step(-1));
     let zoom_readout = el().w(46.0).center().child(
-        text(format!("{:.0}%", s.zoom * 100.0))
+        text(format!("{:.0}%", t.zoom * 100.0))
             .key("zoom-label")
             .font(font_num(12.0, 550.0))
             .color(p.ink)
@@ -1208,18 +1101,9 @@ fn toolbar(s: &Viewer, p: &Palette) -> El {
     );
     let zoom_in = icon_btn(p, "zoom-in", "+", false, |s, _| s.zoom_step(1));
 
-    let fit_page = seg_btn(p, "fit-page", "Fit", s.fit == Fit::Page, |s, _| s.set_fit(Fit::Page));
-    let fit_width = seg_btn(p, "fit-width", "Width", s.fit == Fit::Width, |s, _| s.set_fit(Fit::Width));
-    let zoom_100 = seg_btn(
-        p,
-        "zoom-100",
-        "100%",
-        s.fit == Fit::None && (s.zoom - 1.0).abs() < 0.02,
-        |s, _| {
-            s.fit = Fit::None;
-            s.zoom_to(1.0, None);
-        },
-    );
+    let fit_page = seg_btn(p, "fit-page", "Fit", t.fit == Fit::Page, |s, _| s.set_fit(Fit::Page));
+    let fit_width = seg_btn(p, "fit-width", "Width", t.fit == Fit::Width, |s, _| s.set_fit(Fit::Width));
+    let zoom_100 = seg_btn(p, "zoom-100", "100%", t.fit == Fit::None && (t.zoom - 1.0).abs() < 0.02, |s, _| s.zoom_actual());
 
     let divider = || el().w(1.0).h(16.0).fill(p.hairline);
 
@@ -1283,15 +1167,16 @@ fn toolbar(s: &Viewer, p: &Palette) -> El {
 }
 
 fn status_bar(s: &Viewer, p: &Palette) -> El {
-    let left = match (&s.doc, &s.loading, &s.error) {
+    let t = s.tab();
+    let left = match (&t.doc, &t.loading, &t.error) {
         (_, _, Some(e)) => format!("Errore: {e}"),
         (_, Some(name), _) => format!("Apertura di {name}\u{2026}"),
         (Some(d), _, _) => {
-            let (pw, ph) = d.sizes.get(s.current).copied().unwrap_or((595.0, 842.0));
+            let (pw, ph) = d.sizes.get(t.current).copied().unwrap_or((595.0, 842.0));
             format!(
                 "{}   \u{00B7}   Pagina {} di {}   \u{00B7}   {:.0} \u{00D7} {:.0} pt   \u{00B7}   PDF {}   \u{00B7}   {:.1} ms",
                 d.name,
-                s.current + 1,
+                t.current + 1,
                 d.page_count(),
                 pw,
                 ph,
@@ -1323,20 +1208,21 @@ fn status_bar(s: &Viewer, p: &Palette) -> El {
 }
 
 fn sidebar(s: &Viewer, p: &Palette) -> El {
+    let t = s.tab();
     let bridge = s.bridge.clone();
     let waker = s.waker.clone();
     let ty = get(&s.bridge.thumbs_y);
     let th = get(&s.bridge.thumbs_h).max(s.vh);
     let mut items: Vec<El> = Vec::new();
-    let a = s.thumbs.partition_point(|tb| tb.y + tb.card_h < ty - 500.0);
+    let a = t.thumbs.partition_point(|tb| tb.y + tb.card_h < ty - 500.0);
     let mut i = a;
     let card_x = (SIDEBAR_W - 12.0 - THUMB_CARD_W) * 0.5;
     let img_x = (THUMB_CARD_W - THUMB_W) * 0.5;
 
-    while i < s.thumbs.len() && s.thumbs[i].y < ty + th + 800.0 {
-        let tb = s.thumbs[i];
-        let selected = i == s.current;
-        let preview = s.previews.get(i).and_then(|o| o.as_ref());
+    while i < t.thumbs.len() && t.thumbs[i].y < ty + th + 800.0 {
+        let tb = t.thumbs[i];
+        let selected = i == t.current;
+        let preview = t.previews.get(i).and_then(|o| o.as_ref());
 
         let mut img = el()
             .key(format!("thumb-img-{i}"))
@@ -1380,7 +1266,7 @@ fn sidebar(s: &Viewer, p: &Palette) -> El {
 
     let content = el()
         .key("thumbs-content")
-        .size(SIDEBAR_W - 12.0, s.thumbs_h.max(1.0))
+        .size(SIDEBAR_W - 12.0, t.thumbs_h.max(1.0))
         .children(items);
 
     let scroll_list = col()
@@ -1414,12 +1300,13 @@ fn sidebar(s: &Viewer, p: &Palette) -> El {
 }
 
 fn viewport(s: &Viewer, p: &Palette) -> El {
+    let t = s.tab();
     let bridge = s.bridge.clone();
     let waker = s.waker.clone();
-    let dpr = s.dpr.max(0.25);
+    let dpr = t.layout.dpr.max(0.25);
 
-    let can_pan = s.layout.w as f32 / dpr > s.vw + 1.0 || s.layout.h as f32 / dpr > s.vh + 1.0;
-    let vp_cursor = if s.dragging {
+    let can_pan = t.layout.w as f32 / dpr > s.vw + 1.0 || t.layout.h as f32 / dpr > s.vh + 1.0;
+    let vp_cursor = if t.dragging {
         Cursor::Grabbing
     } else if can_pan {
         Cursor::Grab
@@ -1463,47 +1350,51 @@ fn viewport(s: &Viewer, p: &Palette) -> El {
             } else {
                 1.12f32.powf(e.dy.signum())
             };
-            s.fit = Fit::None;
-            s.zoom_to(s.zoom * f, Some((e.x, e.y)));
+            let pane = s.pane();
+            let t = s.tabs.active_mut();
+            t.fit = Fit::None;
+            t.zoom_to(&pane, t.zoom * f, Some((e.x, e.y)));
             true
         })
         .on_drag(|s: &mut Viewer, drag: &mut Drag, tx: &mut Tx| {
+            let pane = s.pane();
+            let t = s.tabs.active_mut();
             match drag.phase {
                 Phase::Down => {
                     if drag.clicks == 2 {
-                        if s.fit != Fit::None || s.zoom < 1.4 {
-                            s.fit = Fit::None;
-                            s.zoom_to((s.zoom * 1.75).clamp(1.25, 3.0), Some((drag.x, drag.y)));
+                        if t.fit != Fit::None || t.zoom < 1.4 {
+                            t.fit = Fit::None;
+                            t.zoom_to(&pane, (t.zoom * 1.75).clamp(1.25, 3.0), Some((drag.x, drag.y)));
                         } else {
-                            s.set_fit(Fit::Width);
+                            t.set_fit(&pane, Fit::Width);
                         }
                         return;
                     }
-                    s.dragging = true;
-                    s.drag_start_scroll = (s.sx, s.sy);
+                    t.dragging = true;
+                    t.drag_start_scroll = (t.sx, t.sy);
                 }
                 Phase::Move => {
-                    if s.dragging {
-                        let (mx, my) = s.max_scroll();
-                        let nx = (s.drag_start_scroll.0 - drag.dx).clamp(0.0, mx);
-                        let ny = (s.drag_start_scroll.1 - drag.dy).clamp(0.0, my);
-                        s.sx = nx;
-                        s.sy = ny;
-                        s.expect = None;
-                        s.glide_y = None;
-                        s.dirty = true;
+                    if t.dragging {
+                        let (mx, my) = t.max_scroll(&pane);
+                        let nx = (t.drag_start_scroll.0 - drag.dx).clamp(0.0, mx);
+                        let ny = (t.drag_start_scroll.1 - drag.dy).clamp(0.0, my);
+                        t.sx = nx;
+                        t.sy = ny;
+                        t.expect = None;
+                        t.glide_y = None;
+                        t.dirty = true;
                         tx.scroll_to_instant("viewport", nx, ny);
                         tx.request_poll();
                     }
                 }
                 Phase::Up => {
-                    s.dragging = false;
+                    t.dragging = false;
                 }
             }
         });
 
-    if s.doc.is_none() {
-        let (msg, col_c) = match (&s.loading, &s.error) {
+    if t.doc.is_none() {
+        let (msg, col_c) = match (&t.loading, &t.error) {
             (_, Some(e)) => (format!("Impossibile aprire il documento: {e}"), p.danger),
             (Some(name), _) => (format!("Apertura di {name}\u{2026}"), p.ink_dim),
             _ => ("Apri un PDF con \u{201C}Apri\u{201D} (Ctrl+O) o trascina un file nella finestra".to_string(), p.ink_dim),
@@ -1516,14 +1407,14 @@ fn viewport(s: &Viewer, p: &Palette) -> El {
         );
     }
 
-    let s_px = s.layout.scale_q as f32 / 1000.0;
-    let t = TILE as f32;
-    let mut items: Vec<El> = Vec::with_capacity(s.show.len() + s.old.len() + 2 * (s.vis.1 - s.vis.0) + 1);
+    let s_px = t.layout.scale_q as f32 / 1000.0;
+    let tile = TILE as f32;
+    let mut items: Vec<El> = Vec::with_capacity(t.show.len() + t.old.len() + 2 * (t.vis.1 - t.vis.0) + 1);
 
-    for i in s.vis.0..s.vis.1 {
-        let Some(b) = s.layout.pages.get(i) else { continue };
+    for i in t.vis.0..t.vis.1 {
+        let Some(b) = t.layout.pages.get(i) else { continue };
         let (x, y, w, h) = (b.x as f32 / dpr, b.y as f32 / dpr, b.w as f32 / dpr, b.h as f32 / dpr);
-        let preview = s.previews.get(i).and_then(|o| o.as_ref());
+        let preview = t.previews.get(i).and_then(|o| o.as_ref());
         // Transparent background once preview is loaded so dark covers never show a white subpixel halo.
         let mut page = el()
             .key(format!("page-{i}"))
@@ -1539,8 +1430,8 @@ fn viewport(s: &Viewer, p: &Palette) -> El {
         items.push(page);
     }
 
-    for o in &s.old {
-        let Some(b) = s.layout.pages.get(o.page) else { continue };
+    for o in &t.old {
+        let Some(b) = t.layout.pages.get(o.page) else { continue };
         let x = (b.x as f32 + o.rect[0] * s_px) / dpr;
         let y = (b.y as f32 + o.rect[1] * s_px) / dpr;
         items.push(
@@ -1551,12 +1442,12 @@ fn viewport(s: &Viewer, p: &Palette) -> El {
         );
     }
 
-    for st in &s.show {
-        let Some(b) = s.layout.pages.get(st.page as usize) else { continue };
-        let x = (b.x as f32 + st.tx as f32 * t) / dpr;
-        let y = (b.y as f32 + st.ty as f32 * t) / dpr;
+    for st in &t.show {
+        let Some(b) = t.layout.pages.get(st.page as usize) else { continue };
+        let x = (b.x as f32 + st.tx as f32 * tile) / dpr;
+        let y = (b.y as f32 + st.ty as f32 * tile) / dpr;
         items.push(
-            el().key(format!("tile-{}-{}-{}-{}", st.page, s.layout.scale_q, st.tx, st.ty))
+            el().key(format!("tile-{}-{}-{}-{}", st.page, t.layout.scale_q, st.tx, st.ty))
                 .absolute(x, y)
                 .size(st.w as f32 / dpr, st.h as f32 / dpr)
                 .pixels(&st.pixels)
@@ -1566,7 +1457,7 @@ fn viewport(s: &Viewer, p: &Palette) -> El {
 
     vp = vp.child(
         el().key("content")
-            .size(s.layout.w as f32 / dpr, s.layout.h as f32 / dpr)
+            .size(t.layout.w as f32 / dpr, t.layout.h as f32 / dpr)
             .children(items),
     );
     vp
@@ -1586,7 +1477,7 @@ fn view_inner(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
     let p = palette();
 
     let mut body = row().key("body").w_full().grow(1.0).min_h(0.0).clip_soft(0.0);
-    if s.sidebar && s.doc.is_some() {
+    if s.sidebar && s.tab().doc.is_some() {
         body = body
             .child(sidebar(s, &p))
             .child(el().w(1.0).h_full().fill(p.hairline));
@@ -1600,15 +1491,15 @@ fn view_inner(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
         .fill(p.stage)
         .clip_soft(0.0)
         .on_drop_files(|s: &mut Viewer, paths: &[PathBuf], _| {
-            if let Some(path) = paths
+            // Every dropped PDF gets a tab of its own; the first one is shown.
+            let pdfs: Vec<String> = paths
                 .iter()
-                .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")))
-            {
-                if let Some(str_path) = path.to_str() {
-                    s.open_path(str_path);
-                }
-            }
+                .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")))
+                .filter_map(|p| p.to_str().map(str::to_string))
+                .collect();
+            s.open_paths(&pdfs);
         })
+        .child(tab_bar(s, &p))
         .child(toolbar(s, &p))
         .child(el().w_full().h(1.0).fill(p.hairline))
         .child(body)
@@ -1620,33 +1511,47 @@ fn view_inner(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
 // Headless scenes & entry point
 // ============================================================================
 
+// The single-document scenes load their PDF in the tab that is already there.
 fn scene_iron(s: &mut Viewer) {
-    s.open_bench(0);
+    s.open_bench_here(0);
     s.goto_page(2);
 }
 fn scene_domino(s: &mut Viewer) {
-    s.open_bench(1);
+    s.open_bench_here(1);
     s.set_fit(Fit::Page);
     s.goto_page(0);
 }
 fn scene_catalogo(s: &mut Viewer) {
-    s.open_bench(1);
+    s.open_bench_here(1);
     s.goto_page(4);
 }
 fn scene_tecniche(s: &mut Viewer) {
-    s.open_bench(2);
+    s.open_bench_here(2);
     s.goto_page(1);
 }
 fn scene_onda(s: &mut Viewer) {
-    s.open_bench(3);
+    s.open_bench_here(3);
     s.goto_page(1);
 }
 fn scene_zoom(s: &mut Viewer) {
-    s.open_bench(2);
-    s.fit = Fit::None;
-    s.zoom = 2.0;
-    s.relayout();
+    s.open_bench_here(2);
+    let pane = s.pane();
+    let t = s.tabs.active_mut();
+    t.fit = Fit::None;
+    t.zoom = 2.0;
+    t.relayout(&pane);
     s.goto_page(1);
+}
+/// Every benchmark PDF in a tab of its own; the second one is left on page 5, visited away
+/// from and come back to.
+fn scene_tabs(s: &mut Viewer) {
+    for i in 0..s.bench.len() {
+        s.open_bench(i);
+    }
+    s.switch_tab(1);
+    s.goto_page(4);
+    s.switch_tab(0);
+    s.switch_tab(1);
 }
 
 pub fn run() {
@@ -1661,11 +1566,12 @@ pub fn run() {
             ("tecniche", scene_tecniche),
             ("onda", scene_onda),
             ("zoom", scene_zoom),
+            ("tabs", scene_tabs),
         ],
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
-        ..AppSpec::new("PDF Viewer", (1440.0, 900.0), init, view)
+        ..AppSpec::new(APP_TITLE, (1440.0, 900.0), init, view)
     };
 
     let mut app = App::new(spec);
