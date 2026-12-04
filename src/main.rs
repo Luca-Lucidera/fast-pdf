@@ -3,6 +3,7 @@
 mod app_state;
 mod cli;
 mod engine;
+mod gfx;
 mod pdf;
 mod png;
 mod sign;

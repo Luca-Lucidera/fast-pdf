@@ -13,9 +13,21 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use rune::{Pixels, TextEdit};
-
 use crate::engine::{DocState, JobKey, TILE};
+use crate::gfx::GpuImage;
+
+/// Plain state of the toolbar's "go to page" field for one tab.
+#[derive(Clone, Debug, Default)]
+pub struct PageEdit {
+    pub text: String,
+    pub focused: bool,
+}
+
+impl PageEdit {
+    pub fn new(text: impl Into<String>) -> PageEdit {
+        PageEdit { text: text.into(), focused: false }
+    }
+}
 
 pub const MARGIN: f32 = 24.0;
 pub const GAP: f32 = 16.0;
@@ -72,7 +84,7 @@ impl Default for Layout {
 }
 
 pub struct TileEntry {
-    pub pixels: Pixels,
+    pub pixels: GpuImage,
     pub w: u32,
     pub h: u32,
     pub used: u64,
@@ -84,7 +96,7 @@ pub struct ShowTile {
     pub ty: u32,
     pub w: u32,
     pub h: u32,
-    pub pixels: Pixels,
+    pub pixels: GpuImage,
 }
 
 /// A tile of the previous zoom level, kept on screen (scaled) until the new tiles arrive.
@@ -92,7 +104,7 @@ pub struct OldTile {
     pub page: usize,
     /// Rectangle in page points.
     pub rect: [f32; 4],
-    pub pixels: Pixels,
+    pub pixels: GpuImage,
     pub id: u64,
 }
 
@@ -124,7 +136,7 @@ pub struct Discarded {
     _tiles: HashMap<JobKey, TileEntry>,
     _show: Vec<ShowTile>,
     _old: Vec<OldTile>,
-    _previews: Vec<Option<Pixels>>,
+    _previews: Vec<Option<GpuImage>>,
     _doc: Option<Arc<DocState>>,
 }
 
@@ -176,7 +188,7 @@ pub struct DocTab {
     pub tiles: HashMap<JobKey, TileEntry>,
     pub tile_bytes: usize,
     pub tick: u64,
-    pub previews: Vec<Option<Pixels>>,
+    pub previews: Vec<Option<GpuImage>>,
     pub preview_bytes: usize,
     pub show: Vec<ShowTile>,
     pub old: Vec<OldTile>,
@@ -186,7 +198,7 @@ pub struct DocTab {
     pub thumb_vis: (usize, usize),
     pub missing_visible: usize,
     pub current: usize,
-    pub page_edit: TextEdit,
+    pub page_edit: PageEdit,
     pub thumbs: Vec<ThumbBox>,
     pub thumbs_h: f32,
     /// Scroll offset of the thumbnail rail when the tab was last shown.
@@ -197,6 +209,9 @@ pub struct DocTab {
     pub sig: u64,
     /// Value of the tab set's clock when this tab was last made active.
     pub last_active: u64,
+    /// When `Some(source_id)`, this tab is a lightweight companion view of another open tab
+    /// (used to compare two pages of the same PDF side-by-side without duplicating memory).
+    pub clone_of: Option<u64>,
 }
 
 impl DocTab {
@@ -232,7 +247,7 @@ impl DocTab {
             thumb_vis: (0, 0),
             missing_visible: 0,
             current: 0,
-            page_edit: TextEdit::new("1"),
+            page_edit: PageEdit::new("1"),
             thumbs: Vec::new(),
             thumbs_h: 0.0,
             thumbs_y: 0.0,
@@ -241,6 +256,7 @@ impl DocTab {
             refit: true,
             sig: 0,
             last_active: 0,
+            clone_of: None,
         }
     }
 
@@ -340,7 +356,7 @@ impl DocTab {
 
         self.doc = Some(doc);
         self.current = 0;
-        self.page_edit = TextEdit::new("1");
+        self.page_edit = PageEdit::new("1");
         self.fit = Fit::Width;
         self.zoom = self.fit_zoom(pane).unwrap_or(1.0);
         self.relayout(pane);
@@ -377,7 +393,7 @@ impl DocTab {
         self.dragging = false;
         if self.doc.is_some() {
             self.thumb_follow = Some(self.thumbs_y);
-            self.page_edit = TextEdit::new((self.current + 1).to_string());
+            self.page_edit = PageEdit::new((self.current + 1).to_string());
         }
         self.dirty = true;
     }
@@ -433,6 +449,9 @@ impl DocTab {
                     .collect();
             }
             self.old_until = pane.now + 2.0;
+            // Clear stale-scale tiles immediately so they are never painted at the new layout
+            // before `collect()` runs; `self.old` holds the scaled stand-ins in page-point coords.
+            self.show.clear();
         }
         self.layout = Layout { scale_q, dpr, pages, w: cw, h: (y - gap + margin).max(1) };
         self.dirty = true;
@@ -564,7 +583,17 @@ impl DocTab {
             return false;
         }
         self.tile_bytes += data.len();
-        self.tiles.insert(key, TileEntry { pixels: Pixels::from_rgba(w, h, data), w, h, used: self.tick });
+        self.tiles.insert(key, TileEntry { pixels: GpuImage::from_rgba(w, h, data), w, h, used: self.tick });
+        self.dirty = true;
+        true
+    }
+
+    pub fn accept_tile_image(&mut self, key: JobKey, w: u32, h: u32, pixels: GpuImage) -> bool {
+        if self.tiles.contains_key(&key) {
+            return false;
+        }
+        self.tile_bytes += (w as usize) * (h as usize) * 4;
+        self.tiles.insert(key, TileEntry { pixels, w, h, used: self.tick });
         self.dirty = true;
         true
     }
@@ -577,7 +606,19 @@ impl DocTab {
         if slot.is_none() {
             self.preview_bytes += data.len();
         }
-        *slot = Some(Pixels::from_rgba(w, h, data));
+        *slot = Some(GpuImage::from_rgba(w, h, data));
+        self.dirty = true;
+        true
+    }
+
+    pub fn accept_preview_image(&mut self, page: usize, w: u32, h: u32, pixels: GpuImage) -> bool {
+        let Some(slot) = self.previews.get_mut(page) else {
+            return false;
+        };
+        if slot.is_none() {
+            self.preview_bytes += (w as usize) * (h as usize) * 4;
+        }
+        *slot = Some(pixels);
         self.dirty = true;
         true
     }
@@ -728,7 +769,7 @@ impl DocTab {
         self.current = current;
         if cur_changed {
             if !self.page_edit.focused {
-                self.page_edit = TextEdit::new((current + 1).to_string());
+                self.page_edit = PageEdit::new((current + 1).to_string());
             }
             if let Some(tb) = self.thumbs.get(current).copied() {
                 let ty = pane.thumbs_y;
@@ -882,10 +923,101 @@ impl TabSet {
         true
     }
 
-    /// Index of the tab holding (or loading) the file at `path`.
+    /// Index of the primary tab holding (or loading) the file at `path`.
     pub fn find_path(&self, path: &str) -> Option<usize> {
         let key = path_key(path);
-        self.tabs.iter().position(|t| t.path_key.as_deref() == Some(key.as_str()))
+        self.tabs
+            .iter()
+            .position(|t| t.clone_of.is_none() && t.path_key.as_deref() == Some(key.as_str()))
+    }
+
+    /// Creates a lightweight companion view sharing the same `Arc<DocState>` as `source_id` so the
+    /// user can compare two pages of the same PDF side-by-side with independent scroll & zoom.
+    pub fn open_duplicate_view(&mut self, source_id: u64, pane: &Pane) -> Option<u64> {
+        let src = self.get(source_id)?;
+        let doc = src.doc.clone()?;
+        let path = src.path.clone();
+        let path_key = src.path_key.clone();
+        let generation = src.generation;
+        let previews = src.previews.clone();
+        let preview_bytes = src.preview_bytes;
+        let current = src.current;
+        let zoom = src.zoom;
+        let fit = src.fit;
+
+        let index = self.push_empty();
+        let tab = &mut self.tabs[index];
+        tab.path = path;
+        tab.path_key = path_key;
+        tab.generation = generation;
+        tab.clone_of = Some(source_id);
+        let _ = tab.install(doc, pane);
+        tab.previews = previews;
+        tab.preview_bytes = preview_bytes;
+        tab.fit = fit;
+        tab.zoom = zoom;
+        tab.goto_page(pane, current);
+        tab.refit = true;
+        tab.dirty = true;
+        Some(tab.id)
+    }
+
+    /// Moves a tab from `from` to `to` in the tab strip, keeping `active` pointing at the same tab.
+    pub fn move_tab(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return false;
+        }
+        let active_id = self.tabs[self.active].id;
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        if let Some(idx) = self.index_of(active_id) {
+            self.active = idx;
+        }
+        true
+    }
+
+    /// All tabs whose document carries `generation` (usually one, or two when comparing the same
+    /// PDF side-by-side).
+    pub fn deliver_tile(&mut self, generation: u64, key: JobKey, w: u32, h: u32, data: Vec<u8>) -> Vec<u64> {
+        let matching: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.shows_generation(generation))
+            .map(|(i, _)| i)
+            .collect();
+        if matching.is_empty() {
+            return Vec::new();
+        }
+        let pixels = GpuImage::from_rgba(w, h, data);
+        let mut accepted = Vec::new();
+        for idx in matching {
+            if self.tabs[idx].accept_tile_image(key, w, h, pixels.clone()) {
+                accepted.push(self.tabs[idx].id);
+            }
+        }
+        accepted
+    }
+
+    pub fn deliver_preview(&mut self, generation: u64, page: usize, w: u32, h: u32, data: Vec<u8>) -> Vec<u64> {
+        let matching: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.shows_generation(generation))
+            .map(|(i, _)| i)
+            .collect();
+        if matching.is_empty() {
+            return Vec::new();
+        }
+        let pixels = GpuImage::from_rgba(w, h, data);
+        let mut accepted = Vec::new();
+        for idx in matching {
+            if self.tabs[idx].accept_preview_image(page, w, h, pixels.clone()) {
+                accepted.push(self.tabs[idx].id);
+            }
+        }
+        accepted
     }
 
     /// The tab whose document carries `generation`: where the engine's tiles and previews go,

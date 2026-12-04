@@ -1,8 +1,6 @@
 //! Raw Win32 FFI (no external crates): process memory counters, native Open / Save File
 //! dialogs, local calendar date, the system CSPRNG (`BCryptGenRandom`), Monitor #1 (`DISPLAY1`)
-//! work-area query, and Windows SDK `dxcompiler.dll` discovery.
-
-use std::path::{Path, PathBuf};
+//! work-area query, and window capture for visual snapshots.
 
 #[cfg(windows)]
 mod win {
@@ -154,6 +152,149 @@ mod win {
             dw_data: isize,
         ) -> i32;
         fn GetMonitorInfoW(hmonitor: *mut c_void, lpmi: *mut MonitorInfoExW) -> i32;
+        fn EnumWindows(
+            lpfn: unsafe extern "system" fn(isize, isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn GetClientRect(hwnd: isize, rect: *mut Rect) -> i32;
+        fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
+        fn ClientToScreen(hwnd: isize, pt: *mut [i32; 2]) -> i32;
+        fn GetDC(hwnd: isize) -> isize;
+        fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
+        fn PrintWindow(hwnd: isize, hdc: isize, flags: u32) -> i32;
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct BitmapInfoHeader {
+        biSize: u32,
+        biWidth: i32,
+        biHeight: i32,
+        biPlanes: u16,
+        biBitCount: u16,
+        biCompression: u32,
+        biSizeImage: u32,
+        biXPelsPerMeter: i32,
+        biYPelsPerMeter: i32,
+        biClrUsed: u32,
+        biClrImportant: u32,
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct BitmapInfo {
+        bmiHeader: BitmapInfoHeader,
+        bmiColors: [u32; 3],
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateCompatibleDC(hdc: isize) -> isize;
+        fn DeleteDC(hdc: isize) -> i32;
+        fn CreateCompatibleBitmap(hdc: isize, cx: i32, cy: i32) -> isize;
+        fn SelectObject(hdc: isize, h: isize) -> isize;
+        fn DeleteObject(ho: isize) -> i32;
+        fn GetDIBits(
+            hdc: isize,
+            hbm: isize,
+            start: u32,
+            lines: u32,
+            lpv_bits: *mut c_void,
+            lpbmi: *mut BitmapInfo,
+            usage: u32,
+        ) -> i32;
+    }
+
+    unsafe extern "system" fn enum_own_window_cb(hwnd: isize, data: isize) -> i32 {
+        let out = &mut *(data as *mut (u32, isize));
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == out.0 && IsWindowVisible(hwnd) != 0 {
+            let mut r = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+            if GetClientRect(hwnd, &mut r) != 0 && (r.right - r.left) > 100 && (r.bottom - r.top) > 100 {
+                out.1 = hwnd;
+                return 0;
+            }
+        }
+        1
+    }
+
+    /// Captures the visible client area of this process's main window as RGBA pixels `(w, h, rgba)`.
+    pub fn capture_own_window_rgba() -> Option<(usize, usize, Vec<u8>)> {
+        const PW_CLIENTONLY: u32 = 0x0000_0001;
+        const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+        let mut state = (std::process::id(), 0isize);
+        unsafe {
+            EnumWindows(enum_own_window_cb, (&mut state as *mut (u32, isize)) as isize);
+        }
+        let hwnd = state.1;
+        if hwnd == 0 {
+            return None;
+        }
+        unsafe {
+            let mut cr = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+            let mut wr = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+            if GetClientRect(hwnd, &mut cr) == 0 || GetWindowRect(hwnd, &mut wr) == 0 {
+                return None;
+            }
+            let cw = (cr.right - cr.left).max(0) as usize;
+            let ch = (cr.bottom - cr.top).max(0) as usize;
+            let ww = (wr.right - wr.left).max(0) as usize;
+            let wh = (wr.bottom - wr.top).max(0) as usize;
+            if cw == 0 || ch == 0 || ww == 0 || wh == 0 {
+                return None;
+            }
+            let screen_dc = GetDC(0);
+            if screen_dc == 0 {
+                return None;
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let bmp = CreateCompatibleBitmap(screen_dc, ww as i32, wh as i32);
+            let old = SelectObject(mem_dc, bmp);
+
+            // Try PW_RENDERFULLCONTENT on the full window, then crop to client area.
+            let ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0
+                || PrintWindow(hwnd, mem_dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT) != 0;
+
+            let mut res = None;
+            if ok {
+                let mut bmi: BitmapInfo = std::mem::zeroed();
+                bmi.bmiHeader.biSize = std::mem::size_of::<BitmapInfoHeader>() as u32;
+                bmi.bmiHeader.biWidth = ww as i32;
+                bmi.bmiHeader.biHeight = -(wh as i32); // top-down
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = 0; // BI_RGB
+
+                let mut bgra = vec![0u8; ww * wh * 4];
+                if GetDIBits(mem_dc, bmp, 0, wh as u32, bgra.as_mut_ptr() as *mut c_void, &mut bmi, 0) != 0 {
+                    let mut origin = [0i32, 0i32];
+                    let _ = ClientToScreen(hwnd, &mut origin);
+                    let ox = (origin[0] - wr.left).clamp(0, (ww.saturating_sub(cw)) as i32) as usize;
+                    let oy = (origin[1] - wr.top).clamp(0, (wh.saturating_sub(ch)) as i32) as usize;
+                    let mut rgba = Vec::with_capacity(cw * ch * 4);
+                    for y in 0..ch {
+                        let row_start = ((oy + y) * ww + ox) * 4;
+                        let row = &bgra[row_start..row_start + cw * 4];
+                        for px in row.chunks_exact(4) {
+                            rgba.push(px[2]);
+                            rgba.push(px[1]);
+                            rgba.push(px[0]);
+                            rgba.push(255);
+                        }
+                    }
+                    res = Some((cw, ch, rgba));
+                }
+            }
+
+            SelectObject(mem_dc, old);
+            DeleteObject(bmp);
+            DeleteDC(mem_dc);
+            ReleaseDC(0, screen_dc);
+            res
+        }
     }
 
     unsafe extern "system" fn enum_mon_cb(
@@ -284,6 +425,80 @@ mod win {
         }
     }
 
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    /// Reads Windows' `AppsUseLightTheme` registry preference (`Some(true)` = dark mode).
+    pub fn system_prefers_dark() -> Option<bool> {
+        const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
+        const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+        let sub: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+            .encode_utf16()
+            .collect();
+        let val: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+        let mut data: u32 = 1;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        // SAFETY: all pointers are NUL-terminated wide strings or valid out pointers.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                sub.as_ptr(),
+                val.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                (&mut data as *mut u32) as *mut c_void,
+                &mut size,
+            )
+        };
+        (status == 0).then_some(data == 0)
+    }
+
+    /// Reveals `path` selected in Windows File Explorer.
+    pub fn reveal_in_explorer(path: &str) {
+        let arg = format!("/select,\"{}\"", path.replace('/', "\\"));
+        let _ = std::process::Command::new("explorer.exe").arg(arg).spawn();
+    }
+
+    /// Sends `path` to Windows' default PDF print handler (or opens it if print verb is absent).
+    pub fn print_file(path: &str) -> bool {
+        let op: Vec<u16> = "print\0".encode_utf16().collect();
+        let file: Vec<u16> = path.replace('/', "\\").encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: NUL-terminated UTF-16 strings; SW_SHOWNORMAL = 1.
+        let rc = unsafe {
+            ShellExecuteW(
+                0,
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        rc > 32
+    }
+
     /// Local calendar date `(year, month, day)`.
     pub fn local_date() -> Option<(i32, u32, u32)> {
         // SAFETY: plain out-parameter call.
@@ -297,7 +512,10 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{display1_work_area, local_date, memory, nfkc, open_file_dialog, save_file_dialog};
+pub use win::{
+    capture_own_window_rgba, display1_work_area, local_date, memory, nfkc, open_file_dialog,
+    print_file, reveal_in_explorer, save_file_dialog, system_prefers_dark,
+};
 
 #[cfg(windows)]
 use win::os_random;
@@ -356,32 +574,26 @@ pub fn nfkc(s: &str) -> Option<String> {
     Some(s.to_string())
 }
 
+#[cfg(not(windows))]
+pub fn capture_own_window_rgba() -> Option<(usize, usize, Vec<u8>)> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn system_prefers_dark() -> Option<bool> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn reveal_in_explorer(_path: &str) {}
+
+#[cfg(not(windows))]
+pub fn print_file(_path: &str) -> bool {
+    false
+}
+
 /// (working set, peak working set) in megabytes.
 pub fn memory_mb() -> (f64, f64) {
     let (ws, peak) = memory();
     (ws as f64 / 1048576.0, peak as f64 / 1048576.0)
-}
-
-/// Configures Rune with the newest installed Windows SDK `dxcompiler.dll` for fast DX12 startup.
-pub fn configure_fast_dxc() {
-    #[cfg(windows)]
-    {
-        let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
-        let Ok(entries) = std::fs::read_dir(kits) else {
-            return;
-        };
-        let mut best: Option<PathBuf> = None;
-        for entry in entries.flatten() {
-            let cand = entry.path().join("x64").join("dxcompiler.dll");
-            if cand.is_file() {
-                best = match best {
-                    Some(prev) if prev > cand => Some(prev),
-                    _ => Some(cand),
-                };
-            }
-        }
-        if let Some(dxc) = best {
-            rune::set_dxc_path(dxc);
-        }
-    }
 }

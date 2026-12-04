@@ -65,6 +65,10 @@ pub struct RecentDoc {
 pub struct AppState {
     pub onboarding_done: bool,
     pub onboarding_version: u32,
+    /// Optional explicit user theme (`"light"` or `"dark"`); `None` follows the OS preference.
+    pub theme: Option<String>,
+    /// Optional persisted thumbnail sidebar visibility; `None` defaults to shown.
+    pub sidebar: Option<bool>,
     /// Pinned documents first, then most recently opened; at most [`MAX_RECENT`].
     pub recent: Vec<RecentDoc>,
 }
@@ -204,6 +208,25 @@ impl AppState {
         }
     }
 
+    pub fn restore_recent(&mut self, doc: RecentDoc) {
+        if doc.path.is_empty() {
+            return;
+        }
+        if let Some(i) = self.position(&doc.path) {
+            self.recent.remove(i);
+        }
+        self.recent.insert(0, doc);
+        self.normalize();
+    }
+
+    pub fn set_theme(&mut self, theme: &str) {
+        self.theme = Some(theme.to_string());
+    }
+
+    pub fn set_sidebar(&mut self, open: bool) {
+        self.sidebar = Some(open);
+    }
+
     pub fn clear_recent(&mut self) {
         self.recent.clear();
     }
@@ -232,6 +255,14 @@ impl AppState {
         o.push_str(&format!("  \"version\": {STATE_FORMAT},\n"));
         o.push_str(&format!("  \"onboarding_done\": {},\n", self.onboarding_done));
         o.push_str(&format!("  \"onboarding_version\": {},\n", self.onboarding_version));
+        if let Some(theme) = &self.theme {
+            o.push_str("  \"theme\": ");
+            write_json_string(&mut o, theme);
+            o.push_str(",\n");
+        }
+        if let Some(sidebar) = self.sidebar {
+            o.push_str(&format!("  \"sidebar\": {sidebar},\n"));
+        }
         o.push_str("  \"recent\": [");
         for (i, r) in self.recent.iter().enumerate() {
             o.push_str(if i == 0 { "\n" } else { ",\n" });
@@ -259,6 +290,8 @@ impl AppState {
         let mut state = AppState {
             onboarding_done: root.get("onboarding_done").and_then(Json::as_bool).unwrap_or(false),
             onboarding_version: root.get("onboarding_version").and_then(Json::as_u64).unwrap_or(0).min(u32::MAX as u64) as u32,
+            theme: root.get("theme").and_then(Json::as_str).map(str::to_string),
+            sidebar: root.get("sidebar").and_then(Json::as_bool),
             recent: Vec::new(),
         };
         if let Some(Json::Arr(items)) = root.get("recent") {
@@ -644,6 +677,18 @@ impl Store {
 
     pub fn remove_recent(&mut self, path: &str) -> bool {
         self.update(|s| s.remove_recent(path))
+    }
+
+    pub fn restore_recent(&mut self, doc: RecentDoc) {
+        self.update(|s| s.restore_recent(doc));
+    }
+
+    pub fn set_theme(&mut self, theme: &str) {
+        self.update(|s| s.set_theme(theme));
+    }
+
+    pub fn set_sidebar(&mut self, open: bool) {
+        self.update(|s| s.set_sidebar(open));
     }
 
     pub fn clear_recent(&mut self) {
@@ -1118,6 +1163,8 @@ mod tests {
         let state = AppState {
             onboarding_done: true,
             onboarding_version: 3,
+            theme: None,
+            sidebar: None,
             recent: vec![
                 RecentDoc { path: r"C:\Users\luca\Documenti\Contratto.pdf".into(), name: "Contratto.pdf".into(), pages: 12, file_size: 3_456_789, last_opened: 1_780_000_000, last_page: 7, pinned: true },
                 RecentDoc { path: "/home/luca/manuale.pdf".into(), name: "manuale.pdf".into(), pages: 1, file_size: 0, last_opened: 1_770_000_000, last_page: 0, pinned: false },
