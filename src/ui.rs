@@ -25,6 +25,10 @@ use crate::cli;
 use crate::engine::{DocState, Engine, JobKey, Msg, Waker, TILE};
 use crate::sys;
 
+// Home screen and first-run tour. A child module, so it shares the palette and `Viewer`.
+#[path = "ui_home.rs"]
+mod home;
+
 const MARGIN: f32 = 24.0;
 const GAP: f32 = 16.0;
 const TOOLBAR_H: f32 = 48.0;
@@ -262,6 +266,7 @@ pub struct Viewer {
     bench: Vec<String>,
     title: Option<String>,
     trace: bool,
+    home: home::Home,
 }
 
 fn init() -> Viewer {
@@ -319,14 +324,19 @@ fn init() -> Viewer {
         bench: cli::bench_paths(),
         title: None,
         trace: std::env::var_os("PDFRS_TRACE").is_some(),
+        home: home::Home::new(sync),
     };
     put(&v.bridge.dpr, 1.0);
     let arg = rune::extra_args()
         .iter()
         .find(|a| !a.starts_with("--") && a.to_ascii_lowercase().ends_with(".pdf"))
         .cloned();
-    if let Some(path) = arg.or_else(|| v.bench.first().cloned()) {
+    // Headless runs keep opening the first benchmark document, so every scene starts as before;
+    // a window without a file argument lands on the Home screen (the tour, on a first run).
+    if let Some(path) = arg.or_else(|| if sync { v.bench.first().cloned() } else { None }) {
         v.open_path(&path);
+    } else if !sync {
+        home::launch(&mut v);
     }
     v
 }
@@ -951,6 +961,8 @@ fn poll_inner(s: &mut Viewer, t: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    changed |= home::poll(s, t, tx);
+
     if let Some(title) = s.title.take() {
         tx.set_title(title);
     }
@@ -1007,6 +1019,9 @@ fn poll_inner(s: &mut Viewer, t: f64, tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut Viewer, e: &KeyEvent, tx: &mut Tx) -> bool {
+    if let Some(handled) = home::on_key(s, e, tx) {
+        return handled;
+    }
     let n = s.doc.as_ref().map(|d| d.page_count()).unwrap_or(0);
     match &e.key {
         Key::Command('o') => s.open_dialog(),
@@ -1134,7 +1149,7 @@ fn toolbar(s: &Viewer, p: &Palette) -> El {
         .on_press_tx(|s: &mut Viewer, _| s.open_dialog())
         .child(text("Apri").font(font_ui(12.0, 500.0)).color(p.ink).nowrap());
 
-    let mut left_zone = row().gap(8.0).items_center().child(sidebar_toggle).child(open_btn);
+    let mut left_zone = row().gap(8.0).items_center().child(home::toolbar_button(p)).child(sidebar_toggle).child(open_btn);
 
     if !s.bench.is_empty() {
         let mut doc_strip = row()
@@ -1584,6 +1599,9 @@ fn view(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
 fn view_inner(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
     put(&s.bridge.dpr, cx.env().scale);
     let p = palette();
+    if let Some(screen) = home::view(s, &p, cx) {
+        return screen;
+    }
 
     let mut body = row().key("body").w_full().grow(1.0).min_h(0.0).clip_soft(0.0);
     if s.sidebar && s.doc.is_some() {
@@ -1661,6 +1679,11 @@ pub fn run() {
             ("tecniche", scene_tecniche),
             ("onda", scene_onda),
             ("zoom", scene_zoom),
+            ("onboarding", home::scene_onboarding),
+            ("onboarding-2", home::scene_onboarding_2),
+            ("onboarding-3", home::scene_onboarding_3),
+            ("home", home::scene_home),
+            ("home-empty", home::scene_home_empty),
         ],
         setup: Some(setup),
         poll: Some(poll),

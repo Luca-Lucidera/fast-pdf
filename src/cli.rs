@@ -94,20 +94,23 @@ pub fn run(args: &[String]) -> Option<i32> {
         "--help" | "-h" => {
             println!(
                 "pdfrs - visualizzatore PDF nativo (motore PDF scritto da zero)\n\n\
-                 USO:\n  pdfrs [file.pdf]                         apre l'interfaccia grafica\n  \
+                 USO:\n  pdfrs [file.pdf]                         apre l'interfaccia grafica; senza file mostra la Home\n                                           \
+                 con gli ultimi aperti (al primo avvio, il tour di benvenuto)\n  \
                  pdfrs --info <file.pdf>                  struttura del documento\n  \
                  pdfrs --text <file.pdf> [--page N]       estrae il testo\n  \
                  pdfrs --render-png <file.pdf> [--page N | --pages A-B | --pages all]\n                    \
                  [--scale S | --width PX] [--out file.png | --out-dir dir]\n  \
                  pdfrs --bench [file.pdf ...] [--scale S] [--threads N]\n  \
-                 pdfrs --snap out.png [--scene iron|catalogo|tecniche|onda|zoom] [--settle] [--size WxH]\n                    \
+                 pdfrs --snap out.png [--scene iron|catalogo|tecniche|onda|zoom|home|home-empty|onboarding] [--settle] [--size WxH]\n                    \
                  istantanea PNG dell'interfaccia senza finestra (strumenti headless di Rune)\n\n\
                  TASTIERA:\n  \
                  Ctrl+O apri   Ctrl+G vai alla pagina   Ctrl+B miniature   Alt+1..4 PDF di benchmark\n  \
+                 Alt+Home torna alla Home   nella Home: Ctrl+F cerca nei recenti, Esc torna al documento\n  \
                  + / - zoom   Ctrl+0 100%   W adatta larghezza   P adatta pagina   Ctrl+rotella zoom sul puntatore\n  \
                  frecce, PagSu/PagGiu, Spazio, Home/Fine scorrimento e navigazione\n\n\
                  AMBIENTE:\n  \
-                 PDFRS_BENCH_DIR  cartella dei PDF di benchmark    PDFRS_TRACE=1  HUD anche su stderr\n"
+                 PDFRS_BENCH_DIR  cartella dei PDF di benchmark    PDFRS_TRACE=1  HUD anche su stderr\n  \
+                 PDFRS_STATE_DIR  cartella di stato e anteprime (predefinita: %LOCALAPPDATA%\\fast-pdf)\n"
             );
             0
         }
