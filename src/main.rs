@@ -1,5 +1,6 @@
 //! pdfrs — a native PDF viewer whose whole PDF stack is written from scratch on `std`.
 
+mod app_state;
 mod cli;
 mod engine;
 mod pdf;
