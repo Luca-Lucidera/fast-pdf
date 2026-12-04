@@ -1,5 +1,6 @@
-//! Raw Win32 FFI (no external crates): process memory counters, native Open File dialog,
-//! Monitor #1 (`DISPLAY1`) work-area query, and Windows SDK `dxcompiler.dll` discovery.
+//! Raw Win32 FFI (no external crates): process memory counters, native Open / Save File dialogs,
+//! local calendar date, Monitor #1 (`DISPLAY1`) work-area query, and Windows SDK
+//! `dxcompiler.dll` discovery.
 
 use std::path::{Path, PathBuf};
 
@@ -68,15 +69,30 @@ mod win {
         sz_device: [u16; 32],
     }
 
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct SystemTime {
+        wYear: u16,
+        wMonth: u16,
+        wDayOfWeek: u16,
+        wDay: u16,
+        wHour: u16,
+        wMinute: u16,
+        wSecond: u16,
+        wMilliseconds: u16,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> isize;
         fn K32GetProcessMemoryInfo(process: isize, counters: *mut ProcessMemoryCounters, cb: u32) -> i32;
+        fn GetLocalTime(time: *mut SystemTime);
     }
 
     #[link(name = "comdlg32")]
     extern "system" {
         fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+        fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> i32;
     }
 
     #[link(name = "user32")]
@@ -174,10 +190,62 @@ mod win {
             Some(String::from_utf16_lossy(&file[..len]))
         }
     }
+
+    /// Native "Save As" dialog for a PDF. `default_name` pre-fills the file name; the `.pdf`
+    /// extension is appended when the user leaves it out, and overwriting asks for confirmation.
+    pub fn save_file_dialog(initial_dir: Option<&str>, default_name: &str) -> Option<String> {
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+        let filter: Vec<u16> = "PDF (*.pdf)\0*.pdf\0Tutti i file (*.*)\0*.*\0\0".encode_utf16().collect();
+        let title = wide("Salva PDF firmato");
+        let ext = wide("pdf");
+        let dir = initial_dir.map(wide);
+        let mut file = vec![0u16; 4096];
+        // Characters that are not valid in a file name would make the dialog refuse to open.
+        let valid = |c: &char| !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && !c.is_control();
+        let name: Vec<u16> = default_name.chars().filter(valid).collect::<String>().encode_utf16().collect();
+        let n = name.len().min(file.len() - 1);
+        file[..n].copy_from_slice(&name[..n]);
+        // SAFETY: all pointers reference live, NUL-terminated buffers for the duration of the call.
+        unsafe {
+            let mut ofn: OpenFileNameW = std::mem::zeroed();
+            ofn.lStructSize = std::mem::size_of::<OpenFileNameW>() as u32;
+            ofn.lpstrFilter = filter.as_ptr();
+            ofn.nFilterIndex = 1;
+            ofn.lpstrFile = file.as_mut_ptr();
+            ofn.nMaxFile = file.len() as u32;
+            ofn.lpstrTitle = title.as_ptr();
+            ofn.lpstrDefExt = ext.as_ptr();
+            if let Some(d) = &dir {
+                ofn.lpstrInitialDir = d.as_ptr();
+            }
+            // OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_OVERWRITEPROMPT
+            ofn.Flags = 0x0008_0000 | 0x0000_0800 | 0x0000_0008 | 0x0000_0004 | 0x0000_0002;
+            if GetSaveFileNameW(&mut ofn) == 0 {
+                return None;
+            }
+        }
+        let len = file.iter().position(|c| *c == 0).unwrap_or(0);
+        if len == 0 {
+            None
+        } else {
+            Some(String::from_utf16_lossy(&file[..len]))
+        }
+    }
+
+    /// Local calendar date `(year, month, day)`.
+    pub fn local_date() -> Option<(i32, u32, u32)> {
+        // SAFETY: plain out-parameter call.
+        let t = unsafe {
+            let mut t: SystemTime = std::mem::zeroed();
+            GetLocalTime(&mut t);
+            t
+        };
+        (t.wYear >= 1601 && (1..=12).contains(&t.wMonth) && (1..=31).contains(&t.wDay)).then_some((t.wYear as i32, t.wMonth as u32, t.wDay as u32))
+    }
 }
 
 #[cfg(windows)]
-pub use win::{display1_work_area, memory, open_file_dialog};
+pub use win::{display1_work_area, local_date, memory, open_file_dialog, save_file_dialog};
 
 #[cfg(not(windows))]
 pub fn display1_work_area() -> Option<(i32, i32, i32, i32)> {
@@ -191,6 +259,16 @@ pub fn memory() -> (usize, usize) {
 
 #[cfg(not(windows))]
 pub fn open_file_dialog(_initial_dir: Option<&str>) -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn save_file_dialog(_initial_dir: Option<&str>, _default_name: &str) -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn local_date() -> Option<(i32, u32, u32)> {
     None
 }
 

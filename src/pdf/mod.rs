@@ -14,6 +14,7 @@ pub mod jpeg;
 pub mod object;
 pub mod raster;
 pub mod render;
+pub mod sign_write;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};

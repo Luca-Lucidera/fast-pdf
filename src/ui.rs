@@ -25,6 +25,9 @@ use crate::cli;
 use crate::engine::{DocState, Engine, JobKey, Msg, Waker, TILE};
 use crate::sys;
 
+#[path = "ui_sign.rs"]
+mod ui_sign;
+
 const MARGIN: f32 = 24.0;
 const GAP: f32 = 16.0;
 const TOOLBAR_H: f32 = 48.0;
@@ -262,6 +265,7 @@ pub struct Viewer {
     bench: Vec<String>,
     title: Option<String>,
     trace: bool,
+    sign: ui_sign::SignState,
 }
 
 fn init() -> Viewer {
@@ -319,6 +323,7 @@ fn init() -> Viewer {
         bench: cli::bench_paths(),
         title: None,
         trace: std::env::var_os("PDFRS_TRACE").is_some(),
+        sign: ui_sign::SignState::new(sync),
     };
     put(&v.bridge.dpr, 1.0);
     let arg = rune::extra_args()
@@ -951,6 +956,8 @@ fn poll_inner(s: &mut Viewer, t: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    changed |= ui_sign::poll(s);
+
     if let Some(title) = s.title.take() {
         tx.set_title(title);
     }
@@ -1007,6 +1014,9 @@ fn poll_inner(s: &mut Viewer, t: f64, tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut Viewer, e: &KeyEvent, tx: &mut Tx) -> bool {
+    if ui_sign::on_key(s, e) {
+        return true;
+    }
     let n = s.doc.as_ref().map(|d| d.page_count()).unwrap_or(0);
     match &e.key {
         Key::Command('o') => s.open_dialog(),
@@ -1154,6 +1164,9 @@ fn toolbar(s: &Viewer, p: &Palette) -> El {
             }));
         }
         left_zone = left_zone.child(doc_strip);
+    }
+    if s.doc.is_some() {
+        left_zone = left_zone.child(ui_sign::toolbar_button(s, p));
     }
 
     // Center unified island: Page navigation | Zoom | Fit presets
@@ -1435,7 +1448,7 @@ fn viewport(s: &Viewer, p: &Palette) -> El {
         .min_h(0.0)
         .fill(p.stage)
         .clip_soft(0.0)
-        .cursor(vp_cursor)
+        .cursor(ui_sign::viewport_cursor(s).unwrap_or(vp_cursor))
         // Pages and tiles must land exactly where layout puts them: no implicit layout springs.
         .instant_changes()
         .scroll_xy()
@@ -1468,6 +1481,9 @@ fn viewport(s: &Viewer, p: &Palette) -> El {
             true
         })
         .on_drag(|s: &mut Viewer, drag: &mut Drag, tx: &mut Tx| {
+            if ui_sign::viewport_drag(s, drag) {
+                return;
+            }
             match drag.phase {
                 Phase::Down => {
                     if drag.clicks == 2 {
@@ -1564,6 +1580,8 @@ fn viewport(s: &Viewer, p: &Palette) -> El {
         );
     }
 
+    ui_sign::page_overlays(s, p, &mut items);
+
     vp = vp.child(
         el().key("content")
             .size(s.layout.w as f32 / dpr, s.layout.h as f32 / dpr)
@@ -1611,9 +1629,11 @@ fn view_inner(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
         })
         .child(toolbar(s, &p))
         .child(el().w_full().h(1.0).fill(p.hairline))
+        .children(ui_sign::bar(s, &p))
         .child(body)
         .child(el().w_full().h(1.0).fill(p.hairline))
         .child(status_bar(s, &p))
+        .children(ui_sign::modal(s, &p))
 }
 
 // ============================================================================
@@ -1661,6 +1681,9 @@ pub fn run() {
             ("tecniche", scene_tecniche),
             ("onda", scene_onda),
             ("zoom", scene_zoom),
+            ("firma", ui_sign::scene_firma),
+            ("firma-crea", ui_sign::scene_crea),
+            ("firma-digita", ui_sign::scene_digita),
         ],
         setup: Some(setup),
         poll: Some(poll),

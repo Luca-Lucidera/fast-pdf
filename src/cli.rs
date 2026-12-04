@@ -100,14 +100,16 @@ pub fn run(args: &[String]) -> Option<i32> {
                  pdfrs --render-png <file.pdf> [--page N | --pages A-B | --pages all]\n                    \
                  [--scale S | --width PX] [--out file.png | --out-dir dir]\n  \
                  pdfrs --bench [file.pdf ...] [--scale S] [--threads N]\n  \
-                 pdfrs --snap out.png [--scene iron|catalogo|tecniche|onda|zoom] [--settle] [--size WxH]\n                    \
+                 pdfrs --snap out.png [--scene iron|catalogo|tecniche|onda|zoom|firma|firma-crea|firma-digita] [--settle] [--size WxH]\n                    \
                  istantanea PNG dell'interfaccia senza finestra (strumenti headless di Rune)\n\n\
                  TASTIERA:\n  \
                  Ctrl+O apri   Ctrl+G vai alla pagina   Ctrl+B miniature   Alt+1..4 PDF di benchmark\n  \
                  + / - zoom   Ctrl+0 100%   W adatta larghezza   P adatta pagina   Ctrl+rotella zoom sul puntatore\n  \
-                 frecce, PagSu/PagGiu, Spazio, Home/Fine scorrimento e navigazione\n\n\
+                 frecce, PagSu/PagGiu, Spazio, Home/Fine scorrimento e navigazione\n  \
+                 modalit\u{e0} Firma: Canc/Backspace rimuove la firma selezionata   Esc annulla il posizionamento\n\n\
                  AMBIENTE:\n  \
-                 PDFRS_BENCH_DIR  cartella dei PDF di benchmark    PDFRS_TRACE=1  HUD anche su stderr\n"
+                 PDFRS_BENCH_DIR  cartella dei PDF di benchmark    PDFRS_TRACE=1  HUD anche su stderr\n  \
+                 PDFRS_SIGNATURES  file della libreria delle firme    PDFRS_SIGN_SAVE_AS  salva il PDF firmato senza finestra di dialogo\n"
             );
             0
         }
