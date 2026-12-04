@@ -12,6 +12,8 @@ Native Windows desktop PDF viewer written in Rust with a **zero-external-depende
 - **Password-protected PDFs, still `std` only** (`src/pdf/crypto.rs`, `src/pdf/writer.rs`): opens documents encrypted with the Standard security handler (RC4 40/128-bit, AES-128, AES-256 — V1/R2 through V5/R6, crypt filters, `/EncryptMetadata`) using either the user or the owner password, and exports a protected copy (AES-256 by default, or AES-128) with permissions, a fresh `/ID` and random salts/IVs from `BCryptGenRandom`. MD5, RC4, SHA-2 and AES are implemented in-tree and tested against the RFC/NIST vectors.
 - **Native Windows desktop UI**: Studio Graphite theme, password prompt and "Proteggi" export dialog, unified navigation/zoom toolbar, virtualized auto-following thumbnail sidebar, pointer-anchored `Ctrl+Wheel` zoom, click-drag panning, double-click zoom, drag-and-drop PDF opening, raw Win32 FFI Open/Save File dialogs (`GetOpenFileNameW`/`GetSaveFileNameW`), and Monitor 1 launch positioning.
 
+- **Home & onboarding** (`src/app_state.rs`, `src/ui_home.rs`): launched without a file, the app lands on a Home screen with the recently opened documents (page-1 cover previews, pin, remove, search, resume at the last page) and, on a first run, a three-step welcome tour. State lives in `%LOCALAPPDATA%\fast-pdf\state.json` (hand-written JSON, atomic writes) with covers cached as raw RGBA in `thumbs\`; covers are read or rendered on background threads.
+
 ## Build & Run
 
 ```powershell
@@ -29,11 +31,12 @@ cargo build --release
 .\target\release\fast-pdf.exe --snap out.png --scene catalogo --settle --size 1440x900
 .\target\release\fast-pdf.exe --snap split.png --scene split --settle --size 1440x900
 .\target\release\fast-pdf.exe --snap firma.png --scene firma --settle   # also: firma-crea, firma-digita
+.\target\release\fast-pdf.exe --snap home.png --scene home --settle     # also: home-empty, onboarding, onboarding-2, onboarding-3
 ```
 
-Headless scenes: `iron`, `domino`, `catalogo`, `tecniche`, `onda`, `zoom`, `tabs`, `split`, `password`, `proteggi`, `firma`, `firma-crea`, `firma-digita`.
+Headless scenes: `iron`, `domino`, `catalogo`, `tecniche`, `onda`, `zoom`, `tabs`, `split`, `password`, `proteggi`, `firma`, `firma-crea`, `firma-digita`, `home`, `home-empty`, `onboarding`, `onboarding-2`, `onboarding-3`.
 
-Environment overrides for automation: `PDFRS_SIGNATURES=<file>` (signature library location) and `PDFRS_SIGN_SAVE_AS=<file.pdf>` (save the signed PDF there without showing the Save dialog).
+Headless runs never read or write the user's state. Environment overrides for automation: `PDFRS_STATE_DIR` (state & thumbnail cache folder), `PDFRS_SIGNATURES=<file>` (signature library location), and `PDFRS_SIGN_SAVE_AS=<file.pdf>` (save the signed PDF there without showing the Save dialog).
 
 ### Password-Protected PDFs
 
@@ -50,6 +53,7 @@ In the viewer, an encrypted document opens a password prompt automatically, and 
 ### Keyboard Shortcuts
 
 - `Ctrl+O` Open PDF · `Ctrl+G` Jump to page · `Ctrl+B` Toggle thumbnails
+- `Alt+Home` Back to the Home screen · on Home: `Ctrl+F` search recents, `Esc` back to the open document
 - `Ctrl+Wheel` Pointer-anchored zoom · `+`/`-` Zoom · `Ctrl+0` 100% · `W` Fit Width · `P` Fit Page
 - Arrows / `PageUp` / `PageDown` / `Space` / `Home` / `End` Navigate
 - `Ctrl+T` New tab · `Ctrl+W` Close tab · `Ctrl+Tab` / `Ctrl+PageDown` Next tab · `Ctrl+Shift+Tab` / `Ctrl+PageUp` Previous tab · `Ctrl+1`..`Ctrl+9` Go to tab 1..9 · middle click closes a tab

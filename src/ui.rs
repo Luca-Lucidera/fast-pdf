@@ -31,6 +31,9 @@ use crate::split::{self, ScrollMark, SnapZone, SplitLayout, SplitView, DIVIDER, 
 use crate::sys;
 use crate::tab::{Discarded, DocTab, Fit, Opening, Pane, TabSet, THUMB_LABEL_GAP, THUMB_LABEL_H, THUMB_PAD_TOP, THUMB_W};
 
+// Home screen and first-run tour. A child module, so it shares the palette and `Viewer`.
+#[path = "ui_home.rs"]
+mod home;
 /// Password modals: unlock prompt for encrypted PDFs and the "Proteggi" export dialog.
 #[path = "ui_password.rs"]
 mod password;
@@ -198,6 +201,7 @@ pub struct Viewer {
     /// State of the password modals (see `ui_password.rs`).
     pw: password::PasswordUi,
     sign: ui_sign::SignState,
+    home: home::Home,
 }
 
 fn init() -> Viewer {
@@ -233,6 +237,7 @@ fn init() -> Viewer {
         trace: std::env::var_os("PDFRS_TRACE").is_some(),
         pw: password::PasswordUi::default(),
         sign: ui_sign::SignState::new(sync),
+        home: home::Home::new(sync),
     };
     put(&v.bridge.dpr, 1.0);
     // Every PDF on the command line gets a tab of its own; the first one is shown.
@@ -241,10 +246,16 @@ fn init() -> Viewer {
         .filter(|a| !a.starts_with("--") && a.to_ascii_lowercase().ends_with(".pdf"))
         .cloned()
         .collect();
+    // Headless runs keep opening the first benchmark document, so every scene starts as before;
+    // a window without a file argument lands on the Home screen (the tour, on a first run).
     if !args.is_empty() {
         v.open_paths(&args);
-    } else if let Some(path) = v.bench.first().cloned() {
-        v.open_path(&path);
+    } else if sync {
+        if let Some(path) = v.bench.first().cloned() {
+            v.open_path(&path);
+        }
+    } else {
+        home::launch(&mut v);
     }
     v
 }
@@ -706,6 +717,9 @@ impl Viewer {
     }
 
     fn window_title(&self) -> String {
+        if self.home.is_showing() {
+            return APP_TITLE.to_string();
+        }
         match &self.tab().doc {
             Some(doc) => format!("{} \u{2014} {APP_TITLE}", doc.name),
             None => APP_TITLE.to_string(),
@@ -863,6 +877,7 @@ fn poll_inner(s: &mut Viewer, t: f64, tx: &mut Tx) -> bool {
     }
 
     changed |= ui_sign::poll(s);
+    changed |= home::poll(s, t, tx);
 
     let title = s.window_title();
     if title != s.title {
@@ -1006,6 +1021,9 @@ fn on_key(s: &mut Viewer, e: &KeyEvent, tx: &mut Tx) -> bool {
     // A password or signature creator modal owns the keyboard: no shortcuts behind it.
     if s.pw.is_open() || s.sign.modal_open() {
         return false;
+    }
+    if let Some(handled) = home::on_key(s, e, tx) {
+        return handled;
     }
     if ui_sign::on_key(s, e) {
         return true;
@@ -1399,7 +1417,7 @@ fn toolbar(s: &Viewer, p: &Palette) -> El {
         .on_press_tx(|s: &mut Viewer, _| s.open_dialog())
         .child(text("Apri").font(font_ui(12.0, 500.0)).color(p.ink).nowrap());
 
-    let mut left_zone = row().gap(8.0).items_center().child(sidebar_toggle).child(open_btn);
+    let mut left_zone = row().gap(8.0).items_center().child(home::toolbar_button(p)).child(sidebar_toggle).child(open_btn);
 
     if !s.bench.is_empty() {
         let mut doc_strip = row()
@@ -2082,6 +2100,12 @@ fn view(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
 fn view_inner(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
     put(&s.bridge.dpr, cx.env().scale);
     let p = palette();
+    if let Some(screen) = home::view(s, &p, cx) {
+        return match password::overlay(s, &p) {
+            Some(overlay) => screen.child(overlay),
+            None => screen,
+        };
+    }
 
     let mut body = row().key("body").w_full().grow(1.0).min_h(0.0).clip_soft(0.0);
     // In a split the rail keeps its place even when the focused pane is still empty, so the
@@ -2200,6 +2224,11 @@ pub fn run() {
             ("firma", ui_sign::scene_firma),
             ("firma-crea", ui_sign::scene_crea),
             ("firma-digita", ui_sign::scene_digita),
+            ("onboarding", home::scene_onboarding),
+            ("onboarding-2", home::scene_onboarding_2),
+            ("onboarding-3", home::scene_onboarding_3),
+            ("home", home::scene_home),
+            ("home-empty", home::scene_home_empty),
         ],
         setup: Some(setup),
         poll: Some(poll),
