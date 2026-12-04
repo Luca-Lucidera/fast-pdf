@@ -1,6 +1,7 @@
 //! From-scratch PDF engine (std only): parsing, decompression, fonts, colour, images,
 //! content interpretation and rasterization.
 
+pub mod ccitt;
 pub mod color;
 pub mod content;
 pub mod document;
@@ -11,6 +12,7 @@ pub mod geom;
 pub mod image;
 pub mod inflate;
 pub mod jpeg;
+pub mod jpx;
 pub mod object;
 pub mod raster;
 pub mod render;
