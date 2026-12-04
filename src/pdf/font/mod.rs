@@ -1,0 +1,510 @@
+//! PDF font loading: simple (TrueType / Type1 / Type1C) and composite (Type0 / CID) fonts,
+//! encodings, widths, glyph outlines and ToUnicode.
+
+pub mod cff;
+pub mod cmap;
+pub mod encoding;
+pub mod truetype;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use self::cff::Cff;
+use self::cmap::CMap;
+use self::truetype::TrueType;
+use super::document::Document;
+use super::geom::{Path, Rect};
+use super::object::{Dict, Obj};
+
+/// A glyph outline normalised to the em square (y up) with its bounds.
+pub struct GlyphOutline {
+    pub path: Path,
+    pub bounds: Rect,
+}
+
+enum Outlines {
+    TrueType(Arc<TrueType>),
+    Cff(Arc<Cff>),
+    None,
+}
+
+enum CidMap {
+    Identity,
+    Table(Vec<u16>),
+    /// CID-keyed CFF: resolve through the charset.
+    CffCharset,
+}
+
+pub struct Font {
+    pub embedded: bool,
+    pub composite: bool,
+    outlines: Outlines,
+    /// Glyph units -> em square (2x2 matrix).
+    scale: [f32; 4],
+    simple_gid: Box<[u16; 256]>,
+    simple_w: Box<[f32; 256]>,
+    simple_uni: Box<[u16; 256]>,
+    cid_map: CidMap,
+    cid_w: HashMap<u32, f32>,
+    dw: f32,
+    enc_cmap: Option<CMap>,
+    to_unicode: Option<CMap>,
+    glyphs: Mutex<HashMap<u32, Option<Arc<GlyphOutline>>>>,
+    pub kind: &'static str,
+}
+
+fn system_font(file: &str) -> Option<Arc<TrueType>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<TrueType>>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(f) = cache.lock().unwrap().get(file) {
+        return f.clone();
+    }
+    let windir = std::env::var("WINDIR").or_else(|_| std::env::var("SystemRoot")).unwrap_or_else(|_| "C:\\Windows".to_string());
+    let mut candidates = vec![format!("{windir}\\Fonts\\{file}")];
+    for dir in ["/usr/share/fonts/truetype/liberation", "/usr/share/fonts/truetype/dejavu", "/Library/Fonts", "/System/Library/Fonts/Supplemental"] {
+        candidates.push(format!("{dir}/{file}"));
+    }
+    let font = candidates.iter().find_map(|p| std::fs::read(p).ok()).and_then(TrueType::parse).filter(|t| t.has_glyf()).map(Arc::new);
+    cache.lock().unwrap().insert(file.to_string(), font.clone());
+    font
+}
+
+/// Picks a substitute system font for a non-embedded font.
+fn substitute(name: &str, flags: i64) -> Option<(Arc<TrueType>, bool)> {
+    let n = name.to_ascii_lowercase();
+    let bold = n.contains("bold") || n.contains("black") || n.contains("heavy") || n.contains("semibold") || flags & (1 << 18) != 0;
+    let italic = n.contains("italic") || n.contains("oblique") || flags & (1 << 6) != 0;
+    let pick = |r: &str, b: &str, i: &str, bi: &str| -> String {
+        match (bold, italic) {
+            (false, false) => r,
+            (true, false) => b,
+            (false, true) => i,
+            (true, true) => bi,
+        }
+        .to_string()
+    };
+    if n.contains("symbol") {
+        if let Some(f) = system_font("symbol.ttf") {
+            return Some((f, true));
+        }
+    }
+    if n.contains("dingbat") || n.contains("wingding") {
+        if let Some(f) = system_font("wingding.ttf") {
+            return Some((f, true));
+        }
+    }
+    let file = if n.contains("courier") || n.contains("mono") || n.contains("consol") || flags & 1 != 0 {
+        pick("cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf")
+    } else if n.contains("times") || n.contains("georgia") || n.contains("garamond") || n.contains("minion") || n.contains("serif") && !n.contains("sans") || (flags & 2 != 0 && !n.contains("arial") && !n.contains("helvetica")) {
+        pick("times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf")
+    } else {
+        pick("arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf")
+    };
+    system_font(&file)
+        .or_else(|| system_font("arial.ttf"))
+        .or_else(|| system_font("LiberationSans-Regular.ttf"))
+        .or_else(|| system_font("DejaVuSans.ttf"))
+        .or_else(|| system_font("Arial.ttf"))
+        .map(|f| (f, false))
+}
+
+impl Font {
+    pub fn load(doc: &Document, dict: &Dict) -> Font {
+        let subtype = dict.name("Subtype").unwrap_or("").to_string();
+        let base_name = doc.get_name(dict, "BaseFont").unwrap_or_default();
+        let clean_name = base_name.split('+').next_back().unwrap_or("").to_string();
+        let mut font = Font {
+            embedded: false,
+            composite: subtype == "Type0",
+            outlines: Outlines::None,
+            scale: [0.001, 0.0, 0.0, 0.001],
+            simple_gid: Box::new([0; 256]),
+            simple_w: Box::new([0.0; 256]),
+            simple_uni: Box::new([0; 256]),
+            cid_map: CidMap::Identity,
+            cid_w: HashMap::new(),
+            dw: 1.0,
+            enc_cmap: None,
+            to_unicode: None,
+            glyphs: Mutex::new(HashMap::new()),
+            kind: "none",
+        };
+        if let Obj::Stream(s) = doc.get(dict, "ToUnicode") {
+            font.to_unicode = Some(CMap::parse(&doc.stream_bytes(&s)));
+        }
+        if font.composite {
+            font.load_composite(doc, dict, &clean_name);
+        } else {
+            font.load_simple(doc, dict, &subtype, &clean_name);
+        }
+        font
+    }
+
+    fn load_program(&mut self, doc: &Document, desc: Option<&Dict>) -> bool {
+        let Some(desc) = desc else { return false };
+        if let Obj::Stream(s) = doc.get(desc, "FontFile2") {
+            if let Some(tt) = TrueType::parse(doc.stream_bytes(&s)) {
+                if tt.has_glyf() {
+                    let u = 1.0 / tt.units_per_em as f32;
+                    self.scale = [u, 0.0, 0.0, u];
+                    self.outlines = Outlines::TrueType(Arc::new(tt));
+                    self.kind = "TrueType";
+                    return true;
+                }
+            }
+        }
+        if let Obj::Stream(s) = doc.get(desc, "FontFile3") {
+            let bytes = doc.stream_bytes(&s);
+            let cff_bytes = if bytes.starts_with(b"OTTO") || bytes.starts_with(&[0, 1, 0, 0]) || bytes.starts_with(b"true") {
+                match TrueType::parse(bytes) {
+                    Some(tt) => {
+                        if let Some(t) = tt.table(b"CFF ") {
+                            Some(t.to_vec())
+                        } else if tt.has_glyf() {
+                            let u = 1.0 / tt.units_per_em as f32;
+                            self.scale = [u, 0.0, 0.0, u];
+                            self.outlines = Outlines::TrueType(Arc::new(tt));
+                            self.kind = "OpenType/glyf";
+                            return true;
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                }
+            } else {
+                Some(bytes)
+            };
+            if let Some(cff) = cff_bytes.and_then(Cff::parse) {
+                let m = cff.font_matrix;
+                self.scale = [m[0], m[1], m[2], m[3]];
+                self.outlines = Outlines::Cff(Arc::new(cff));
+                self.kind = "CFF";
+                return true;
+            }
+        }
+        false
+    }
+
+    fn load_simple(&mut self, doc: &Document, dict: &Dict, subtype: &str, name: &str) {
+        let desc = doc.get_dict(dict, "FontDescriptor");
+        let flags = desc.as_ref().and_then(|d| doc.get_int(d, "Flags")).unwrap_or(0);
+        self.embedded = self.load_program(doc, desc.as_deref());
+        let mut substituted_symbolic = false;
+        if !self.embedded && subtype != "Type3" {
+            if let Some((tt, sym)) = substitute(name, flags) {
+                let u = 1.0 / tt.units_per_em as f32;
+                self.scale = [u, 0.0, 0.0, u];
+                self.outlines = Outlines::TrueType(tt);
+                self.kind = "substitute";
+                substituted_symbolic = sym;
+            }
+        }
+        // ---- Encoding
+        let enc = doc.get(dict, "Encoding");
+        let mut base: Option<[u16; 256]> = None;
+        let mut names: Vec<Option<String>> = vec![None; 256];
+        let mut has_encoding = false;
+        match &enc {
+            Obj::Name(n) => {
+                base = Some(encoding::base_encoding(n));
+                has_encoding = true;
+            }
+            Obj::Dict(d) => {
+                has_encoding = true;
+                if let Some(b) = doc.get_name(d, "BaseEncoding") {
+                    base = Some(encoding::base_encoding(&b));
+                }
+                if let Obj::Array(diff) = doc.get(d, "Differences") {
+                    let mut code = 0usize;
+                    for item in diff.iter() {
+                        match doc.resolve(item) {
+                            Obj::Int(i) => code = i.max(0) as usize,
+                            Obj::Name(n) => {
+                                if code < 256 {
+                                    names[code] = Some(n.to_string());
+                                }
+                                code += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let symbolic = flags & 4 != 0 && flags & 32 == 0;
+        // Unicode per code (for extraction and for cmap lookups)
+        let std_base = if has_encoding || !self.embedded { base.or_else(|| if symbolic && self.embedded { None } else { Some(encoding::base_encoding("StandardEncoding")) }) } else { None };
+        for code in 0..256 {
+            let u = match &names[code] {
+                Some(n) => encoding::glyph_to_unicode(n).unwrap_or(0),
+                None => std_base.map(|b| b[code] as u32).unwrap_or(0),
+            };
+            self.simple_uni[code] = u.min(0xFFFF) as u16;
+        }
+        // ---- code -> glyph
+        match &self.outlines {
+            Outlines::TrueType(tt) => {
+                let tt = tt.clone();
+                let use_encoding = (has_encoding || !self.embedded) && !(symbolic && !has_encoding) && !substituted_symbolic;
+                for code in 0..256u32 {
+                    let mut gid = 0u16;
+                    if use_encoding {
+                        let u = self.simple_uni[code as usize] as u32;
+                        if u != 0 {
+                            gid = tt.lookup_unicode(u);
+                            if gid == 0 {
+                                if let Some(m) = encoding::unicode_to_mac_roman(u) {
+                                    gid = tt.lookup(1, 0, m as u32);
+                                }
+                            }
+                        }
+                        if gid == 0 {
+                            if let Some(n) = &names[code as usize] {
+                                gid = tt.gid_by_name(n).unwrap_or(0);
+                            }
+                        }
+                        if gid == 0 && u == 0 && names[code as usize].is_none() && self.embedded {
+                            gid = Self::symbolic_lookup(&tt, code);
+                        }
+                    } else {
+                        gid = Self::symbolic_lookup(&tt, code);
+                        if gid == 0 {
+                            let u = self.simple_uni[code as usize] as u32;
+                            if u != 0 {
+                                gid = tt.lookup_unicode(u);
+                            }
+                        }
+                    }
+                    self.simple_gid[code as usize] = gid;
+                }
+            }
+            Outlines::Cff(cff) => {
+                let cff = cff.clone();
+                let builtin = cff.builtin_encoding();
+                for code in 0..256usize {
+                    let mut gid = 0u16;
+                    let name: Option<String> = match &names[code] {
+                        Some(n) => Some(n.clone()),
+                        None => base.and_then(|b| encoding::unicode_to_glyph_name(b[code] as u32).map(|s| s.to_string())),
+                    };
+                    if let Some(n) = &name {
+                        gid = cff.gid_for_name(n).unwrap_or(0);
+                        if gid == 0 && n != ".notdef" {
+                            // Alternative spellings from the Unicode value.
+                            if let Some(alt) = encoding::glyph_to_unicode(n).and_then(encoding::unicode_to_glyph_name) {
+                                gid = cff.gid_for_name(alt).unwrap_or(0);
+                            }
+                        }
+                    }
+                    if gid == 0 && (base.is_none() || name.is_none()) && names[code].is_none() {
+                        gid = builtin[code];
+                    }
+                    self.simple_gid[code] = gid;
+                    if self.simple_uni[code] == 0 && gid != 0 {
+                        if let Some(u) = cff.glyph_name(gid).and_then(|n| encoding::glyph_to_unicode(&n)) {
+                            self.simple_uni[code] = u.min(0xFFFF) as u16;
+                        }
+                    }
+                }
+            }
+            Outlines::None => {}
+        }
+        // ---- Widths
+        let first = doc.get_int(dict, "FirstChar").unwrap_or(0).max(0) as usize;
+        let widths = doc.get_nums(dict, "Widths");
+        let missing = desc.as_ref().and_then(|d| doc.get_num(d, "MissingWidth")).unwrap_or(0.0) as f32 / 1000.0;
+        let font_matrix_scale = if subtype == "Type3" { doc.get_nums(dict, "FontMatrix").and_then(|m| m.first().copied()).unwrap_or(0.001) as f32 } else { 0.001 };
+        for code in 0..256usize {
+            let from_pdf = widths.as_ref().and_then(|w| if code >= first { w.get(code - first) } else { None }).map(|w| *w as f32 * font_matrix_scale);
+            self.simple_w[code] = match from_pdf {
+                Some(w) => w,
+                None => {
+                    let gid = self.simple_gid[code];
+                    match (&self.outlines, widths.is_some()) {
+                        (_, true) => missing,
+                        (Outlines::TrueType(tt), false) => tt.advance(gid) as f32 / tt.units_per_em as f32,
+                        (Outlines::Cff(cff), false) => cff.glyph(gid).map(|(_, w)| w * cff.font_matrix[0]).unwrap_or(0.5),
+                        (Outlines::None, false) => 0.5,
+                    }
+                }
+            };
+        }
+    }
+
+    fn symbolic_lookup(tt: &TrueType, code: u32) -> u16 {
+        for &(p, e, add) in &[(3u16, 0u16, 0xF000u32), (3, 0, 0), (1, 0, 0), (3, 0, 0xF100), (3, 0, 0xF200), (3, 1, 0)] {
+            let g = tt.lookup(p, e, code + add);
+            if g != 0 {
+                return g;
+            }
+        }
+        // Fonts without any cmap: treat codes as glyph ids.
+        if !tt.has_any_cmap() && (code as u16) < tt.num_glyphs {
+            return code as u16;
+        }
+        0
+    }
+
+    fn load_composite(&mut self, doc: &Document, dict: &Dict, name: &str) {
+        // Encoding CMap
+        match doc.get(dict, "Encoding") {
+            Obj::Stream(s) => {
+                let cm = CMap::parse(&doc.stream_bytes(&s));
+                if !cm.codespaces.is_empty() {
+                    self.enc_cmap = Some(cm);
+                }
+            }
+            _ => {}
+        }
+        let desc_fonts = doc.get(dict, "DescendantFonts");
+        let Some(cid_font) = desc_fonts.as_array().and_then(|a| a.first()).map(|o| doc.resolve(o)) else { return };
+        let Some(cf) = cid_font.as_dict() else { return };
+        let desc = doc.get_dict(cf, "FontDescriptor");
+        let flags = desc.as_ref().and_then(|d| doc.get_int(d, "Flags")).unwrap_or(0);
+        self.embedded = self.load_program(doc, desc.as_deref());
+        if !self.embedded {
+            if let Some((tt, _)) = substitute(name, flags) {
+                let u = 1.0 / tt.units_per_em as f32;
+                self.scale = [u, 0.0, 0.0, u];
+                self.outlines = Outlines::TrueType(tt);
+                self.kind = "substitute";
+            }
+        }
+        self.cid_map = match (&self.outlines, doc.get(cf, "CIDToGIDMap")) {
+            (Outlines::Cff(c), _) if c.is_cid => CidMap::CffCharset,
+            (_, Obj::Stream(s)) => {
+                let b = doc.stream_bytes(&s);
+                CidMap::Table(b.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect())
+            }
+            _ => CidMap::Identity,
+        };
+        self.dw = doc.get_num(cf, "DW").unwrap_or(1000.0) as f32 / 1000.0;
+        if let Obj::Array(w) = doc.get(cf, "W") {
+            let mut i = 0;
+            while i < w.len() {
+                let Some(first) = doc.resolve(&w[i]).as_int() else { break };
+                match w.get(i + 1).map(|o| doc.resolve(o)) {
+                    Some(Obj::Array(list)) => {
+                        for (k, v) in list.iter().enumerate() {
+                            if let Some(v) = doc.resolve(v).as_num() {
+                                self.cid_w.insert(first as u32 + k as u32, v as f32 / 1000.0);
+                            }
+                        }
+                        i += 2;
+                    }
+                    Some(last) => {
+                        let last = last.as_int().unwrap_or(first);
+                        let v = w.get(i + 2).map(|o| doc.resolve(o)).and_then(|o| o.as_num()).unwrap_or(1000.0) as f32 / 1000.0;
+                        if last >= first && last - first < 70000 {
+                            for c in first..=last {
+                                self.cid_w.insert(c as u32, v);
+                            }
+                        }
+                        i += 3;
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    /// Splits a string into character codes.
+    pub fn codes(&self, s: &[u8], mut f: impl FnMut(u32, usize)) {
+        if !self.composite {
+            for &b in s {
+                f(b as u32, 1);
+            }
+            return;
+        }
+        match &self.enc_cmap {
+            Some(cm) => {
+                let mut i = 0;
+                while i < s.len() {
+                    let (code, n) = cm.next_code(s, i);
+                    f(code, n);
+                    i += n;
+                }
+            }
+            None => {
+                let mut i = 0;
+                while i + 1 < s.len() {
+                    f(((s[i] as u32) << 8) | s[i + 1] as u32, 2);
+                    i += 2;
+                }
+            }
+        }
+    }
+
+    fn cid(&self, code: u32) -> u32 {
+        match &self.enc_cmap {
+            Some(cm) => cm.cid(code).unwrap_or(code),
+            None => code,
+        }
+    }
+
+    /// Advance width in em units for a character code.
+    pub fn width(&self, code: u32) -> f32 {
+        if !self.composite {
+            return self.simple_w[(code & 255) as usize];
+        }
+        let cid = self.cid(code);
+        self.cid_w.get(&cid).copied().unwrap_or(self.dw)
+    }
+
+    pub fn gid(&self, code: u32) -> u32 {
+        if !self.composite {
+            return self.simple_gid[(code & 255) as usize] as u32;
+        }
+        let cid = self.cid(code);
+        match &self.cid_map {
+            CidMap::Identity => cid,
+            CidMap::Table(t) => t.get(cid as usize).copied().unwrap_or(0) as u32,
+            CidMap::CffCharset => match &self.outlines {
+                Outlines::Cff(c) => c.gid_for_cid(cid).unwrap_or(0) as u32,
+                _ => cid,
+            },
+        }
+    }
+
+    pub fn unicode(&self, code: u32) -> Option<String> {
+        if let Some(s) = self.to_unicode.as_ref().and_then(|t| t.unicode(code)) {
+            return Some(s);
+        }
+        if !self.composite {
+            let u = self.simple_uni[(code & 255) as usize];
+            if u != 0 {
+                return char::from_u32(u as u32).map(|c| c.to_string());
+            }
+        }
+        None
+    }
+
+    /// Glyph outline normalised to the em square (y up), cached.
+    pub fn glyph(&self, gid: u32) -> Option<Arc<GlyphOutline>> {
+        if let Some(g) = self.glyphs.lock().unwrap().get(&gid) {
+            return g.clone();
+        }
+        let raw = match &self.outlines {
+            Outlines::TrueType(tt) => tt.glyph_path(gid as u16),
+            Outlines::Cff(c) => c.glyph(gid as u16).map(|(p, _)| p).filter(|p| !p.is_empty()),
+            Outlines::None => None,
+        };
+        let s = self.scale;
+        let out = raw.map(|mut p| {
+            for pt in &mut p.pts {
+                let (x, y) = (pt[0], pt[1]);
+                *pt = [s[0] * x + s[2] * y, s[1] * x + s[3] * y];
+            }
+            let bounds = p.bounds();
+            Arc::new(GlyphOutline { path: p, bounds })
+        });
+        self.glyphs.lock().unwrap().insert(gid, out.clone());
+        out
+    }
+
+    pub fn has_outlines(&self) -> bool {
+        !matches!(self.outlines, Outlines::None)
+    }
+}

@@ -1,0 +1,28 @@
+[package]
+name = "fast-pdf"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "31d028cfd531c378625b6e700c01c83c245c5b71", features = ["tooling"] }
+
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "31d028cfd531c378625b6e700c01c83c245c5b71" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "31d028cfd531c378625b6e700c01c83c245c5b71" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "31d028cfd531c378625b6e700c01c83c245c5b71" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "31d028cfd531c378625b6e700c01c83c245c5b71" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "31d028cfd531c378625b6e700c01c83c245c5b71" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "31d028cfd531c378625b6e700c01c83c245c5b71" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "31d028cfd531c378625b6e700c01c83c245c5b71" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "31d028cfd531c378625b6e700c01c83c245c5b71" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "31d028cfd531c378625b6e700c01c83c245c5b71" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "unwind"
+debug = false
+
+[profile.dev]
+opt-level = 1
