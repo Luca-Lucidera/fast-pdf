@@ -1419,7 +1419,9 @@ fn toolbar(s: &Viewer, p: &Palette) -> El {
 
     let mut left_zone = row().gap(8.0).items_center().child(home::toolbar_button(p)).child(sidebar_toggle).child(open_btn);
 
-    if !s.bench.is_empty() {
+    // Hide the benchmark quick-switcher when Split View expands the right controls or on narrow windows
+    // so the toolbar never clips Proteggi / HUD. Benchmarks remain reachable via Alt+1..4 and Home.
+    if !s.bench.is_empty() && !s.split.is_split() && s.tabbar_w >= 1360.0 {
         let mut doc_strip = row()
             .key("bench-strip")
             .h(30.0)
