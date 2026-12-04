@@ -111,7 +111,7 @@ pub fn run(args: &[String]) -> Option<i32> {
                  [--algo aes256|aes128] [--no-print] [--no-copy] [--no-modify] [--no-annotate]\n                    \
                  esporta una copia protetta da password (AES-256 se non indicato)\n  \
                  pdfrs --bench [file.pdf ...] [--scale S] [--threads N]\n  \
-                 pdfrs --snap out.png [--scene iron|domino|catalogo|tecniche|onda|zoom|tabs|split|password|proteggi] [--settle] [--size WxH]\n                    \
+                 pdfrs --snap out.png [--scene iron|domino|catalogo|tecniche|onda|zoom|tabs|split|password|proteggi|firma|firma-crea|firma-digita] [--settle] [--size WxH]\n                    \
                  istantanea PNG dell'interfaccia senza finestra (strumenti headless di Rune)\n\n\
                  PDF PROTETTI:\n  \
                  --password <pw>  password (utente o proprietario) per --info, --text, --render-png, --encrypt;\n                   \
@@ -119,11 +119,12 @@ pub fn run(args: &[String]) -> Option<i32> {
                  TASTIERA:\n  \
                  Ctrl+O apri   Ctrl+G vai alla pagina   Ctrl+B miniature   Alt+1..4 PDF di benchmark\n  \
                  + / - zoom   Ctrl+0 100%   W adatta larghezza   P adatta pagina   Ctrl+rotella zoom sul puntatore\n  \
-                 frecce, PagSu/PagGiu, Spazio, Home/Fine scorrimento e navigazione\n\n\
+                 frecce, PagSu/PagGiu, Spazio, Home/Fine scorrimento e navigazione\n  \
+                 modalit\u{e0} Firma: Canc/Backspace rimuove la firma selezionata   Esc annulla il posizionamento\n\n\
                  SCHEDE:\n  \
                  Ctrl+T nuova scheda   Ctrl+W chiudi scheda   Ctrl+1..9 vai alla scheda 1..9\n  \
                  Ctrl+Tab / Ctrl+PagGiu scheda successiva   Ctrl+Maiusc+Tab / Ctrl+PagSu scheda precedente\n  \
-                 clic centrale su una scheda per chiuderla   trascina uno o più PDF nella finestra per aprirli\n\n\
+                 clic centrale su una scheda per chiuderla   trascina uno o pi\u{f9} PDF nella finestra per aprirli\n\n\
                  VISTA DIVISA:\n  \
                  Ctrl+\\ affianca (sinistra | destra)   Ctrl+Maiusc+\\ impila (sopra / sotto)   di nuovo per il pannello singolo\n  \
                  Ctrl+Alt+Sinistra / Ctrl+Alt+Destra (o Alt+Maiusc+frecce) fuoco al pannello di sinistra / destra;\n  \
@@ -131,7 +132,8 @@ pub fn run(args: &[String]) -> Option<i32> {
                  trascina una scheda sull'area di lavoro per agganciarla a Sinistra / Destra (Sopra / Sotto vicino ai bordi)\n  \
                  trascina il divisore per ridimensionare, doppio clic per 50/50   clic o rotella in un pannello per dargli il fuoco\n\n\
                  AMBIENTE:\n  \
-                 PDFRS_BENCH_DIR  cartella dei PDF di benchmark    PDFRS_TRACE=1  HUD anche su stderr\n"
+                 PDFRS_BENCH_DIR  cartella dei PDF di benchmark    PDFRS_TRACE=1  HUD anche su stderr\n  \
+                 PDFRS_SIGNATURES  file della libreria delle firme    PDFRS_SIGN_SAVE_AS  salva il PDF firmato senza finestra di dialogo\n"
             );
             0
         }

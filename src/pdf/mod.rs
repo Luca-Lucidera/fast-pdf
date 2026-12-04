@@ -15,6 +15,7 @@ pub mod jpeg;
 pub mod object;
 pub mod raster;
 pub mod render;
+pub mod sign_write;
 pub mod writer;
 
 use std::collections::{HashMap, HashSet};

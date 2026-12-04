@@ -34,6 +34,8 @@ use crate::tab::{Discarded, DocTab, Fit, Opening, Pane, TabSet, THUMB_LABEL_GAP,
 /// Password modals: unlock prompt for encrypted PDFs and the "Proteggi" export dialog.
 #[path = "ui_password.rs"]
 mod password;
+#[path = "ui_sign.rs"]
+mod ui_sign;
 
 const TABBAR_H: f32 = 36.0;
 const TAB_H: f32 = 30.0;
@@ -195,6 +197,7 @@ pub struct Viewer {
     trace: bool,
     /// State of the password modals (see `ui_password.rs`).
     pw: password::PasswordUi,
+    sign: ui_sign::SignState,
 }
 
 fn init() -> Viewer {
@@ -229,6 +232,7 @@ fn init() -> Viewer {
         title: APP_TITLE.to_string(),
         trace: std::env::var_os("PDFRS_TRACE").is_some(),
         pw: password::PasswordUi::default(),
+        sign: ui_sign::SignState::new(sync),
     };
     put(&v.bridge.dpr, 1.0);
     // Every PDF on the command line gets a tab of its own; the first one is shown.
@@ -858,6 +862,8 @@ fn poll_inner(s: &mut Viewer, t: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    changed |= ui_sign::poll(s);
+
     let title = s.window_title();
     if title != s.title {
         s.title = title.clone();
@@ -997,9 +1003,12 @@ fn sync_panes(s: &mut Viewer, tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut Viewer, e: &KeyEvent, tx: &mut Tx) -> bool {
-    // A password modal owns the keyboard: no navigation or shortcuts behind it.
-    if s.pw.is_open() {
+    // A password or signature creator modal owns the keyboard: no shortcuts behind it.
+    if s.pw.is_open() || s.sign.modal_open() {
         return false;
+    }
+    if ui_sign::on_key(s, e) {
+        return true;
     }
     let ctrl = e.mods.cmd || e.mods.ctrl;
     // Split view: Ctrl+\ side by side, Ctrl+Shift+\ stacked (Shift+\ types "|"), and the
@@ -1411,6 +1420,9 @@ fn toolbar(s: &Viewer, p: &Palette) -> El {
         }
         left_zone = left_zone.child(doc_strip);
     }
+    if t.doc.is_some() {
+        left_zone = left_zone.child(ui_sign::toolbar_button(s, p));
+    }
 
     // Center unified island: Page navigation | Zoom | Fit presets
     let prev_btn = icon_btn(p, "prev", "\u{2039}", false, |s, _| s.step_page(-1));
@@ -1764,7 +1776,7 @@ fn viewport(s: &Viewer, p: &Palette, i: usize, t: &DocTab) -> El {
         .min_h(0.0)
         .fill(p.stage)
         .clip_soft(0.0)
-        .cursor(vp_cursor)
+        .cursor(ui_sign::viewport_cursor(s, t).unwrap_or(vp_cursor))
         // Pages and tiles must land exactly where layout puts them: no implicit layout springs.
         .instant_changes()
         .scroll_xy()
@@ -1802,6 +1814,9 @@ fn viewport(s: &Viewer, p: &Palette, i: usize, t: &DocTab) -> El {
         .on_drag(move |s: &mut Viewer, drag: &mut Drag, tx: &mut Tx| {
             if drag.phase == Phase::Down {
                 s.focus_pane(i);
+            }
+            if ui_sign::viewport_drag(s, drag) {
+                return;
             }
             let pane = s.pane_at(i);
             let Some(t) = s.tabs.get_mut(s.split.panes[i].tab_id) else {
@@ -1922,6 +1937,8 @@ fn viewport(s: &Viewer, p: &Palette, i: usize, t: &DocTab) -> El {
                 .image_filter(ImageFilter::Nearest),
         );
     }
+
+    ui_sign::page_overlays(s, p, t, &mut items);
 
     vp = vp.child(
         el().key(format!("content-{i}"))
@@ -2094,9 +2111,11 @@ fn view_inner(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
         .child(tab_bar(s, &p))
         .child(toolbar(s, &p))
         .child(el().w_full().h(1.0).fill(p.hairline))
+        .children(ui_sign::bar(s, &p))
         .child(body)
         .child(el().w_full().h(1.0).fill(p.hairline))
-        .child(status_bar(s, &p));
+        .child(status_bar(s, &p))
+        .children(ui_sign::modal(s, &p));
     // Password modals are drawn above everything else.
     match password::overlay(s, &p) {
         Some(overlay) => root.child(overlay),
@@ -2178,6 +2197,9 @@ pub fn run() {
             ("split", scene_split),
             ("password", password::scene_password),
             ("proteggi", password::scene_protect),
+            ("firma", ui_sign::scene_firma),
+            ("firma-crea", ui_sign::scene_crea),
+            ("firma-digita", ui_sign::scene_digita),
         ],
         setup: Some(setup),
         poll: Some(poll),

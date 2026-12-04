@@ -8,6 +8,7 @@ Native Windows desktop PDF viewer written in Rust with a **zero-external-depende
 - **Zero-lag continuous tiled rendering** (`src/engine.rs`, `src/ui.rs`): lazy display lists, 512 px tiles with `ImageFilter::Nearest`, 480 px low-res previews, scaled zoom stand-ins, parallel image pre-decoding, stale job cancellation, bounded LRU caches (256 MB tiles, 256 MB decoded images, 96 MB display lists).
 - **Tabs for several PDFs at once** (`src/tab.rs`): every document lives in its own `DocTab` with its scroll position, zoom, fit mode, current page and rendered tiles, all preserved when switching; opening a PDF that is already open focuses its tab; several files can be dropped on the window or passed on the command line; tile, preview and decoded-image memory is budgeted across all tabs, background tabs paying first.
 - **Windows-style split view** (`src/split.rs`): two documents side by side (or stacked) in independent panes, each with its own scroll, zoom and fit; a toolbar layout picker (Singolo / Affiancato / Impilato) with **Scambia**, **Sincronizza** (synchronised scrolling) and close; Windows 11-style snap zones when a tab is dragged onto the workspace; a draggable divider (20–80%, double click for 50/50); pane headers with a focus indicator, so the shared toolbar and thumbnails always drive the focused pane; both panes render concurrently through `Engine::set_wanted_multi`.
+- **Sign a PDF ("Firma")** (`src/sign.rs`, `src/pdf/sign_write.rs`, `src/ui_sign.rs`): draw a signature freehand or type it in a cursive / block stroke font, keep a library of signatures in `%LOCALAPPDATA%\fast-pdf\signatures.dat`, click on a page to place one, drag to move, pull the corner handle to resize, then **Salva PDF firmato…** writes `<name>_firmato.pdf` as a standards-compliant incremental update (classic and stream XRef, `/CropBox`, `/Rotate`, `/UserUnit`) with the ink embedded as resolution-independent vector paths. These are visual (ink) signatures, not cryptographic digital signatures.
 - **Password-protected PDFs, still `std` only** (`src/pdf/crypto.rs`, `src/pdf/writer.rs`): opens documents encrypted with the Standard security handler (RC4 40/128-bit, AES-128, AES-256 — V1/R2 through V5/R6, crypt filters, `/EncryptMetadata`) using either the user or the owner password, and exports a protected copy (AES-256 by default, or AES-128) with permissions, a fresh `/ID` and random salts/IVs from `BCryptGenRandom`. MD5, RC4, SHA-2 and AES are implemented in-tree and tested against the RFC/NIST vectors.
 - **Native Windows desktop UI**: Studio Graphite theme, password prompt and "Proteggi" export dialog, unified navigation/zoom toolbar, virtualized auto-following thumbnail sidebar, pointer-anchored `Ctrl+Wheel` zoom, click-drag panning, double-click zoom, drag-and-drop PDF opening, raw Win32 FFI Open/Save File dialogs (`GetOpenFileNameW`/`GetSaveFileNameW`), and Monitor 1 launch positioning.
 
@@ -27,9 +28,12 @@ cargo build --release
 .\target\release\fast-pdf.exe --text file.pdf --page 1
 .\target\release\fast-pdf.exe --snap out.png --scene catalogo --settle --size 1440x900
 .\target\release\fast-pdf.exe --snap split.png --scene split --settle --size 1440x900
+.\target\release\fast-pdf.exe --snap firma.png --scene firma --settle   # also: firma-crea, firma-digita
 ```
 
-Headless scenes: `iron`, `domino`, `catalogo`, `tecniche`, `onda`, `zoom`, `tabs`, `split`, `password`, `proteggi`.
+Headless scenes: `iron`, `domino`, `catalogo`, `tecniche`, `onda`, `zoom`, `tabs`, `split`, `password`, `proteggi`, `firma`, `firma-crea`, `firma-digita`.
+
+Environment overrides for automation: `PDFRS_SIGNATURES=<file>` (signature library location) and `PDFRS_SIGN_SAVE_AS=<file.pdf>` (save the signed PDF there without showing the Save dialog).
 
 ### Password-Protected PDFs
 
@@ -51,3 +55,8 @@ In the viewer, an encrypted document opens a password prompt automatically, and 
 - `Ctrl+T` New tab · `Ctrl+W` Close tab · `Ctrl+Tab` / `Ctrl+PageDown` Next tab · `Ctrl+Shift+Tab` / `Ctrl+PageUp` Previous tab · `Ctrl+1`..`Ctrl+9` Go to tab 1..9 · middle click closes a tab
 - `Ctrl+\` Toggle side-by-side split · `Ctrl+Shift+\` Toggle stacked split · `Ctrl+Alt+Left` / `Ctrl+Alt+Right` (or `Alt+Shift+Left` / `Alt+Shift+Right`) Focus the left/right pane, or snap the active tab to that side when the view is not split
 - Drag a tab onto the workspace to snap it left/right (top/bottom near the edges) · drag the divider to resize, double click it for 50/50 · click or scroll inside a pane to focus it
+- Sign Mode: `Delete` / `Backspace` Remove the selected signature · `Esc` Cancel placement / deselect
+
+## Acknowledgements
+
+The typed-signature styles use the Hershey Script Simplex and Roman Simplex stroke fonts. The Hershey Fonts were originally created by Dr. A. V. Hershey while working at the U. S. National Bureau of Standards; the format of the font data was originally created by James Hurt, Cognition, Inc., 900 Technology Park Drive, Billerica, MA 01821.

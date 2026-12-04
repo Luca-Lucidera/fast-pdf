@@ -11,8 +11,9 @@ use super::geom::Matrix;
 use super::inflate;
 use super::object::{Dict, Lexer, Obj, Stream, Token};
 
-#[derive(Clone, Copy, Debug)]
-enum XrefEntry {
+/// Where an indirect object lives in the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XrefEntry {
     Free,
     /// An object stored at a file offset. The generation number takes part in the derivation
     /// of the per-object decryption key.
@@ -70,6 +71,9 @@ pub struct PageInfo {
     pub crop_box: [f64; 4],
     pub rotate: i32,
     pub user_unit: f64,
+    /// Object number and generation of the page dictionary (`None` when it sits directly
+    /// inside its parent's `/Kids`).
+    pub obj_ref: Option<(u32, u16)>,
 }
 
 impl PageInfo {
@@ -706,6 +710,11 @@ impl Document {
         self.xref.len()
     }
 
+    /// Cross-reference entry of object `num` (`Free` when unknown).
+    pub fn xref_entry(&self, num: u32) -> XrefEntry {
+        self.xref.get(num as usize).copied().unwrap_or(XrefEntry::Free)
+    }
+
     /// Follows indirect references until a direct object is reached.
     pub fn resolve(&self, obj: &Obj) -> Obj {
         let mut cur = obj.clone();
@@ -892,7 +901,11 @@ impl Document {
                     crop = [0.0, 0.0, 612.0, 792.0];
                 }
                 let user_unit = self.get_num(&d, "UserUnit").filter(|u| *u > 0.0).unwrap_or(1.0);
-                out.push(PageInfo { dict: d.clone(), resources: inh.resources.clone(), crop_box: crop, rotate: inh.rotate, user_unit });
+                let obj_ref = match &node {
+                    Obj::Ref(n, g) => Some((*n, *g)),
+                    _ => None,
+                };
+                out.push(PageInfo { dict: d.clone(), resources: inh.resources.clone(), crop_box: crop, rotate: inh.rotate, user_unit, obj_ref });
             }
         }
         self.pages = out;
