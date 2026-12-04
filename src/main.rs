@@ -1,0 +1,18 @@
+//! pdfrs — a native PDF viewer whose whole PDF stack is written from scratch on `std`.
+
+mod cli;
+mod engine;
+mod pdf;
+mod png;
+mod sys;
+#[cfg(test)]
+mod tests;
+mod ui;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = cli::run(&args) {
+        std::process::exit(code);
+    }
+    ui::run();
+}

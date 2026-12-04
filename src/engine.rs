@@ -1,0 +1,371 @@
+//! Background rendering engine: a `std::thread` worker pool with a priority queue, stale-job
+//! cancellation, in-flight de-duplication and a bounded LRU of page display lists.
+//!
+//! The UI thread never parses, decodes or rasterizes: it only describes what it wants
+//! (`set_wanted`) and drains finished results (`drain`).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Instant;
+
+use crate::pdf::content::DisplayList;
+use crate::pdf::geom::IRect;
+use crate::pdf::render;
+use crate::pdf::Pdf;
+
+/// Tile edge in device pixels.
+pub const TILE: u32 = 512;
+/// Budget of the display-list cache.
+const DL_BUDGET: usize = 96 << 20;
+const DL_MAX: usize = 48;
+/// Helper threads a single job may use to decode the images it needs in parallel.
+const DECODE_THREADS: usize = 8;
+
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum JobKey {
+    /// Low-resolution whole-page render (thumbnail and placeholder).
+    Preview { page: u32 },
+    /// One tile of a page at `scale` (device pixels per point, in 1/1000).
+    Tile { page: u32, scale: u32, tx: u32, ty: u32 },
+}
+
+struct DlEntry {
+    slot: Arc<OnceLock<Arc<DisplayList>>>,
+    used: u64,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct DlCache {
+    map: HashMap<usize, DlEntry>,
+    tick: u64,
+    bytes: usize,
+}
+
+/// An open document with its per-page display-list cache.
+pub struct DocState {
+    pub pdf: Pdf,
+    pub path: String,
+    pub name: String,
+    pub generation: u64,
+    /// Page sizes in points.
+    pub sizes: Vec<(f32, f32)>,
+    pub open_ms: f64,
+    dls: Mutex<DlCache>,
+}
+
+impl DocState {
+    pub fn open(path: &str, generation: u64) -> Result<DocState, String> {
+        let t = Instant::now();
+        let pdf = Pdf::open(path)?;
+        if pdf.page_count() == 0 {
+            return Err(format!("{path}: nessuna pagina"));
+        }
+        let sizes = (0..pdf.page_count()).map(|i| pdf.page_size(i)).collect();
+        let name = std::path::Path::new(path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
+        Ok(DocState { pdf, path: path.to_string(), name, generation, sizes, open_ms: t.elapsed().as_secs_f64() * 1000.0, dls: Mutex::new(DlCache::default()) })
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.sizes.len()
+    }
+
+    /// Returns the display list of `page`, interpreting it at most once even under concurrent
+    /// requests. The second value is the interpretation time when this call did the work.
+    pub fn display_list(&self, page: usize) -> (Arc<DisplayList>, Option<f64>) {
+        let slot = {
+            let mut g = self.dls.lock().unwrap();
+            g.tick += 1;
+            let tick = g.tick;
+            let e = g.map.entry(page).or_insert_with(|| DlEntry { slot: Arc::new(OnceLock::new()), used: tick, bytes: 0 });
+            e.used = tick;
+            e.slot.clone()
+        };
+        if let Some(d) = slot.get() {
+            return (d.clone(), None);
+        }
+        let mut spent = None;
+        let dl = slot
+            .get_or_init(|| {
+                let t = Instant::now();
+                let d = Arc::new(self.pdf.display_list(page, false));
+                spent = Some(t.elapsed().as_secs_f64() * 1000.0);
+                d
+            })
+            .clone();
+        if spent.is_some() {
+            let mut g = self.dls.lock().unwrap();
+            let bytes = dl.bytes().max(1);
+            let mut added = false;
+            if let Some(e) = g.map.get_mut(&page) {
+                if e.bytes == 0 {
+                    e.bytes = bytes;
+                    added = true;
+                }
+            }
+            if added {
+                g.bytes += bytes;
+            }
+            while g.bytes > DL_BUDGET || g.map.len() > DL_MAX {
+                let victim = g.map.iter().filter(|(k, e)| **k != page && e.bytes > 0).min_by_key(|(_, e)| e.used).map(|(k, _)| *k);
+                match victim {
+                    Some(k) => {
+                        if let Some(e) = g.map.remove(&k) {
+                            g.bytes -= e.bytes;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+        (dl, spent)
+    }
+
+    /// Scale (px/pt) of the preview render of `page`: roughly constant pixel area.
+    pub fn preview_scale(&self, page: usize) -> f32 {
+        let (w, h) = self.sizes.get(page).copied().unwrap_or((595.0, 842.0));
+        (130_000.0 / (w * h).max(1.0)).sqrt().min(1.0)
+    }
+
+    /// Size in device pixels of `page` at `scale` px/pt.
+    pub fn page_px(&self, page: usize, scale: f32) -> (i32, i32) {
+        let (w, h) = self.sizes.get(page).copied().unwrap_or((595.0, 842.0));
+        (((w * scale).round() as i32).max(1), ((h * scale).round() as i32).max(1))
+    }
+}
+
+pub enum Msg {
+    Opened { generation: u64, result: Result<Arc<DocState>, String> },
+    Tile { generation: u64, key: JobKey, w: u32, h: u32, data: Vec<u8>, ms: f64, dl_ms: Option<f64> },
+    Preview { generation: u64, page: u32, w: u32, h: u32, data: Vec<u8> },
+}
+
+struct Job {
+    key: JobKey,
+    prio: u32,
+    doc: Arc<DocState>,
+}
+
+#[derive(Default)]
+struct Sched {
+    /// Sorted by descending priority value: the most urgent job is at the end.
+    queue: Vec<Job>,
+    running: HashMap<JobKey, (u64, Arc<AtomicBool>)>,
+}
+
+struct Shared {
+    sched: Mutex<Sched>,
+    cv: Condvar,
+    out: Mutex<Vec<Msg>>,
+    waker: Mutex<Option<Waker>>,
+    shutdown: AtomicBool,
+    pub done: AtomicU64,
+    pub cancelled: AtomicU64,
+    busy: AtomicUsize,
+}
+
+pub struct Engine {
+    shared: Arc<Shared>,
+    pub threads: usize,
+}
+
+/// Executes one job. Returns `None` when it was cancelled.
+fn execute(doc: &DocState, key: JobKey, cancel: Option<&AtomicBool>) -> Option<Msg> {
+    match key {
+        JobKey::Preview { page } => {
+            let (dl, _) = doc.display_list(page as usize);
+            let s = doc.preview_scale(page as usize);
+            let (w, h) = doc.page_px(page as usize, s);
+            let area = IRect::new(0, 0, w, h);
+            render::predecode(&doc.pdf, &dl, s, area, DECODE_THREADS, cancel);
+            let data = render::render(&doc.pdf, &dl, s, area, cancel)?;
+            Some(Msg::Preview { generation: doc.generation, page, w: w as u32, h: h as u32, data })
+        }
+        JobKey::Tile { page, scale, tx, ty } => {
+            let (dl, dl_ms) = doc.display_list(page as usize);
+            if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                return None;
+            }
+            let s = scale as f32 / 1000.0;
+            let (pw, ph) = doc.page_px(page as usize, s);
+            let t = TILE as i32;
+            let area = IRect::new(tx as i32 * t, ty as i32 * t, ((tx as i32 + 1) * t).min(pw), ((ty as i32 + 1) * t).min(ph));
+            if area.is_empty() {
+                return None;
+            }
+            let t0 = Instant::now();
+            render::predecode(&doc.pdf, &dl, s, area, DECODE_THREADS, cancel);
+            let data = render::render(&doc.pdf, &dl, s, area, cancel)?;
+            Some(Msg::Tile { generation: doc.generation, key, w: area.width() as u32, h: area.height() as u32, data, ms: t0.elapsed().as_secs_f64() * 1000.0, dl_ms })
+        }
+    }
+}
+
+impl Engine {
+    pub fn new(threads: usize) -> Engine {
+        let shared = Arc::new(Shared {
+            sched: Mutex::new(Sched::default()),
+            cv: Condvar::new(),
+            out: Mutex::new(Vec::new()),
+            waker: Mutex::new(None),
+            shutdown: AtomicBool::new(false),
+            done: AtomicU64::new(0),
+            cancelled: AtomicU64::new(0),
+            busy: AtomicUsize::new(0),
+        });
+        for i in 0..threads {
+            let sh = shared.clone();
+            let _ = std::thread::Builder::new().name(format!("pdf-worker-{i}")).stack_size(4 << 20).spawn(move || worker(sh));
+        }
+        Engine { shared, threads }
+    }
+
+    /// Default worker count: leave one core to the UI thread.
+    pub fn default_threads() -> usize {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).saturating_sub(1).clamp(1, 32)
+    }
+
+    pub fn set_waker(&self, w: Waker) {
+        *self.shared.waker.lock().unwrap() = Some(w);
+    }
+
+    /// Opens a document off the UI thread; the result arrives as `Msg::Opened`.
+    pub fn open(&self, path: String, generation: u64) {
+        let sh = self.shared.clone();
+        let _ = std::thread::Builder::new().name("pdf-open".into()).spawn(move || {
+            let result = DocState::open(&path, generation).map(Arc::new);
+            sh.out.lock().unwrap().push(Msg::Opened { generation, result });
+            sh.wake();
+        });
+    }
+
+    /// Replaces the set of wanted jobs. Queued jobs that are no longer wanted are dropped and
+    /// running ones are cancelled; jobs already running stay untouched.
+    pub fn set_wanted(&self, doc: &Arc<DocState>, wanted: &[(JobKey, u32)]) {
+        let mut g = self.shared.sched.lock().unwrap();
+        let keys: HashSet<JobKey> = wanted.iter().map(|(k, _)| *k).collect();
+        let mut dropped = 0u64;
+        for (k, (generation, flag)) in g.running.iter() {
+            if *generation != doc.generation || !keys.contains(k) {
+                if !flag.swap(true, Ordering::Relaxed) {
+                    dropped += 1;
+                }
+            }
+        }
+        dropped += g.queue.iter().filter(|j| !keys.contains(&j.key) || j.doc.generation != doc.generation).count() as u64;
+        let mut queue: Vec<Job> = Vec::with_capacity(wanted.len());
+        for (k, prio) in wanted {
+            let active = matches!(g.running.get(k), Some((generation, flag)) if *generation == doc.generation && !flag.load(Ordering::Relaxed));
+            if !active {
+                queue.push(Job { key: *k, prio: *prio, doc: doc.clone() });
+            }
+        }
+        queue.sort_by(|a, b| b.prio.cmp(&a.prio));
+        g.queue = queue;
+        drop(g);
+        if dropped > 0 {
+            self.shared.cancelled.fetch_add(dropped, Ordering::Relaxed);
+        }
+        self.shared.cv.notify_all();
+    }
+
+    /// Drops every queued job and cancels the running ones.
+    pub fn clear(&self) {
+        let mut g = self.shared.sched.lock().unwrap();
+        g.queue.clear();
+        for (_, flag) in g.running.values() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn drain(&self) -> Vec<Msg> {
+        std::mem::take(&mut *self.shared.out.lock().unwrap())
+    }
+
+    /// (queued, running)
+    pub fn load(&self) -> (usize, usize) {
+        let g = self.shared.sched.lock().unwrap();
+        (g.queue.len(), self.shared.busy.load(Ordering::Relaxed))
+    }
+
+    pub fn cancelled(&self) -> u64 {
+        self.shared.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// Runs a job on the calling thread (headless / deterministic rendering).
+    pub fn run_inline(doc: &DocState, key: JobKey) -> Option<Msg> {
+        execute(doc, key, None)
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::Relaxed);
+        self.clear();
+        self.shared.cv.notify_all();
+    }
+}
+
+impl Shared {
+    fn wake(&self) {
+        let w = self.waker.lock().unwrap().clone();
+        if let Some(w) = w {
+            w();
+        }
+    }
+}
+
+fn worker(sh: Arc<Shared>) {
+    loop {
+        let (job, flag) = {
+            let mut g = sh.sched.lock().unwrap();
+            loop {
+                if sh.shutdown.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(job) = g.queue.pop() {
+                    let flag = Arc::new(AtomicBool::new(false));
+                    g.running.insert(job.key, (job.doc.generation, flag.clone()));
+                    break (job, flag);
+                }
+                g = sh.cv.wait(g).unwrap();
+            }
+        };
+        sh.busy.fetch_add(1, Ordering::Relaxed);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(&job.doc, job.key, Some(&flag)))).unwrap_or(None);
+        sh.busy.fetch_sub(1, Ordering::Relaxed);
+        {
+            let mut g = sh.sched.lock().unwrap();
+            if matches!(g.running.get(&job.key), Some((_, f)) if Arc::ptr_eq(f, &flag)) {
+                g.running.remove(&job.key);
+            }
+        }
+        match result {
+            Some(msg) if !flag.load(Ordering::Relaxed) => {
+                sh.done.fetch_add(1, Ordering::Relaxed);
+                sh.out.lock().unwrap().push(msg);
+                sh.wake();
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_keys_hash_and_compare() {
+        let a = JobKey::Tile { page: 1, scale: 1500, tx: 0, ty: 2 };
+        let b = JobKey::Tile { page: 1, scale: 1500, tx: 0, ty: 2 };
+        let c = JobKey::Preview { page: 1 };
+        let mut set = HashSet::new();
+        set.insert(a);
+        assert!(set.contains(&b));
+        assert!(!set.contains(&c));
+    }
+}

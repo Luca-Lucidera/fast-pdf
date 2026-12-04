@@ -1,0 +1,381 @@
+//! Command-line modes: `--info`, `--text`, `--render-png`, `--bench`.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use crate::pdf::geom::IRect;
+use crate::pdf::render::{predecode, render_page};
+use crate::pdf::Pdf;
+use crate::{png, sys};
+
+pub const BENCH_FILES: [&str; 4] = ["IT-Iron-Planter-WEB.pdf", "Catalogo-Domino-2026-light.pdf", "IT-Informazioni-Tecniche-Complementi-dArredo-2025-WEB.pdf", "IT-OndaDomino-2025_compressed.pdf"];
+
+/// Locates the benchmark directory (next to the project, or via `PDFRS_BENCH_DIR`).
+pub fn bench_dir() -> Option<std::path::PathBuf> {
+    if let Ok(d) = std::env::var("PDFRS_BENCH_DIR") {
+        let p = std::path::PathBuf::from(d);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let mut starts: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        starts.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        starts.push(exe);
+    }
+    starts.push(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    for s in starts {
+        let mut cur: Option<&std::path::Path> = Some(&s);
+        while let Some(c) = cur {
+            let cand = c.join("benchmarks");
+            if cand.join(BENCH_FILES[0]).is_file() {
+                return Some(cand);
+            }
+            cur = c.parent();
+        }
+    }
+    None
+}
+
+pub fn bench_paths() -> Vec<String> {
+    match bench_dir() {
+        Some(d) => BENCH_FILES.iter().map(|f| d.join(f).to_string_lossy().to_string()).filter(|p| std::path::Path::new(p).is_file()).collect(),
+        None => Vec::new(),
+    }
+}
+
+struct Args {
+    flags: Vec<(String, Option<String>)>,
+    positional: Vec<String>,
+}
+
+impl Args {
+    fn parse(args: &[String], valued: &[&str]) -> Args {
+        let mut flags = Vec::new();
+        let mut positional = Vec::new();
+        let mut i = 0;
+        while i < args.len() {
+            let a = &args[i];
+            if let Some(name) = a.strip_prefix("--") {
+                if let Some((k, v)) = name.split_once('=') {
+                    flags.push((k.to_string(), Some(v.to_string())));
+                } else if valued.contains(&name) && i + 1 < args.len() {
+                    flags.push((name.to_string(), Some(args[i + 1].clone())));
+                    i += 1;
+                } else {
+                    flags.push((name.to_string(), None));
+                }
+            } else {
+                positional.push(a.clone());
+            }
+            i += 1;
+        }
+        Args { flags, positional }
+    }
+    fn get(&self, k: &str) -> Option<&str> {
+        self.flags.iter().find(|(n, _)| n == k).and_then(|(_, v)| v.as_deref())
+    }
+    fn num<T: std::str::FromStr>(&self, k: &str) -> Option<T> {
+        self.get(k).and_then(|v| v.parse().ok())
+    }
+}
+
+fn ms(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}
+
+/// Runs a CLI mode if one was requested. Returns the process exit code, or `None` to start the UI.
+pub fn run(args: &[String]) -> Option<i32> {
+    let mode = args.iter().find(|a| matches!(a.as_str(), "--info" | "--text" | "--render-png" | "--bench" | "--profile-images" | "--help" | "-h"))?;
+    let a = Args::parse(args, &["page", "pages", "scale", "width", "out", "out-dir", "threads", "info", "text", "render-png", "repeat", "profile-images"]);
+    let code = match mode.as_str() {
+        "--help" | "-h" => {
+            println!(
+                "pdfrs - visualizzatore PDF nativo (motore PDF scritto da zero)\n\n\
+                 USO:\n  pdfrs [file.pdf]                         apre l'interfaccia grafica\n  \
+                 pdfrs --info <file.pdf>                  struttura del documento\n  \
+                 pdfrs --text <file.pdf> [--page N]       estrae il testo\n  \
+                 pdfrs --render-png <file.pdf> [--page N | --pages A-B | --pages all]\n                    \
+                 [--scale S | --width PX] [--out file.png | --out-dir dir]\n  \
+                 pdfrs --bench [file.pdf ...] [--scale S] [--threads N]\n  \
+                 pdfrs --snap out.png [--scene iron|catalogo|tecniche|onda|zoom] [--settle] [--size WxH]\n                    \
+                 istantanea PNG dell'interfaccia senza finestra (strumenti headless di Rune)\n\n\
+                 TASTIERA:\n  \
+                 Ctrl+O apri   Ctrl+G vai alla pagina   Ctrl+B miniature   Alt+1..4 PDF di benchmark\n  \
+                 + / - zoom   Ctrl+0 100%   W adatta larghezza   P adatta pagina   Ctrl+rotella zoom sul puntatore\n  \
+                 frecce, PagSu/PagGiu, Spazio, Home/Fine scorrimento e navigazione\n\n\
+                 AMBIENTE:\n  \
+                 PDFRS_BENCH_DIR  cartella dei PDF di benchmark    PDFRS_TRACE=1  HUD anche su stderr\n"
+            );
+            0
+        }
+        "--info" => info(&a),
+        "--text" => text(&a),
+        "--render-png" => render_png(&a),
+        "--profile-images" => profile_images(&a),
+        _ => bench(&a),
+    };
+    Some(code)
+}
+
+fn input(a: &Args, flag: &str) -> Option<String> {
+    a.get(flag).map(|s| s.to_string()).or_else(|| a.positional.first().cloned())
+}
+
+fn open(a: &Args, flag: &str) -> Result<(String, Pdf), i32> {
+    let Some(path) = input(a, flag) else {
+        eprintln!("errore: manca il percorso del PDF");
+        return Err(2);
+    };
+    match Pdf::open(&path) {
+        Ok(p) => Ok((path, p)),
+        Err(e) => {
+            eprintln!("errore: {e}");
+            Err(1)
+        }
+    }
+}
+
+fn info(a: &Args) -> i32 {
+    let t = Instant::now();
+    let (path, pdf) = match open(a, "info") {
+        Ok(v) => v,
+        Err(c) => return c,
+    };
+    println!("file:      {path}");
+    println!("apertura:  {:.2} ms", ms(t));
+    println!("versione:  {}{}", pdf.doc.version, if pdf.doc.rebuilt { " (xref ricostruita)" } else { "" });
+    println!("oggetti:   {}", pdf.doc.object_count());
+    println!("pagine:    {}", pdf.page_count());
+    for key in ["Title", "Author", "Creator", "Producer"] {
+        if let Some(v) = pdf.doc.info_string(key) {
+            println!("{key:<10} {v}");
+        }
+    }
+    for i in 0..pdf.page_count() {
+        let (w, h) = pdf.page_size(i);
+        let t = Instant::now();
+        let dl = pdf.display_list(i, false);
+        println!("  pagina {:>3}: {:>8.2} x {:<8.2} pt  elementi {:>6}  clip {:>5}  glifi {:>6}  immagini {:>4}  tracciati {:>6}  ({:.1} ms)", i + 1, w, h, dl.items.len(), dl.clips.len(), dl.glyph_count, dl.image_count, dl.path_count, ms(t));
+    }
+    0
+}
+
+fn text(a: &Args) -> i32 {
+    let (_, pdf) = match open(a, "text") {
+        Ok(v) => v,
+        Err(c) => return c,
+    };
+    let pages: Vec<usize> = match a.num::<usize>("page") {
+        Some(p) => vec![p.saturating_sub(1)],
+        None => (0..pdf.page_count()).collect(),
+    };
+    for p in pages {
+        let dl = pdf.display_list(p, true);
+        println!("----- pagina {} -----", p + 1);
+        println!("{}", dl.text);
+    }
+    0
+}
+
+fn page_list(a: &Args, count: usize) -> Vec<usize> {
+    if let Some(p) = a.num::<usize>("page") {
+        return vec![p.clamp(1, count.max(1)) - 1];
+    }
+    match a.get("pages") {
+        Some("all") => (0..count).collect(),
+        Some(spec) => {
+            let mut out = Vec::new();
+            for part in spec.split(',') {
+                if let Some((lo, hi)) = part.split_once('-') {
+                    let lo = lo.trim().parse::<usize>().unwrap_or(1).max(1);
+                    let hi = hi.trim().parse::<usize>().unwrap_or(count).min(count);
+                    out.extend((lo..=hi).map(|p| p - 1));
+                } else if let Ok(p) = part.trim().parse::<usize>() {
+                    if p >= 1 && p <= count {
+                        out.push(p - 1);
+                    }
+                }
+            }
+            out
+        }
+        None => vec![0],
+    }
+}
+
+fn render_png(a: &Args) -> i32 {
+    let (path, pdf) = match open(a, "render-png") {
+        Ok(v) => v,
+        Err(c) => return c,
+    };
+    let pages = page_list(a, pdf.page_count());
+    let stem = std::path::Path::new(&path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "page".into());
+    let out_dir = a.get("out-dir").unwrap_or(".").to_string();
+    for &p in &pages {
+        let (pw, _) = pdf.page_size(p);
+        let scale = match a.num::<f32>("width") {
+            Some(w) => w / pw,
+            None => a.num::<f32>("scale").unwrap_or(1.5),
+        };
+        let t0 = Instant::now();
+        let dl = pdf.display_list(p, false);
+        let t_dl = ms(t0);
+        let t1 = Instant::now();
+        let (w, h, rgba) = render_page(&pdf, &dl, scale);
+        let t_r = ms(t1);
+        let out = match a.get("out") {
+            Some(o) if pages.len() == 1 => o.to_string(),
+            _ => format!("{out_dir}/{stem}-p{:03}.png", p + 1),
+        };
+        if let Err(e) = png::write(&out, w, h, &rgba) {
+            eprintln!("errore: {e}");
+            return 1;
+        }
+        let dec = pdf.image_cache.decode_nanos.swap(0, Ordering::Relaxed) as f64 / 1e6;
+        let miss = pdf.image_cache.misses.swap(0, Ordering::Relaxed);
+        println!("pagina {:>3}: {w}x{h} px  display list {t_dl:.1} ms  raster {t_r:.1} ms (di cui decodifica di {miss} immagini {dec:.1} ms)  -> {out}", p + 1);
+    }
+    0
+}
+
+/// Renders every page of `pdf` on `threads` workers; returns (megapixels, per-page ms).
+fn render_all(pdf: &Pdf, scale: f32, threads: usize) -> (f64, Vec<f64>) {
+    let n = pdf.page_count();
+    let next = AtomicUsize::new(0);
+    let results = std::sync::Mutex::new(vec![0.0f64; n]);
+    let pixels = AtomicUsize::new(0);
+    // Threads left over when there are fewer pages than workers decode images within a page.
+    let inner = if threads > 1 { (threads / n.clamp(1, threads)).max(1) } else { 1 };
+    std::thread::scope(|s| {
+        for _ in 0..threads.clamp(1, n.max(1)) {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= n {
+                    break;
+                }
+                let t = Instant::now();
+                let dl = pdf.display_list(i, false);
+                if inner > 1 {
+                    // Same path as the viewer: the images of one page are decoded in parallel.
+                    let area = IRect::new(0, 0, (dl.width * scale).ceil() as i32, (dl.height * scale).ceil() as i32);
+                    predecode(pdf, &dl, scale, area, inner, None);
+                }
+                let (w, h, data) = render_page(pdf, &dl, scale);
+                std::hint::black_box(&data);
+                pixels.fetch_add(w * h, Ordering::Relaxed);
+                results.lock().unwrap()[i] = ms(t);
+            });
+        }
+    });
+    (pixels.load(Ordering::Relaxed) as f64 / 1e6, results.into_inner().unwrap())
+}
+
+fn bench(a: &Args) -> i32 {
+    let files: Vec<String> = if a.positional.is_empty() { bench_paths() } else { a.positional.clone() };
+    if files.is_empty() {
+        eprintln!("errore: nessun PDF di benchmark trovato (passa i file o imposta PDFRS_BENCH_DIR)");
+        return 2;
+    }
+    let scale = a.num::<f32>("scale").unwrap_or(1.5);
+    let threads = a.num::<usize>("threads").unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
+    println!("pdfrs benchmark - scala {scale} ({:.0} dpi), {threads} thread, build {}", scale * 72.0, if cfg!(debug_assertions) { "debug" } else { "release" });
+    println!();
+    let mut failed = false;
+    for f in &files {
+        let name = std::path::Path::new(f).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        // -- open (best of 5, includes reading the file from disk cache)
+        let mut open_ms = f64::MAX;
+        for _ in 0..5 {
+            let t = Instant::now();
+            match Pdf::open(f) {
+                Ok(p) => {
+                    std::hint::black_box(&p);
+                    open_ms = open_ms.min(ms(t));
+                }
+                Err(e) => {
+                    eprintln!("{name}: errore: {e}");
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        let Ok(pdf) = Pdf::open(f) else { continue };
+        let n = pdf.page_count();
+        // -- first page, cold caches
+        let t = Instant::now();
+        let dl = pdf.display_list(0, false);
+        let first_dl = ms(t);
+        let t = Instant::now();
+        let (w, h, _px) = render_page(&pdf, &dl, scale);
+        let first_render = ms(t);
+        // -- first page preview (low resolution, cold)
+        let cold = Pdf::open(f).unwrap();
+        let t = Instant::now();
+        let dlp = cold.display_list(0, false);
+        let pscale = 240.0 / dlp.width;
+        let _ = render_page(&cold, &dlp, pscale);
+        let preview_ms = ms(t);
+        drop(cold);
+        // -- first page again, warm caches
+        let t = Instant::now();
+        let _ = render_page(&pdf, &dl, scale);
+        let warm = ms(t);
+        drop(dl);
+        // -- whole document, sequential, fresh caches
+        let seq_pdf = Pdf::open(f).unwrap();
+        let t = Instant::now();
+        let (mp, per_page) = render_all(&seq_pdf, scale, 1);
+        let seq_ms = ms(t);
+        drop(seq_pdf);
+        // -- whole document, parallel, fresh caches
+        let par_pdf = Pdf::open(f).unwrap();
+        let t = Instant::now();
+        let (_, _) = render_all(&par_pdf, scale, threads);
+        let par_ms = ms(t);
+        let cache_mb = par_pdf.image_cache.bytes() as f64 / 1048576.0;
+        let (ws, peak) = sys::memory_mb();
+        drop(par_pdf);
+        let slowest = per_page.iter().cloned().fold(0.0, f64::max);
+        let mut sorted = per_page.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+        println!("{name}  ({:.1} MB, {n} pagine)", pdf.file_size as f64 / 1048576.0);
+        println!("  apertura documento ........... {open_ms:>9.2} ms");
+        println!("  prima pagina (anteprima 240px) {preview_ms:>9.2} ms   (a freddo, display list + raster)");
+        println!("  prima pagina {w}x{h} ...... {:>9.2} ms   (display list {first_dl:.1} + raster {first_render:.1}, a freddo)", first_dl + first_render);
+        println!("  prima pagina, cache calde .... {warm:>9.2} ms");
+        println!("  documento intero, 1 thread ... {seq_ms:>9.1} ms   {:.1} pag/s, {:.1} MP/s (mediana {median:.1} ms, max {slowest:.1} ms/pag)", n as f64 / (seq_ms / 1000.0), mp / (seq_ms / 1000.0));
+        println!("  documento intero, {threads:>2} thread .. {par_ms:>9.1} ms   {:.1} pag/s, {:.1} MP/s", n as f64 / (par_ms / 1000.0), mp / (par_ms / 1000.0));
+        println!("  memoria: working set {ws:.0} MB (picco del processo {peak:.0} MB), cache immagini {cache_mb:.0} MB");
+        println!();
+        drop(pdf);
+    }
+    if failed {
+        1
+    } else {
+        0
+    }
+}
+
+/// Diagnostic: per-image decode timings of the selected pages.
+fn profile_images(a: &Args) -> i32 {
+    let (_, pdf) = match open(a, "profile-images") {
+        Ok(v) => v,
+        Err(c) => return c,
+    };
+    let mut seen = std::collections::HashSet::new();
+    for p in page_list(a, pdf.page_count()) {
+        let dl = pdf.display_list(p, false);
+        for e in &dl.items {
+            if let crate::pdf::content::Item::Image { img, .. } | crate::pdf::content::Item::Stencil { img, .. } = &e.item {
+                if seen.insert(img.id) {
+                    let (desc, samples_ms, total_ms) = img.profile(&pdf.doc);
+                    println!("pagina {:>3}  campioni {samples_ms:>7.1} ms  totale {total_ms:>7.1} ms  {desc}", p + 1);
+                }
+            }
+        }
+    }
+    0
+}
