@@ -104,12 +104,12 @@ impl PasswordUi {
         !self.prompts.is_empty() || self.export.is_some()
     }
 
-    /// A document was installed in `tab_id` (as `generation`): resolve only the prompt that
-    /// matches this exact `(tab_id, generation)` and close an idle export dialog only if it
-    /// belonged to that tab.
+    /// A document was installed in `tab_id` (as `generation`): resolve any prompt on `tab_id`
+    /// whose generation matches or was superseded (`<= generation`), while preserving prompts
+    /// queued for other tabs, and close an idle export dialog only if it belonged to that tab.
     pub(super) fn document_opened(&mut self, tab_id: u64, generation: u64) {
-        let front_resolved = self.prompts.front().is_some_and(|p| p.tab_id == tab_id && p.generation == generation);
-        self.prompts.retain(|p| !(p.tab_id == tab_id && p.generation == generation));
+        let front_resolved = self.prompts.front().is_some_and(|p| p.tab_id == tab_id && p.generation <= generation);
+        self.prompts.retain(|p| !(p.tab_id == tab_id && p.generation <= generation));
         if front_resolved {
             self.unlock = secure_edit();
             self.set_reveal(false);
@@ -976,6 +976,17 @@ mod tests {
         let exported = Pdf::open_with_password(&out, Some("chiave")).unwrap();
         assert_eq!(exported.page_count(), 2, "exported captured 2-page doc-a, not focused 3-page doc-b");
         assert!(exported.display_list(0, true).text.contains(PAGE1_TEXT));
+
+        // R16: explicitly reloading a locked tab (e.g. after signed Save As overwrites its path
+        // with an unencrypted PDF) retires its obsolete prompt while preserving prompts for other tabs.
+        let mut v3 = viewer();
+        v3.open_path(&locked_a);
+        v3.open_path(&locked_b);
+        assert_eq!(v3.pw.prompts.len(), 2);
+        std::fs::write(&locked_a, sample_pdf()).unwrap();
+        v3.reload_signed_output(999, 999, &locked_a);
+        assert_eq!(v3.pw.prompts.len(), 1, "obsolete prompt for overwritten locked_a retired");
+        assert_eq!(v3.pw.prompts[0].name, "lock-b.pdf", "prompt for other locked tab preserved");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
