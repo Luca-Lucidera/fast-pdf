@@ -205,7 +205,17 @@ pub struct Viewer {
 }
 
 fn init() -> Viewer {
-    let sync = rune::is_headless();
+    init_with(rune::is_headless(), true)
+}
+
+/// Constructs a synchronous viewer backed exclusively by ephemeral in-memory stores
+/// (never reads or writes the user's profile on disk, never spawns worker threads).
+#[cfg(test)]
+pub(super) fn init_test() -> Viewer {
+    init_with(true, false)
+}
+
+fn init_with(sync: bool, auto_open: bool) -> Viewer {
     let threads = if sync { 0 } else { Engine::default_threads() };
     let tabs = TabSet::new();
     let split = SplitView::new(tabs.active().id, 1440.0 - SIDEBAR_W, 900.0 - TABBAR_H - TOOLBAR_H - STATUSBAR_H);
@@ -232,7 +242,7 @@ fn init() -> Viewer {
         now: 0.0,
         dialog: None,
         dialog_here: false,
-        bench: cli::bench_paths(),
+        bench: if auto_open { cli::bench_paths() } else { Vec::new() },
         title: APP_TITLE.to_string(),
         trace: std::env::var_os("PDFRS_TRACE").is_some(),
         pw: password::PasswordUi::default(),
@@ -240,6 +250,9 @@ fn init() -> Viewer {
         home: home::Home::new(sync),
     };
     put(&v.bridge.dpr, 1.0);
+    if !auto_open {
+        return v;
+    }
     // Every PDF on the command line gets a tab of its own; the first one is shown.
     let args: Vec<String> = rune::extra_args()
         .iter()
@@ -327,7 +340,7 @@ impl Viewer {
     }
 
     /// Re-opens `path` in tab `tab_id` with `password` (used by the unlock prompt).
-    fn unlock_tab_with(&mut self, tab_id: u64, path: &str, password: String) -> Option<u64> {
+    fn unlock_tab_with(&mut self, tab_id: u64, path: &str, password: String) {
         let opening = if let Some(opening) = self.tabs.reload_tab(tab_id, path) {
             opening
         } else {
@@ -336,12 +349,10 @@ impl Viewer {
             self.split.reconcile(&mut self.tabs, rail);
             opening
         };
-        let gen = match opening {
-            Opening::Load { generation, .. } => Some(generation),
-            Opening::Existing(_) => None,
-        };
+        if let Opening::Load { generation, .. } = opening {
+            self.pw.set_prompt_generation(tab_id, path, generation);
+        }
         self.start_with(opening, path, Some(password));
-        gen
     }
 
     /// Reloads the saved signed PDF into the originating tab (when still showing `origin_gen`),
@@ -365,7 +376,10 @@ impl Viewer {
                 }
             }
             (false, None) => {
-                self.open_path(path);
+                // Originating tab was closed while saving: open the saved copy in the background
+                // so focus stays on the document the user moved to.
+                let opening = self.tabs.open(path, false, self.rail_y());
+                self.start(opening, path);
             }
         }
     }

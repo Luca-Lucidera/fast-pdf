@@ -9,11 +9,13 @@
 //! `pub(super)` entry points below.
 
 use std::collections::VecDeque;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 
 use rune::{col, el, row, spacer, text, text_input, Color, Cursor, El, TextEdit, Tx};
 
 use super::{font_ui, hex, Palette, Viewer};
+use crate::engine::DocState;
+use crate::pdf::crypto::prepare_export_password;
 use crate::pdf::document::OpenError;
 use crate::pdf::writer::{export_encrypted, EncryptOptions, EncryptionAlgo, PdfPermissions};
 use crate::sys;
@@ -58,6 +60,8 @@ enum ExportEvent {
 /// State of the "Proteggi" dialog (the password fields live in [`PasswordUi`]).
 struct ExportForm {
     tab_id: u64,
+    /// Document captured when the dialog opened, so focus changes never export another PDF.
+    doc: Arc<DocState>,
     /// Name of the document being protected.
     name: String,
     algo: EncryptionAlgo,
@@ -65,7 +69,7 @@ struct ExportForm {
     allow_copy: bool,
     allow_modify: bool,
     /// Validation message of the last export attempt.
-    invalid: Option<&'static str>,
+    invalid: Option<String>,
     status: ExportStatus,
     rx: Option<mpsc::Receiver<ExportEvent>>,
 }
@@ -100,18 +104,26 @@ impl PasswordUi {
         !self.prompts.is_empty() || self.export.is_some()
     }
 
-    /// A document was installed in `tab_id` (as `generation`): resolve only a matching prompt
-    /// (leaving prompts queued for other tabs untouched) and close an idle export dialog only if
-    /// it belonged to that tab.
+    /// A document was installed in `tab_id` (as `generation`): resolve only the prompt that
+    /// matches this exact `(tab_id, generation)` and close an idle export dialog only if it
+    /// belonged to that tab.
     pub(super) fn document_opened(&mut self, tab_id: u64, generation: u64) {
-        let front_resolved = self.prompts.front().is_some_and(|p| p.tab_id == tab_id || p.generation == generation);
-        self.prompts.retain(|p| p.tab_id != tab_id && p.generation != generation);
+        let front_resolved = self.prompts.front().is_some_and(|p| p.tab_id == tab_id && p.generation == generation);
+        self.prompts.retain(|p| !(p.tab_id == tab_id && p.generation == generation));
         if front_resolved {
             self.unlock = secure_edit();
             self.set_reveal(false);
         }
         if self.export.as_ref().is_some_and(|f| !f.busy() && f.tab_id == tab_id) {
             self.close_export();
+        }
+    }
+
+    /// Stamps the active unlock prompt for `(tab_id, path)` with its new load `generation`
+    /// BEFORE the load starts so synchronous/inline completion matches the exact generation.
+    pub(super) fn set_prompt_generation(&mut self, tab_id: u64, path: &str, generation: u64) {
+        if let Some(p) = self.prompts.iter_mut().find(|p| p.tab_id == tab_id && p.path == path) {
+            p.generation = generation;
         }
     }
 
@@ -202,11 +214,7 @@ impl Viewer {
         p.busy = true;
         p.wrong = false;
         let (tab_id, path, password) = (p.tab_id, p.path.clone(), self.pw.unlock.text.clone());
-        if let Some(gen) = self.unlock_tab_with(tab_id, &path, password) {
-            if let Some(p) = self.pw.prompts.front_mut().filter(|p| p.tab_id == tab_id && p.path == path) {
-                p.generation = gen;
-            }
-        }
+        self.unlock_tab_with(tab_id, &path, password);
     }
 
     fn cancel_unlock(&mut self) {
@@ -228,7 +236,7 @@ impl Viewer {
 
     /// Opens the "Proteggi" dialog for the current document.
     pub(super) fn open_protect(&mut self) {
-        let Some(doc) = &self.tab().doc else { return };
+        let Some(doc) = self.tab().doc.clone() else { return };
         if self.pw.is_open() {
             return;
         }
@@ -237,6 +245,7 @@ impl Viewer {
         self.pw.set_reveal(false);
         self.pw.export = Some(ExportForm {
             tab_id,
+            doc,
             name,
             algo: EncryptionAlgo::Aes256,
             allow_print: true,
@@ -270,16 +279,19 @@ impl Viewer {
     /// `start_export` with the destination picked by `choose(initial_dir, default_name)`,
     /// which runs on the export thread (`None` cancels).
     fn export_with(&mut self, choose: impl FnOnce(Option<&str>, &str) -> Option<String> + Send + 'static) {
-        let Some(doc) = self.tab().doc.clone() else { return };
         let Some(form) = &mut self.pw.export else { return };
         if form.busy() {
             return;
         }
+        let doc = form.doc.clone();
         let (user, owner) = (self.pw.user.text.clone(), self.pw.owner.text.clone());
+        let scheme = form.algo.scheme();
         form.invalid = if user.is_empty() && owner.is_empty() {
-            Some("Inserisci una password utente (o solo quella proprietario, per limitare i permessi senza chiedere la password all\u{2019}apertura).")
+            Some("Inserisci una password utente (o solo quella proprietario, per limitare i permessi senza chiedere la password all\u{2019}apertura).".into())
         } else if user != self.pw.confirm.text {
-            Some("Le due password utente non coincidono.")
+            Some("Le due password utente non coincidono.".into())
+        } else if let Err(msg) = prepare_export_password(scheme, &user).and_then(|_| prepare_export_password(scheme, &owner)) {
+            Some(msg)
         } else {
             None
         };
@@ -624,7 +636,7 @@ fn export_dialog(s: &Viewer, p: &Palette, form: &ExportForm) -> El {
         body = body.opacity(0.55).inert();
     }
 
-    let status = match (&form.status, form.invalid) {
+    let status = match (&form.status, form.invalid.as_deref()) {
         (_, Some(msg)) => Some(banner("pw-export-status", msg.to_string(), p.danger)),
         (ExportStatus::Idle, None) => None,
         (ExportStatus::Choosing, None) => Some(banner("pw-export-status", "Scegli dove salvare la copia protetta\u{2026}".into(), p.accent)),
@@ -711,11 +723,9 @@ mod tests {
         path.to_string_lossy().to_string()
     }
 
-    /// A viewer that opens documents on the calling thread, as the headless mode does.
+    /// A test viewer with ephemeral stores and synchronous opens (never touches user profile).
     fn viewer() -> Viewer {
-        let mut v = super::super::init();
-        v.sync = true;
-        v
+        super::super::init_test()
     }
 
     fn type_into(edit: &mut TextEdit, value: &str) {
@@ -846,8 +856,26 @@ mod tests {
         type_into(&mut v.pw.confirm, "segreto");
         v.export_with(never);
         let form = v.pw.export.as_ref().unwrap();
-        assert_eq!(form.invalid, Some("Le due password utente non coincidono."));
+        assert_eq!(form.invalid.as_deref(), Some("Le due password utente non coincidono."));
         assert!(matches!(form.status, ExportStatus::Idle));
+
+        // R5/R12: invalid passwords (non-PDFDocEncoding for AES-128, soft-hyphen-only for AES-256)
+        // are rejected before the Save dialog opens.
+        type_into(&mut v.pw.user, "\u{00AD}");
+        type_into(&mut v.pw.confirm, "\u{00AD}");
+        v.export_with(never);
+        assert!(v.pw.export.as_ref().unwrap().invalid.is_some());
+        if let Some(f) = &mut v.pw.export {
+            f.algo = EncryptionAlgo::Aes128;
+        }
+        type_into(&mut v.pw.user, "\u{6771}\u{4EAC}");
+        type_into(&mut v.pw.confirm, "\u{6771}\u{4EAC}");
+        v.export_with(never);
+        assert!(v.pw.export.as_ref().unwrap().invalid.is_some());
+        if let Some(f) = &mut v.pw.export {
+            f.algo = EncryptionAlgo::Aes256;
+        }
+        type_into(&mut v.pw.user, "segreta");
 
         // Cancelling the Save dialog returns to the idle form.
         type_into(&mut v.pw.confirm, "segreta");
@@ -891,6 +919,63 @@ mod tests {
         assert!(matches!(v.pw.export.as_ref().unwrap().status, ExportStatus::Failed(_)));
         v.close_protect();
         assert!(v.pw.export.is_none() && v.pw.user.text.is_empty() && v.pw.confirm.text.is_empty() && !v.pw.is_open());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paused_locked_tab_is_reserved_and_protect_exports_its_captured_doc() {
+        let dir = temp_dir("reserve-and-bind");
+        let plain_a = dir.join("doc-a.pdf");
+        std::fs::write(&plain_a, sample_pdf()).unwrap();
+        let plain_b = crate::tests::tiny_pdf_file("protect-bind-b", 3);
+        let locked_a = {
+            let p = Pdf::from_bytes(sample_pdf()).unwrap();
+            let opts = EncryptOptions { user_password: "aaa".into(), owner_password: "o".into(), permissions: PdfPermissions::default(), algorithm: EncryptionAlgo::Aes256 };
+            let out = dir.join("lock-a.pdf");
+            std::fs::write(&out, write_encrypted(&p.doc, &opts, &mut test_rng(11)).unwrap()).unwrap();
+            out.to_string_lossy().to_string()
+        };
+        let locked_b = {
+            let p = Pdf::from_bytes(sample_pdf()).unwrap();
+            let opts = EncryptOptions { user_password: "bbb".into(), owner_password: "o".into(), permissions: PdfPermissions::default(), algorithm: EncryptionAlgo::Aes256 };
+            let out = dir.join("lock-b.pdf");
+            std::fs::write(&out, write_encrypted(&p.doc, &opts, &mut test_rng(12)).unwrap()).unwrap();
+            out.to_string_lossy().to_string()
+        };
+
+        // R1: opening locked_a pauses its tab; opening locked_b afterwards must allocate a
+        // separate tab rather than reusing locked_a's paused slot.
+        let mut v = viewer();
+        v.open_path(&locked_a);
+        let tab_a = v.pw.prompts.front().unwrap().tab_id;
+        assert!(!v.tabs.get(tab_a).unwrap().is_blank(), "paused locked tab is reserved");
+        v.open_path(&locked_b);
+        assert_eq!(v.pw.prompts.len(), 2);
+        assert_ne!(v.pw.prompts[0].tab_id, v.pw.prompts[1].tab_id, "second locked PDF got its own tab");
+        type_into(&mut v.pw.unlock, "aaa");
+        v.submit_unlock();
+        assert_eq!(v.pw.prompts.len(), 1);
+        assert_eq!(v.pw.prompts[0].name, "lock-b.pdf");
+        type_into(&mut v.pw.unlock, "bbb");
+        v.submit_unlock();
+        assert!(v.pw.prompts.is_empty());
+
+        // R15: Protect dialog bound to doc-a exports doc-a even if doc-b opens and takes focus.
+        let mut v2 = viewer();
+        v2.open_path(&plain_a.to_string_lossy());
+        v2.open_protect();
+        assert_eq!(v2.pw.export.as_ref().unwrap().name, "doc-a.pdf");
+        v2.open_path(&plain_b);
+        assert_eq!(v2.tab().doc.as_ref().unwrap().page_count(), 3, "focus moved to 3-page doc-b");
+        type_into(&mut v2.pw.user, "chiave");
+        type_into(&mut v2.pw.confirm, "chiave");
+        let out = dir.join("bound.pdf").to_string_lossy().to_string();
+        let dest = out.clone();
+        v2.export_with(move |_, _| Some(dest));
+        wait_for_export(&mut v2);
+        let exported = Pdf::open_with_password(&out, Some("chiave")).unwrap();
+        assert_eq!(exported.page_count(), 2, "exported captured 2-page doc-a, not focused 3-page doc-b");
+        assert!(exported.display_list(0, true).text.contains(PAGE1_TEXT));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

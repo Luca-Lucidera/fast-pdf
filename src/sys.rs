@@ -87,6 +87,7 @@ mod win {
         fn GetCurrentProcess() -> isize;
         fn K32GetProcessMemoryInfo(process: isize, counters: *mut ProcessMemoryCounters, cb: u32) -> i32;
         fn GetLocalTime(time: *mut SystemTime);
+        fn GetStringTypeW(info_type: u32, src: *const u16, src_len: i32, char_type: *mut u16) -> i32;
     }
 
     #[link(name = "comdlg32")]
@@ -98,6 +99,65 @@ mod win {
     #[link(name = "bcrypt")]
     extern "system" {
         fn BCryptGenRandom(algorithm: *mut c_void, buffer: *mut u8, len: u32, flags: u32) -> i32;
+    }
+
+    #[link(name = "normaliz")]
+    extern "system" {
+        fn NormalizeString(norm_form: i32, src: *const u16, src_len: i32, dst: *mut u16, dst_len: i32) -> i32;
+    }
+
+    /// Full Unicode NFKC normalization via Windows `Normaliz.dll` (`NormalizationKC = 5`).
+    pub fn nfkc(s: &str) -> Option<String> {
+        const NORMALIZATION_KC: i32 = 5;
+        if s.is_empty() {
+            return Some(String::new());
+        }
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        let src_len = i32::try_from(wide.len()).ok()?;
+        // SAFETY: `wide` is live for the duration of the call; null dst with len 0 queries required size.
+        let est = unsafe { NormalizeString(NORMALIZATION_KC, wide.as_ptr(), src_len, std::ptr::null_mut(), 0) };
+        if est <= 0 {
+            return None;
+        }
+        let mut cap = est as usize + 8;
+        for _ in 0..4 {
+            let mut buf = vec![0u16; cap];
+            // SAFETY: `buf` is live and writable for `cap` u16 elements.
+            let n = unsafe { NormalizeString(NORMALIZATION_KC, wide.as_ptr(), src_len, buf.as_mut_ptr(), cap as i32) };
+            if n > 0 {
+                return String::from_utf16(&buf[..n as usize]).ok();
+            }
+            cap = cap.saturating_mul(2).max((-n).max(1) as usize + 16);
+        }
+        None
+    }
+
+    /// Unicode bidi directionality category for RFC 3454 §6 / RFC 4013 SASLprep (`L`, `R`/`AL`,
+    /// or neutral/other), using Windows `GetStringTypeW(CT_CTYPE2)` for the BMP plus astral RTL blocks.
+    pub fn bidi_class(c: char) -> super::BidiClass {
+        const CT_CTYPE2: u32 = 2;
+        const C2_LEFTTORIGHT: u16 = 0x0001;
+        const C2_RIGHTTOLEFT: u16 = 0x0002;
+        let u = c as u32;
+        if u > 0xFFFF {
+            return match u {
+                0x10800..=0x10FFF | 0x1E800..=0x1EFFF => super::BidiClass::RandAL,
+                0x10000..=0x1FFFF => super::BidiClass::L,
+                _ => super::BidiClass::Other,
+            };
+        }
+        let code = u as u16;
+        let mut out = 0u16;
+        // SAFETY: `code` and `out` are valid single-element buffers for the synchronous call.
+        let ok = unsafe { GetStringTypeW(CT_CTYPE2, &code, 1, &mut out) };
+        if ok == 0 {
+            return super::BidiClass::Other;
+        }
+        match out {
+            C2_RIGHTTOLEFT => super::BidiClass::RandAL,
+            C2_LEFTTORIGHT => super::BidiClass::L,
+            _ => super::BidiClass::Other,
+        }
     }
 
     /// Fills `buf` from the system-preferred CSPRNG. Returns false if the call failed.
@@ -265,8 +325,15 @@ mod win {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BidiClass {
+    L,
+    RandAL,
+    Other,
+}
+
 #[cfg(windows)]
-pub use win::{display1_work_area, local_date, memory, open_file_dialog, save_file_dialog};
+pub use win::{bidi_class, display1_work_area, local_date, memory, nfkc, open_file_dialog, save_file_dialog};
 
 #[cfg(windows)]
 use win::os_random;
@@ -318,6 +385,21 @@ pub fn save_file_dialog(_initial_dir: Option<&str>, _default_name: Option<&str>,
 #[cfg(not(windows))]
 pub fn local_date() -> Option<(i32, u32, u32)> {
     None
+}
+
+#[cfg(not(windows))]
+pub fn nfkc(s: &str) -> Option<String> {
+    Some(s.to_string())
+}
+
+#[cfg(not(windows))]
+pub fn bidi_class(c: char) -> BidiClass {
+    let u = c as u32;
+    match u {
+        0x05BE..=0x07B1 | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFC | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF => BidiClass::RandAL,
+        0x0041..=0x005A | 0x0061..=0x007A | 0x00C0..=0x02AF => BidiClass::L,
+        _ => BidiClass::Other,
+    }
 }
 
 /// (working set, peak working set) in megabytes.

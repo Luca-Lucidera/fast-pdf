@@ -256,14 +256,16 @@ pub(super) fn on_document_installed(s: &mut Viewer, tab_id: u64) {
     }
     if tab_id == s.tab().id {
         s.home.recorded = doc.generation;
-        s.home.tracked_page = s.tab().current;
+        let mut resumed = None;
         if let Some(op) = s.home.opening.take() {
             if path_key(&resolve_stored_path(&op.path)) == path_key(&abs) {
                 if let Some(page) = op.resume.filter(|p| *p < doc.page_count()) {
                     s.goto_page(page);
+                    resumed = Some(page);
                 }
             }
         }
+        s.home.tracked_page = resumed.unwrap_or(s.tab().current);
     }
 }
 
@@ -325,8 +327,13 @@ fn open_listed(s: &mut Viewer, path: &str) {
         return;
     }
     let resume = s.home.store.state().find(path).map(|r| r.last_page).filter(|p| *p > 0);
+    // Register before starting the load so synchronous/inline installs apply the resume jump too.
+    s.home.opening = Some(Opening { path: path.to_string(), generation: 0, resume });
     s.open_path(path);
-    s.home.opening = Some(Opening { path: path.to_string(), generation: s.tab().generation, resume });
+    let gen = s.tab().generation;
+    if let Some(op) = s.home.opening.as_mut() {
+        op.generation = gen;
+    }
 }
 
 fn remove_listed(s: &mut Viewer, path: &str) {
@@ -1678,9 +1685,7 @@ mod tests {
     fn background_opens_are_recorded_in_recents_without_focus() {
         let a = tiny_pdf_file("home-bg-a", 2);
         let b = tiny_pdf_file("home-bg-b", 3);
-        let mut v = super::super::init();
-        v.sync = true;
-        scene_reset(&mut v);
+        let mut v = super::super::init_test();
         v.open_paths(&[a.clone(), b.clone()]);
         // Never switched to tab 1 (`b`), yet returning straight to Home has both PDFs recorded.
         show(&mut v);
@@ -1688,5 +1693,23 @@ mod tests {
         assert!(keys.contains(&path_key(&resolve_stored_path(&a))), "focused tab recorded: {keys:?}");
         assert!(keys.contains(&path_key(&resolve_stored_path(&b))), "background tab recorded: {keys:?}");
         assert!(v.home.store.state().recent.iter().all(|r| std::path::Path::new(&r.path).is_absolute()));
+    }
+
+    #[test]
+    fn opening_home_card_resumes_saved_page_inline() {
+        let path = tiny_pdf_file("home-resume-25", 25);
+        let mut v = super::super::init_test();
+        let abs = resolve_stored_path(&path);
+        v.home.store.update(|st| {
+            st.record_open_at(&abs, 25, 1024, SCENE_NOW);
+            st.update_last_page(&abs, 23);
+        });
+        show(&mut v);
+        open_listed(&mut v, &abs);
+        let pane = v.pane();
+        v.tabs.active_mut().collect(&pane, &mut Vec::new());
+        assert!(v.tab().sy > 0.0, "viewport scrolled to saved page");
+        assert_eq!(v.tab().current, 23, "card saved at page 24 (index 23) resumes at page 24");
+        assert!(v.home.opening.is_none());
     }
 }
