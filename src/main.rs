@@ -4,6 +4,7 @@ mod cli;
 mod engine;
 mod pdf;
 mod png;
+mod split;
 mod sys;
 mod tab;
 #[cfg(test)]

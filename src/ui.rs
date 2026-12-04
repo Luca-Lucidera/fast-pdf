@@ -8,6 +8,9 @@
 //!   compact `LiveText` telemetry pill, drag-and-drop PDF opening, drag-to-pan, Monitor #1 launch).
 //! - Tabs: every open document lives in a `DocTab` (see `tab.rs`); the `Viewer` here only owns
 //!   what is shared by all of them (window geometry, engine, HUD) and forwards to the active tab.
+//! - Split view: `split.rs` decides which tab is shown in which of the (one or two) panes; here
+//!   each pane gets its own viewport (`viewport-0`, `viewport-1`), and the active tab is always
+//!   the one in the focused pane, so toolbar, keyboard and thumbnails drive that pane.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -23,6 +26,7 @@ use rune::{
 
 use crate::cli;
 use crate::engine::{DocState, Engine, JobKey, Msg, Waker, TILE};
+use crate::split::{self, ScrollMark, SnapZone, SplitLayout, SplitView, DIVIDER, PANE_HEADER_H};
 use crate::sys;
 use crate::tab::{Discarded, DocTab, Fit, Opening, Pane, TabSet, THUMB_LABEL_GAP, THUMB_LABEL_H, THUMB_PAD_TOP, THUMB_W};
 
@@ -38,6 +42,8 @@ const STATUSBAR_H: f32 = 28.0;
 const SIDEBAR_W: f32 = 196.0;
 const THUMB_CARD_W: f32 = 166.0;
 const APP_TITLE: &str = "PDF Viewer";
+/// Keys of the scroll viewports of the two panes.
+const VIEWPORT_KEYS: [&str; 2] = ["viewport-0", "viewport-1"];
 const BENCH_LABELS: [&str; 4] = ["Iron Planter", "Domino", "Complementi", "OndaDomino"];
 
 // ============================================================================
@@ -117,8 +123,6 @@ fn font_num(size: f32, weight: f32) -> TextStyle {
 /// Values written from layout / scroll callbacks (which cannot touch app state) and read in `poll`.
 #[derive(Default)]
 struct SyncBridge {
-    sx: AtomicU32,
-    sy: AtomicU32,
     thumbs_y: AtomicU32,
     thumbs_h: AtomicU32,
     /// Horizontal scroll offset of the tab strip.
@@ -161,9 +165,9 @@ pub struct Viewer {
     sync: bool,
     /// The open documents; everything per-document lives in there.
     tabs: TabSet,
+    /// Which tab is shown in which pane, and the viewport of each pane.
+    split: SplitView,
     dpr: f32,
-    vw: f32,
-    vh: f32,
     sidebar: bool,
     /// Width of the tab bar as laid out.
     tabbar_w: f32,
@@ -178,6 +182,8 @@ pub struct Viewer {
     live_detail: LiveText,
     now: f64,
     dialog: Option<mpsc::Receiver<Option<String>>>,
+    /// The open dialog was asked for from a pane's own "+": its document goes to that pane.
+    dialog_here: bool,
     bench: Vec<String>,
     /// Window title as last set.
     title: String,
@@ -187,15 +193,16 @@ pub struct Viewer {
 fn init() -> Viewer {
     let sync = rune::is_headless();
     let threads = if sync { 0 } else { Engine::default_threads() };
+    let tabs = TabSet::new();
+    let split = SplitView::new(tabs.active().id, 1440.0 - SIDEBAR_W, 900.0 - TABBAR_H - TOOLBAR_H - STATUSBAR_H);
     let mut v = Viewer {
         engine: Engine::new(threads),
         bridge: Arc::new(SyncBridge::default()),
         waker: None,
         sync,
-        tabs: TabSet::new(),
+        tabs,
+        split,
         dpr: 1.0,
-        vw: 1440.0 - SIDEBAR_W,
-        vh: 900.0 - TABBAR_H - TOOLBAR_H - STATUSBAR_H,
         sidebar: true,
         tabbar_w: 1440.0,
         reveal_tab: false,
@@ -210,6 +217,7 @@ fn init() -> Viewer {
         live_detail: LiveText::new("Ctrl+Rotella zoom  ·  Trascina PDF per aprire"),
         now: 0.0,
         dialog: None,
+        dialog_here: false,
         bench: cli::bench_paths(),
         title: APP_TITLE.to_string(),
         trace: std::env::var_os("PDFRS_TRACE").is_some(),
@@ -240,17 +248,23 @@ fn tab_metrics(bar_w: f32, count: usize) -> (f32, f32) {
 }
 
 impl Viewer {
-    /// The viewport every tab is currently shown in.
-    fn pane(&self) -> Pane {
+    /// The viewport of pane `p`. The thumbnail rail belongs to the focused pane only.
+    fn pane_at(&self, p: usize) -> Pane {
+        let slot = &self.split.panes[p.min(1)];
         Pane {
-            vw: self.vw,
-            vh: self.vh,
+            vw: slot.vw,
+            vh: slot.vh,
             dpr: self.dpr,
             now: self.now,
-            sidebar: self.sidebar,
+            sidebar: self.sidebar && p == self.split.focused,
             thumbs_y: get(&self.bridge.thumbs_y),
             thumbs_h: get(&self.bridge.thumbs_h),
         }
+    }
+
+    /// The viewport of the focused pane: the one the active tab is shown in.
+    fn pane(&self) -> Pane {
+        self.pane_at(self.split.focused)
     }
 
     fn tab(&self) -> &DocTab {
@@ -284,23 +298,41 @@ impl Viewer {
         }
     }
 
-    /// Opens `path` in a tab and shows it; a document that is already open is only focused.
+    /// Opens `path` in a tab and shows it in the focused pane; a document that is already open
+    /// is only focused. A pane of the split still waiting for a document takes it instead.
     fn open_path(&mut self, path: &str) {
+        if let Some(pane) = self.split.open_target(&self.tabs) {
+            let rail = self.rail_y();
+            self.split.focus(&mut self.tabs, pane, rail);
+        }
+        self.open_focused(path);
+    }
+
+    /// Opens `path` in a tab shown in the focused pane, whatever the other pane holds.
+    fn open_focused(&mut self, path: &str) {
         let opening = self.tabs.open(path, true, self.rail_y());
+        let rail = self.rail_y();
+        self.split.reconcile(&mut self.tabs, rail);
         self.start(opening, path);
     }
 
     /// Opens several documents, each in its own tab; the first one is shown.
     fn open_paths(&mut self, paths: &[String]) {
         for (i, path) in paths.iter().enumerate() {
-            let opening = self.tabs.open(path, i == 0, self.rail_y());
-            self.start(opening, path);
+            if i == 0 {
+                self.open_path(path);
+            } else {
+                let opening = self.tabs.open(path, false, self.rail_y());
+                self.start(opening, path);
+            }
         }
     }
 
     /// Opens `path` in the active tab, in place of its document.
     fn open_here(&mut self, path: &str) {
         let opening = self.tabs.open_in_active(path, self.rail_y());
+        let rail = self.rail_y();
+        self.split.reconcile(&mut self.tabs, rail);
         self.start(opening, path);
     }
 
@@ -316,10 +348,18 @@ impl Viewer {
         }
     }
 
+    /// Asks for a document for pane `pane` (the "+" of its header).
+    fn open_dialog_in(&mut self, pane: usize) {
+        self.focus_pane(pane);
+        self.open_dialog();
+        self.dialog_here = true;
+    }
+
     fn open_dialog(&mut self) {
         if self.dialog.is_some() {
             return;
         }
+        self.dialog_here = false;
         let (tx, rx) = mpsc::channel();
         self.dialog = Some(rx);
         let waker = self.waker.clone();
@@ -340,12 +380,24 @@ impl Viewer {
 
     /// Delivers a finished open to the tab that asked for it.
     fn finish_open(&mut self, generation: u64, result: Result<Arc<DocState>, String>) -> bool {
-        let pane = self.pane();
+        // The document is fitted to the pane its tab is shown in, if it is on screen at all.
+        let id = self.tabs.loading_id(generation);
+        let shown = id.and_then(|id| self.split.pane_of(id));
+        let pane = self.pane_at(shown.unwrap_or(self.split.focused));
         let Some((index, garbage)) = self.tabs.finish_open(generation, result, &pane) else {
             return false;
         };
         if let Some(garbage) = garbage {
             self.discard(garbage);
+        }
+        if let (Some(id), Some(p)) = (id, shown) {
+            if p != self.split.focused {
+                // On screen in the other pane: its view has to be told where to scroll too.
+                if let Some(t) = self.tabs.get_mut(id).filter(|t| t.doc.is_some()) {
+                    t.pending = Some((t.sx, t.sy, false));
+                    t.dirty = true;
+                }
+            }
         }
         if index == self.tabs.active_index() {
             self.hud.page_ms = 0.0;
@@ -357,8 +409,10 @@ impl Viewer {
 
     // ---- tabs
 
+    /// Shows the tab at `index` in the focused pane (or focuses the pane already showing it).
     fn switch_tab(&mut self, index: usize) {
-        if self.tabs.activate(index, self.rail_y()) {
+        let rail = self.rail_y();
+        if self.split.select_tab(&mut self.tabs, index, rail) {
             self.reveal_tab = true;
         }
     }
@@ -370,27 +424,106 @@ impl Viewer {
     }
 
     fn cycle_tab(&mut self, step: i32) {
-        if self.tabs.cycle(step, self.rail_y()) {
+        let rail = self.rail_y();
+        if self.split.cycle(&mut self.tabs, step, rail) {
             self.reveal_tab = true;
         }
     }
 
     fn new_tab(&mut self) {
         self.tabs.new_tab(self.rail_y());
+        let rail = self.rail_y();
+        self.split.reconcile(&mut self.tabs, rail);
         self.reveal_tab = true;
     }
 
     fn close_tab(&mut self, index: usize) {
-        if let Some(garbage) = self.tabs.close(index) {
+        let rail = self.rail_y();
+        let garbage = self.split.close_tab(&mut self.tabs, index, rail);
+        self.after_split(garbage);
+    }
+
+    fn close_tab_id(&mut self, id: u64) {
+        if let Some(index) = self.tabs.index_of(id) {
+            self.close_tab(index);
+        }
+    }
+
+    // ---- split view
+
+    /// Housekeeping after the panes were rearranged.
+    fn after_split(&mut self, garbage: Option<Discarded>) {
+        if let Some(garbage) = garbage {
             self.discard(garbage);
         }
         self.tabs.active_mut().dirty = true;
         self.reveal_tab = true;
     }
 
-    fn close_tab_id(&mut self, id: u64) {
-        if let Some(index) = self.tabs.index_of(id) {
-            self.close_tab(index);
+    /// Shows the workspace as `layout` (the toolbar's layout selector).
+    fn set_split(&mut self, layout: SplitLayout) {
+        if layout == self.split.layout {
+            return;
+        }
+        let garbage = if layout == SplitLayout::Single {
+            let rail = self.rail_y();
+            self.split.exit(&mut self.tabs, rail)
+        } else {
+            let rail = self.rail_y();
+            self.split.enter(&mut self.tabs, layout, rail);
+            None
+        };
+        self.after_split(garbage);
+    }
+
+    /// Enters `layout`, or goes back to a single pane when already in it.
+    fn toggle_split(&mut self, layout: SplitLayout) {
+        let rail = self.rail_y();
+        let garbage = self.split.toggle(&mut self.tabs, layout, rail);
+        self.after_split(garbage);
+    }
+
+    fn swap_panes(&mut self) {
+        let rail = self.rail_y();
+        if self.split.swap(&mut self.tabs, rail) {
+            self.after_split(None);
+        }
+    }
+
+    fn toggle_sync_scroll(&mut self) {
+        self.split.toggle_sync();
+    }
+
+    fn focus_pane(&mut self, pane: usize) {
+        let rail = self.rail_y();
+        if self.split.focus(&mut self.tabs, pane, rail) {
+            self.reveal_tab = true;
+        }
+    }
+
+    /// Closes `pane`, leaving its document open in the tab bar.
+    fn close_pane(&mut self, pane: usize) {
+        let rail = self.rail_y();
+        let garbage = self.split.close_pane(&mut self.tabs, pane, rail);
+        self.after_split(garbage);
+    }
+
+    /// Snaps the tab `id` to `zone`, splitting the workspace if needed.
+    fn snap_tab(&mut self, id: u64, zone: SnapZone) {
+        let rail = self.rail_y();
+        if self.split.snap_to(&mut self.tabs, id, zone, rail) {
+            self.after_split(None);
+        }
+    }
+
+    /// Focuses the pane on the left/top (`dir` -1) or right/bottom (`dir` 1). Outside a split
+    /// the active tab is snapped to that side instead, as Win+Left / Win+Right do to a window.
+    fn focus_or_snap(&mut self, dir: i32) {
+        if self.split.is_split() {
+            self.focus_pane(if dir < 0 { 0 } else { 1 });
+        } else {
+            let id = self.tab().id;
+            self.snap_tab(id, if dir < 0 { SnapZone::Left } else { SnapZone::Right });
         }
     }
 
@@ -444,12 +577,11 @@ impl Viewer {
         t.dirty = true;
     }
 
-    fn viewport_resized(&mut self, w: f32, h: f32) {
-        if (w - self.vw).abs() < 0.25 && (h - self.vh).abs() < 0.25 {
+    /// The viewport of pane `p` was laid out `w` by `h`.
+    fn viewport_resized(&mut self, p: usize, w: f32, h: f32) {
+        if !self.split.pane_resized(p, w, h) {
             return;
         }
-        self.vw = w.max(50.0);
-        self.vh = h.max(50.0);
         // Every tab adapts, the background ones when they come back on screen.
         self.tabs.mark_refit();
     }
@@ -459,10 +591,10 @@ impl Viewer {
             Msg::Opened { generation, result } => self.finish_open(generation, result),
             Msg::Tile { generation, key, w, h, data, ms, dl_ms } => {
                 // A tile goes to the tab of its document even when that tab is in the background.
-                let active = self.tabs.active_index();
-                let Some((index, tab)) = self.tabs.showing_generation_mut(generation) else {
+                let Some((_, tab)) = self.tabs.showing_generation_mut(generation) else {
                     return false;
                 };
+                let id = tab.id;
                 if !tab.accept_tile(key, w, h, data) {
                     return false;
                 }
@@ -473,35 +605,45 @@ impl Viewer {
                 if let Some(d) = dl_ms {
                     self.hud.page_ms = d as f32;
                 }
-                index == active
+                // Only what lands in a pane changes what is on screen.
+                self.split.pane_of(id).is_some()
             }
             Msg::Preview { generation, page, w, h, data, .. } => {
-                let active = self.tabs.active_index();
-                let Some((index, tab)) = self.tabs.showing_generation_mut(generation) else {
+                let Some((_, tab)) = self.tabs.showing_generation_mut(generation) else {
                     return false;
                 };
-                tab.accept_preview(page, w, h, data) && index == active
+                let id = tab.id;
+                tab.accept_preview(page, w, h, data) && self.split.pane_of(id).is_some()
             }
         }
     }
 
-    /// Recomputes what the active tab shows and tells the engine what is still missing.
+    /// Recomputes what every pane shows and tells the engine what is still missing: the jobs
+    /// of all the panes go to the engine together, so the documents of a split view render
+    /// concurrently and neither cancels the other.
     fn refresh(&mut self) -> bool {
-        let pane = self.pane();
+        let shown = self.split.shown();
+        let mut wanted: Vec<(Arc<DocState>, JobKey, u32)> = Vec::new();
         let mut jobs: Vec<(JobKey, u32)> = Vec::new();
         let mut rounds = 0;
         loop {
-            let tab = self.tabs.active_mut();
-            tab.collect(&pane, &mut jobs);
-            let doc = tab.doc.clone();
+            wanted.clear();
+            for (p, id) in shown.iter().enumerate() {
+                let pane = self.pane_at(p);
+                let Some(tab) = self.tabs.get_mut(*id) else {
+                    continue;
+                };
+                tab.collect(&pane, &mut jobs);
+                if let Some(doc) = &tab.doc {
+                    wanted.extend(jobs.iter().map(|(key, prio)| (doc.clone(), *key, *prio)));
+                }
+            }
             if self.sync {
                 let mut did = false;
-                if let Some(doc) = &doc {
-                    for (key, prio) in &jobs {
-                        if *prio < 1000 {
-                            if let Some(msg) = Engine::run_inline(doc, *key) {
-                                did |= self.accept(msg);
-                            }
+                for (doc, key, prio) in &wanted {
+                    if *prio < 1000 {
+                        if let Some(msg) = Engine::run_inline(doc, *key) {
+                            did |= self.accept(msg);
                         }
                     }
                 }
@@ -510,18 +652,19 @@ impl Viewer {
                     continue;
                 }
             } else {
-                // Only the tab on screen asks for work. A split view passes the jobs of both of
-                // its panes to `set_wanted_multi` instead.
-                match &doc {
-                    Some(doc) => self.engine.set_wanted(doc, &jobs),
-                    None => self.engine.set_wanted_multi(&[]),
-                }
+                self.engine.set_wanted_multi(&wanted);
             }
             break;
         }
-        let shown = [self.tab().id];
+        // Neither pane may lose the tiles it displays to the shared budgets.
         self.tabs.enforce_budgets(&shown);
-        self.tabs.active_mut().signature()
+        let mut changed = false;
+        for id in &shown {
+            if let Some(tab) = self.tabs.get_mut(*id) {
+                changed |= tab.signature();
+            }
+        }
+        changed
     }
 
     fn window_title(&self) -> String {
@@ -667,7 +810,11 @@ fn poll_inner(s: &mut Viewer, t: f64, tx: &mut Tx) -> bool {
             Ok(choice) => {
                 s.dialog = None;
                 if let Some(path) = choice {
-                    s.open_path(&path);
+                    if std::mem::take(&mut s.dialog_here) {
+                        s.open_focused(&path);
+                    } else {
+                        s.open_path(&path);
+                    }
                     changed = true;
                 }
             }
@@ -689,10 +836,58 @@ fn poll_inner(s: &mut Viewer, t: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
 
-    // From here on everything concerns the tab on screen.
+    // From here on everything concerns the tabs on screen: each pane scrolls and refits on
+    // its own, then synchronised scrolling passes the movement of one on to the other.
+    let panes = s.split.visible();
+    for p in 0..panes {
+        changed |= pump_pane(s, p, tx);
+    }
+    changed |= sync_panes(s, tx);
+
+    // The thumbnail rail follows the focused pane only.
+    let focused = s.split.focused;
+    for p in (0..panes).filter(|p| *p != focused) {
+        if let Some(tab) = s.tabs.get_mut(s.split.panes[p].tab_id) {
+            tab.thumb_follow = None;
+        }
+    }
     let pane = s.pane();
-    let (lx, ly) = (get(&s.bridge.sx), get(&s.bridge.sy));
     let tab = s.tabs.active_mut();
+    if let Some(y) = tab.thumb_follow.take() {
+        tx.scroll_to("thumbs", 0.0, y);
+    }
+    // The thumbnail rail only holds the cards around its scroll offset: once it has travelled
+    // (by hand, following the page, or to where the tab coming back had left it) build the
+    // cards of where it is now and ask for their previews.
+    if pane.sidebar && tab.doc.is_some() && (pane.thumbs_y - s.rail_seen).abs() > 96.0 {
+        s.rail_seen = pane.thumbs_y;
+        tab.dirty = true;
+        changed = true;
+    }
+    let mut dirty = false;
+    for id in s.split.shown() {
+        if let Some(tab) = s.tabs.get_mut(id) {
+            dirty |= std::mem::take(&mut tab.dirty);
+        }
+    }
+    if dirty {
+        changed |= s.refresh();
+    }
+    s.update_hud(t, s.sync);
+    changed
+}
+
+/// Brings the tab in pane `p` and its viewport in line: adapts the layout to a resized pane,
+/// hands a pending scroll request to the view, and takes over where the user scrolled to.
+fn pump_pane(s: &mut Viewer, p: usize, tx: &mut Tx) -> bool {
+    let pane = s.pane_at(p);
+    let key = VIEWPORT_KEYS[p.min(1)];
+    let slot = &s.split.panes[p.min(1)];
+    let (lx, ly) = slot.bridge.get();
+    let Some(tab) = s.tabs.get_mut(slot.tab_id) else {
+        return false;
+    };
+    let mut changed = false;
     if tab.refit {
         tab.apply_refit(&pane);
         changed = true;
@@ -700,9 +895,9 @@ fn poll_inner(s: &mut Viewer, t: f64, tx: &mut Tx) -> bool {
 
     if let Some((x, y, smooth)) = tab.pending.take() {
         if smooth {
-            tx.scroll_to("viewport", x, y);
+            tx.scroll_to(key, x, y);
         } else {
-            tx.scroll_to_instant("viewport", x, y);
+            tx.scroll_to_instant(key, x, y);
             tab.expect = Some((x, y, 4));
         }
         tab.dirty = true;
@@ -719,7 +914,7 @@ fn poll_inner(s: &mut Viewer, t: f64, tx: &mut Tx) -> bool {
                     tab.dirty = true;
                 } else {
                     tab.expect = Some((x, y, n - 1));
-                    tx.scroll_to_instant("viewport", x, y);
+                    tx.scroll_to_instant(key, x, y);
                     tx.request_poll();
                 }
             }
@@ -732,29 +927,64 @@ fn poll_inner(s: &mut Viewer, t: f64, tx: &mut Tx) -> bool {
             }
         }
     }
-
-    if let Some(y) = tab.thumb_follow.take() {
-        tx.scroll_to("thumbs", 0.0, y);
-    }
-    // The thumbnail rail only holds the cards around its scroll offset: once it has travelled
-    // (by hand, following the page, or to where the tab coming back had left it) build the
-    // cards of where it is now and ask for their previews.
-    if pane.sidebar && tab.doc.is_some() && (pane.thumbs_y - s.rail_seen).abs() > 96.0 {
-        s.rail_seen = pane.thumbs_y;
-        tab.dirty = true;
-        changed = true;
-    }
-    if tab.dirty {
-        tab.dirty = false;
-        changed |= s.refresh();
-    }
-    s.update_hud(t, s.sync);
     changed
+}
+
+/// Synchronised scrolling: when one pane of a split was scrolled, the other follows by the same
+/// distance. `SplitView::sync_step` makes sure a movement is passed on once and never bounces.
+fn sync_panes(s: &mut Viewer, tx: &mut Tx) -> bool {
+    if !s.split.is_split() {
+        return false;
+    }
+    let look = |s: &Viewer, p: usize| {
+        let id = s.split.panes[p].tab_id;
+        match s.tabs.get(id) {
+            Some(t) => (ScrollMark { tab_id: id, layout: (t.layout.scale_q, t.layout.w, t.layout.h), x: t.sx, y: t.sy }, t.pending.is_none() && t.expect.is_none()),
+            None => (ScrollMark { tab_id: id, layout: (0, 0, 0), x: 0.0, y: 0.0 }, true),
+        }
+    };
+    let (a, b) = (look(s, 0), look(s, 1));
+    let Some((follower, dx, dy)) = s.split.sync_step([a.0, b.0], [a.1, b.1]) else {
+        return false;
+    };
+    let pane = s.pane_at(follower);
+    let Some(tab) = s.tabs.get_mut(s.split.panes[follower].tab_id).filter(|t| t.doc.is_some()) else {
+        return false;
+    };
+    let Some((x, y)) = split::follow((tab.sx, tab.sy), (dx, dy), tab.max_scroll(&pane)) else {
+        return false;
+    };
+    tab.scroll_to(&pane, x, y, false);
+    let (x, y) = (tab.sx, tab.sy);
+    s.split.sync_applied(follower, x, y);
+    pump_pane(s, follower, tx);
+    true
 }
 
 fn on_key(s: &mut Viewer, e: &KeyEvent, tx: &mut Tx) -> bool {
     let ctrl = e.mods.cmd || e.mods.ctrl;
-    // Tabs first: with Ctrl held, Tab and the page keys move between documents.
+    // Split view: Ctrl+\ side by side, Ctrl+Shift+\ stacked (Shift+\ types "|"), and the
+    // arrows with Ctrl+Alt or Alt+Shift to move between the panes.
+    match &e.key {
+        Key::Command('\\') if e.mods.shift => {
+            s.toggle_split(SplitLayout::Horizontal);
+            return true;
+        }
+        Key::Command('|') => {
+            s.toggle_split(SplitLayout::Horizontal);
+            return true;
+        }
+        Key::Command('\\') => {
+            s.toggle_split(SplitLayout::Vertical);
+            return true;
+        }
+        Key::Left | Key::Right if (ctrl && e.mods.alt) || (e.mods.alt && e.mods.shift) => {
+            s.focus_or_snap(if e.key == Key::Left { -1 } else { 1 });
+            return true;
+        }
+        _ => {}
+    }
+    // Then tabs: with Ctrl held, Tab and the page keys move between documents.
     match &e.key {
         Key::Command('t') => {
             s.new_tab();
@@ -799,7 +1029,7 @@ fn on_key(s: &mut Viewer, e: &KeyEvent, tx: &mut Tx) -> bool {
             "-" => s.zoom_step(-1),
             "w" | "W" => s.set_fit(Fit::Width),
             "p" | "P" => s.set_fit(Fit::Page),
-            " " => s.scroll_by(if e.mods.shift { -0.9 } else { 0.9 } * s.vh),
+            " " => s.scroll_by(if e.mods.shift { -0.9 } else { 0.9 } * s.pane().vh),
             _ => return false,
         },
         Key::Text(t) if e.mods.alt => match t.as_str() {
@@ -813,8 +1043,8 @@ fn on_key(s: &mut Viewer, e: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Right => s.step_page(1),
         Key::Up => s.scroll_by(-90.0),
         Key::Down => s.scroll_by(90.0),
-        Key::PageUp => s.scroll_by(-0.9 * s.vh),
-        Key::PageDown => s.scroll_by(0.9 * s.vh),
+        Key::PageUp => s.scroll_by(-0.9 * s.pane().vh),
+        Key::PageDown => s.scroll_by(0.9 * s.pane().vh),
         Key::Home => s.goto_page(0),
         Key::End => s.goto_page(n.saturating_sub(1)),
         Key::Escape => tx.blur(),
@@ -866,14 +1096,16 @@ fn seg_btn(p: &Palette, key: &str, label: &str, active: bool, f: impl Fn(&mut Vi
         )
 }
 
-/// One tab of the strip: document mark, file name, close button.
-fn tab_chip(p: &Palette, t: &DocTab, active: bool, w: f32) -> El {
+/// One tab of the strip: document mark, file name, close button. `beside` marks the tab shown
+/// in the pane of a split that does not have the focus. `dragged` is the tab on its way to a
+/// snap zone.
+fn tab_chip(p: &Palette, t: &DocTab, active: bool, beside: bool, dragged: bool, w: f32) -> El {
     let id = t.id;
     let title = t.title();
     let failed = t.error.is_some() && t.doc.is_none();
     let mark_color = if failed {
         p.danger
-    } else if active && t.doc.is_some() {
+    } else if (active || beside) && t.doc.is_some() {
         p.accent
     } else {
         p.ink_subtle
@@ -920,20 +1152,35 @@ fn tab_chip(p: &Palette, t: &DocTab, active: bool, w: f32) -> El {
         .gap(7.0)
         .items_center()
         .corners([7.0, 7.0, 0.0, 0.0])
-        .cursor(Cursor::Pointer)
-        .fill(if active { p.chrome } else { Color::TRANSPARENT })
+        .cursor(if dragged { Cursor::Grabbing } else { Cursor::Pointer })
+        .fill(if active || dragged { p.chrome } else { Color::TRANSPARENT })
         .hover_fill(if active { p.chrome } else { p.surface })
         .on_press_tx(move |s: &mut Viewer, _| s.switch_tab_id(id))
         .on_middle_press(move |s: &mut Viewer, _| s.close_tab_id(id))
+        // Dragged down into the workspace, a tab snaps to one of its sides.
+        .on_drag(move |s: &mut Viewer, d: &mut Drag, _tx: &mut Tx| match d.phase {
+            Phase::Down => s.split.snap_begin(id),
+            Phase::Move => {
+                let [x, y] = d.window_point();
+                s.split.snap_move(x, y, d.dx, d.dy);
+            }
+            Phase::Up => {
+                if let Some((id, zone)) = s.split.snap_end(d.cancelled()) {
+                    s.snap_tab(id, zone);
+                }
+            }
+        })
         .child(mark)
         .child(label)
         .child(close);
     if let Some(path) = &t.path {
         chip = chip.help(path.clone());
     }
-    if active {
-        // Accent highlight along the top edge of the active tab.
-        chip = chip.child(el().absolute(8.0, 0.0).size((w - 16.0).max(0.0), 2.0).radius(1.0).fill(p.accent));
+    if active || beside {
+        // Accent highlight along the top edge of the active tab; a fainter one on the tab that
+        // shares the screen with it in a split view.
+        let edge = if active { p.accent } else { p.accent.alpha(0.4) };
+        chip = chip.child(el().absolute(8.0, 0.0).size((w - 16.0).max(0.0), 2.0).radius(1.0).fill(edge));
     }
     chip
 }
@@ -943,8 +1190,10 @@ fn tab_bar(s: &Viewer, p: &Palette) -> El {
     let (tab_w, strip_w) = tab_metrics(s.tabbar_w, s.tabs.len());
     let active = s.tabs.active_index();
     let mut chips = row().key("tabstrip-row").h_full().gap(TAB_GAP).items_end();
+    let dragged = s.split.snap.filter(|d| d.armed).map(|d| d.tab_id);
     for (i, t) in s.tabs.iter().enumerate() {
-        chips = chips.child(tab_chip(p, t, i == active, tab_w));
+        let beside = i != active && s.split.pane_of(t.id).is_some();
+        chips = chips.child(tab_chip(p, t, i == active, beside, dragged == Some(t.id), tab_w));
     }
 
     let bridge = s.bridge.clone();
@@ -992,6 +1241,77 @@ fn tab_bar(s: &Viewer, p: &Palette) -> El {
         })
         .child(strip)
         .child(new_tab)
+}
+
+/// A miniature of a layout, in the manner of the Windows snap layout picker.
+fn layout_glyph(p: &Palette, layout: SplitLayout, active: bool) -> El {
+    let ink = if active { p.ink } else { p.ink_dim };
+    let cell = |w: f32, h: f32| el().size(w, h).radius(1.5).border(1.25, ink);
+    match layout {
+        SplitLayout::Single => cell(16.0, 12.0),
+        SplitLayout::Vertical => row().gap(2.0).child(cell(7.0, 12.0)).child(cell(7.0, 12.0)),
+        SplitLayout::Horizontal => col().gap(2.0).child(cell(16.0, 5.0)).child(cell(16.0, 5.0)),
+    }
+}
+
+/// The "Affianca" control: one click picks the layout of the workspace; while it is split, the
+/// quick actions on the two panes sit next to it.
+fn split_strip(s: &Viewer, p: &Palette) -> El {
+    let current = s.split.layout;
+    let mut strip = row()
+        .key("split-strip")
+        .h(30.0)
+        .px(3.0)
+        .gap(2.0)
+        .radius(7.0)
+        .items_center()
+        .fill(p.stage)
+        .border(1.0, p.hairline);
+    let layouts = [
+        (SplitLayout::Single, "split-single", "Singolo: un solo pannello"),
+        (SplitLayout::Vertical, "split-vertical", "Affiancato: sinistra | destra (Ctrl+\\)"),
+        (SplitLayout::Horizontal, "split-horizontal", "Impilato: sopra / sotto (Ctrl+Maiusc+\\)"),
+    ];
+    for (layout, key, help) in layouts {
+        let active = layout == current;
+        strip = strip.child(
+            el().key(key)
+                .role("button")
+                .label(layout.label())
+                .help(help)
+                .size(30.0, 24.0)
+                .radius(5.0)
+                .center()
+                .cursor(Cursor::Pointer)
+                .fill(if active { p.surface_active } else { Color::TRANSPARENT })
+                .hover_fill(if active { p.surface_active } else { p.surface_hover })
+                .on_press_tx(move |s: &mut Viewer, _| s.set_split(layout))
+                .child(layout_glyph(p, layout, active)),
+        );
+    }
+    if s.split.is_split() {
+        let close = el()
+            .key("split-close")
+            .role("button")
+            .label("Chiudi vista divisa")
+            .help("Chiudi vista divisa")
+            .size(24.0, 24.0)
+            .radius(5.0)
+            .center()
+            .cursor(Cursor::Pointer)
+            .hover_fill(p.surface_hover)
+            .on_press_tx(|s: &mut Viewer, _| s.set_split(SplitLayout::Single))
+            .child(text("\u{00D7}").font(font_ui(14.0, 500.0)).color(p.ink_dim));
+        strip = strip
+            .child(el().w(1.0).h(16.0).mx(2.0).fill(p.hairline))
+            .child(seg_btn(p, "split-swap", "Scambia", false, |s, _| s.swap_panes()).help("Scambia i due pannelli"))
+            .child(
+                seg_btn(p, "split-sync", "Sincronizza", s.split.sync_scroll, |s, _| s.toggle_sync_scroll())
+                    .help("Sincronizza scorrimento dei due pannelli"),
+            )
+            .child(close);
+    }
+    strip
 }
 
 fn toolbar(s: &Viewer, p: &Palette) -> El {
@@ -1163,7 +1483,7 @@ fn toolbar(s: &Viewer, p: &Palette) -> El {
         .child(spacer())
         .child(center_island)
         .child(spacer())
-        .child(hud_pill)
+        .child(row().gap(8.0).items_center().child(split_strip(s, p)).child(hud_pill))
 }
 
 fn status_bar(s: &Viewer, p: &Palette) -> El {
@@ -1212,7 +1532,7 @@ fn sidebar(s: &Viewer, p: &Palette) -> El {
     let bridge = s.bridge.clone();
     let waker = s.waker.clone();
     let ty = get(&s.bridge.thumbs_y);
-    let th = get(&s.bridge.thumbs_h).max(s.vh);
+    let th = get(&s.bridge.thumbs_h).max(s.pane().vh);
     let mut items: Vec<El> = Vec::new();
     let a = t.thumbs.partition_point(|tb| tb.y + tb.card_h < ty - 500.0);
     let mut i = a;
@@ -1299,13 +1619,90 @@ fn sidebar(s: &Viewer, p: &Palette) -> El {
         .child(scroll_list)
 }
 
-fn viewport(s: &Viewer, p: &Palette) -> El {
-    let t = s.tab();
-    let bridge = s.bridge.clone();
+/// The header strip of a pane of the split: focus indicator, document, and the pane's own
+/// "open here" and "close" buttons. A press anywhere on it gives the pane the focus.
+fn pane_header(s: &Viewer, p: &Palette, i: usize, t: &DocTab) -> El {
+    let focused = i == s.split.focused;
+    let title = t.title();
+    let failed = t.error.is_some() && t.doc.is_none();
+    let mark_color = if failed {
+        p.danger
+    } else if focused && t.doc.is_some() {
+        p.accent
+    } else {
+        p.ink_subtle
+    };
+    let mark = if t.path.is_some() {
+        el().size(9.0, 11.0).radius(2.0).border(1.25, mark_color)
+    } else {
+        el().size(8.0, 8.0).radius(4.0).border(1.25, mark_color)
+    };
+    let name = text(title.clone())
+        .key(format!("pane-title-{i}"))
+        .font(font_ui(11.5, if focused { 550.0 } else { 450.0 }))
+        .color(if focused { p.ink } else { p.ink_dim })
+        .truncate_middle()
+        .grow(1.0);
+    let small_btn = |key: String, label: &str, glyph: &str, size: f32| {
+        el().key(key)
+            .role("button")
+            .label(label.to_string())
+            .help(label.to_string())
+            .size(20.0, 20.0)
+            .radius(4.0)
+            .center()
+            .cursor(Cursor::Pointer)
+            .hover_fill(p.surface_hover)
+            .child(text(glyph.to_string()).font(font_ui(size, 500.0)).color(p.ink_dim))
+    };
+    let open = small_btn(format!("pane-open-{i}"), "Apri in questo pannello", "+", 14.0)
+        .on_press_tx(move |s: &mut Viewer, _| s.open_dialog_in(i));
+    let close = small_btn(format!("pane-close-{i}"), "Chiudi pannello", "\u{00D7}", 13.0)
+        .on_press_tx(move |s: &mut Viewer, _| s.close_pane(i));
+
+    let mut header = row()
+        .key(format!("pane-head-{i}"))
+        .w_full()
+        .h(PANE_HEADER_H)
+        .pl(10.0)
+        .pr(4.0)
+        .gap(7.0)
+        .items_center()
+        .fill(if focused { p.chrome } else { p.rail })
+        .clip_soft(0.0)
+        .on_background_press_tx(move |s: &mut Viewer, _| s.focus_pane(i))
+        .child(mark)
+        .child(name);
+    if t.doc.is_some() {
+        // Where this pane is: the toolbar only speaks for the focused one.
+        header = header.child(
+            text(format!("{} / {}  \u{00B7}  {:.0}%", t.current + 1, t.page_count().max(1), t.zoom * 100.0))
+                .key(format!("pane-info-{i}"))
+                .font(font_num(11.0, 450.0))
+                .color(p.ink_subtle)
+                .nowrap(),
+        );
+    }
+    header = header
+        .child(open)
+        .child(close)
+        .child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(1.0).fill(p.hairline));
+    if focused {
+        // Accent bar along the top edge of the pane the toolbar drives.
+        header = header.child(el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(2.0).fill(p.accent));
+    }
+    header
+}
+
+/// The scrolling viewport of pane `i`, showing the tab `t`.
+fn viewport(s: &Viewer, p: &Palette, i: usize, t: &DocTab) -> El {
+    let slot = &s.split.panes[i];
+    let bridge = slot.bridge.clone();
     let waker = s.waker.clone();
     let dpr = t.layout.dpr.max(0.25);
+    let key = VIEWPORT_KEYS[i];
 
-    let can_pan = t.layout.w as f32 / dpr > s.vw + 1.0 || t.layout.h as f32 / dpr > s.vh + 1.0;
+    let can_pan = t.layout.w as f32 / dpr > slot.vw + 1.0 || t.layout.h as f32 / dpr > slot.vh + 1.0;
     let vp_cursor = if t.dragging {
         Cursor::Grabbing
     } else if can_pan {
@@ -1315,9 +1712,9 @@ fn viewport(s: &Viewer, p: &Palette) -> El {
     };
 
     let mut vp = el()
-        .key("viewport")
+        .key(key)
+        .w_full()
         .grow(1.0)
-        .h_full()
         .min_w(0.0)
         .min_h(0.0)
         .fill(p.stage)
@@ -1327,20 +1724,19 @@ fn viewport(s: &Viewer, p: &Palette) -> El {
         .instant_changes()
         .scroll_xy()
         .on_scroll_offset(move |pos: ScrollPos| {
-            let moved = get(&bridge.sx) != pos.offset[0] || get(&bridge.sy) != pos.offset[1];
-            put(&bridge.sx, pos.offset[0]);
-            put(&bridge.sy, pos.offset[1]);
-            if moved {
+            if bridge.set(pos.offset[0], pos.offset[1]) {
                 if let Some(w) = &waker {
                     w();
                 }
             }
         })
-        .on_layout_tx(|s: &mut Viewer, r: [f32; 4], tx: &mut Tx| {
-            s.viewport_resized(r[2], r[3]);
+        .on_layout_tx(move |s: &mut Viewer, r: [f32; 4], tx: &mut Tx| {
+            s.viewport_resized(i, r[2], r[3]);
             tx.request_poll();
         })
-        .on_wheel(|s: &mut Viewer, e: WheelEvent, _tx: &mut Tx| {
+        .on_wheel(move |s: &mut Viewer, e: WheelEvent, _tx: &mut Tx| {
+            // Scrolling or zooming inside a pane is working in it: it takes the focus.
+            s.focus_pane(i);
             if !(e.mods.cmd || e.mods.ctrl) || e.dy == 0.0 {
                 return false;
             }
@@ -1350,15 +1746,22 @@ fn viewport(s: &Viewer, p: &Palette) -> El {
             } else {
                 1.12f32.powf(e.dy.signum())
             };
-            let pane = s.pane();
-            let t = s.tabs.active_mut();
+            let pane = s.pane_at(i);
+            let Some(t) = s.tabs.get_mut(s.split.panes[i].tab_id) else {
+                return false;
+            };
             t.fit = Fit::None;
             t.zoom_to(&pane, t.zoom * f, Some((e.x, e.y)));
             true
         })
-        .on_drag(|s: &mut Viewer, drag: &mut Drag, tx: &mut Tx| {
-            let pane = s.pane();
-            let t = s.tabs.active_mut();
+        .on_drag(move |s: &mut Viewer, drag: &mut Drag, tx: &mut Tx| {
+            if drag.phase == Phase::Down {
+                s.focus_pane(i);
+            }
+            let pane = s.pane_at(i);
+            let Some(t) = s.tabs.get_mut(s.split.panes[i].tab_id) else {
+                return;
+            };
             match drag.phase {
                 Phase::Down => {
                     if drag.clicks == 2 {
@@ -1383,7 +1786,7 @@ fn viewport(s: &Viewer, p: &Palette) -> El {
                         t.expect = None;
                         t.glide_y = None;
                         t.dirty = true;
-                        tx.scroll_to_instant("viewport", nx, ny);
+                        tx.scroll_to_instant(VIEWPORT_KEYS[i], nx, ny);
                         tx.request_poll();
                     }
                 }
@@ -1397,27 +1800,47 @@ fn viewport(s: &Viewer, p: &Palette) -> El {
         let (msg, col_c) = match (&t.loading, &t.error) {
             (_, Some(e)) => (format!("Impossibile aprire il documento: {e}"), p.danger),
             (Some(name), _) => (format!("Apertura di {name}\u{2026}"), p.ink_dim),
+            _ if s.split.is_split() => ("Scegli una scheda, trascinane una qui o apri un PDF in questo pannello".to_string(), p.ink_dim),
             _ => ("Apri un PDF con \u{201C}Apri\u{201D} (Ctrl+O) o trascina un file nella finestra".to_string(), p.ink_dim),
         };
-        return vp.child(
-            el().w_full()
-                .h_full()
-                .center()
-                .child(text(msg).key("empty").font(font_ui(14.0, 500.0)).color(col_c)),
-        );
+        let mut empty = col()
+            .w_full()
+            .h_full()
+            .px(24.0)
+            .gap(14.0)
+            .center()
+            .child(text(msg).key(format!("empty-{i}")).font(font_ui(if s.split.is_split() { 13.0 } else { 14.0 }, 500.0)).color(col_c));
+        if s.split.is_split() && t.loading.is_none() {
+            empty = empty.child(
+                el().key(format!("pane-pick-{i}"))
+                    .role("button")
+                    .label("Apri PDF in questo pannello")
+                    .h(28.0)
+                    .px(12.0)
+                    .radius(6.0)
+                    .center()
+                    .cursor(Cursor::Pointer)
+                    .fill(p.surface)
+                    .hover_fill(p.surface_hover)
+                    .border(1.0, p.hairline)
+                    .on_press_tx(move |s: &mut Viewer, _| s.open_dialog_in(i))
+                    .child(text("Apri PDF\u{2026}").font(font_ui(12.0, 500.0)).color(p.ink).nowrap()),
+            );
+        }
+        return vp.child(empty);
     }
 
     let s_px = t.layout.scale_q as f32 / 1000.0;
     let tile = TILE as f32;
     let mut items: Vec<El> = Vec::with_capacity(t.show.len() + t.old.len() + 2 * (t.vis.1 - t.vis.0) + 1);
 
-    for i in t.vis.0..t.vis.1 {
-        let Some(b) = t.layout.pages.get(i) else { continue };
+    for n in t.vis.0..t.vis.1 {
+        let Some(b) = t.layout.pages.get(n) else { continue };
         let (x, y, w, h) = (b.x as f32 / dpr, b.y as f32 / dpr, b.w as f32 / dpr, b.h as f32 / dpr);
-        let preview = t.previews.get(i).and_then(|o| o.as_ref());
+        let preview = t.previews.get(n).and_then(|o| o.as_ref());
         // Transparent background once preview is loaded so dark covers never show a white subpixel halo.
         let mut page = el()
-            .key(format!("page-{i}"))
+            .key(format!("page-{i}-{n}"))
             .absolute(x, y)
             .size(w, h)
             .radius(2.0)
@@ -1435,7 +1858,7 @@ fn viewport(s: &Viewer, p: &Palette) -> El {
         let x = (b.x as f32 + o.rect[0] * s_px) / dpr;
         let y = (b.y as f32 + o.rect[1] * s_px) / dpr;
         items.push(
-            el().key(format!("old-{:x}", o.id))
+            el().key(format!("old-{i}-{:x}", o.id))
                 .absolute(x, y)
                 .size(o.rect[2] * s_px / dpr, o.rect[3] * s_px / dpr)
                 .pixels(&o.pixels),
@@ -1447,7 +1870,7 @@ fn viewport(s: &Viewer, p: &Palette) -> El {
         let x = (b.x as f32 + st.tx as f32 * tile) / dpr;
         let y = (b.y as f32 + st.ty as f32 * tile) / dpr;
         items.push(
-            el().key(format!("tile-{}-{}-{}-{}", st.page, t.layout.scale_q, st.tx, st.ty))
+            el().key(format!("tile-{i}-{}-{}-{}-{}", st.page, t.layout.scale_q, st.tx, st.ty))
                 .absolute(x, y)
                 .size(st.w as f32 / dpr, st.h as f32 / dpr)
                 .pixels(&st.pixels)
@@ -1456,11 +1879,133 @@ fn viewport(s: &Viewer, p: &Palette) -> El {
     }
 
     vp = vp.child(
-        el().key("content")
+        el().key(format!("content-{i}"))
             .size(t.layout.w as f32 / dpr, t.layout.h as f32 / dpr)
             .children(items),
     );
     vp
+}
+
+/// Pane `i` of the workspace: its header (only while the view is split) over its viewport.
+fn pane_view(s: &Viewer, p: &Palette, i: usize, frame: [f32; 4]) -> El {
+    let pane = col().key(format!("pane-{i}")).min_w(0.0).min_h(0.0).clip_soft(0.0).instant_changes();
+    // The first pane takes the share the divider gives it, the second one what is left.
+    let mut pane = match (s.split.layout, i) {
+        (SplitLayout::Vertical, 0) => pane.w(frame[2]).h_full(),
+        (SplitLayout::Horizontal, 0) => pane.h(frame[3]).w_full(),
+        (SplitLayout::Horizontal, _) => pane.grow(1.0).w_full(),
+        _ => pane.grow(1.0).h_full(),
+    };
+    let Some(t) = s.tabs.get(s.split.panes[i].tab_id) else {
+        return pane;
+    };
+    if s.split.is_split() {
+        pane = pane.child(pane_header(s, p, i, t));
+    }
+    pane.child(viewport(s, p, i, t))
+}
+
+/// The drag handle between the two panes: drag to resize, double click for two equal halves.
+fn divider(s: &Viewer, p: &Palette) -> El {
+    let vertical = s.split.layout == SplitLayout::Vertical;
+    let grabbed = s.split.resizing();
+    let handle = el()
+        .key("split-divider")
+        .role("separator")
+        .label("Ridimensiona i pannelli")
+        .help("Trascina per ridimensionare \u{00B7} doppio clic per 50/50")
+        .cursor(if vertical { Cursor::ResizeColumn } else { Cursor::ResizeRow })
+        .fill(if grabbed { p.accent } else { p.hairline })
+        .hover_fill(if grabbed { p.accent } else { p.accent.alpha(0.55) })
+        .on_drag(|s: &mut Viewer, d: &mut Drag, tx: &mut Tx| {
+            let changed = match d.phase {
+                Phase::Down if d.clicks == 2 => s.split.reset_ratio(),
+                Phase::Down => {
+                    s.split.resize_begin();
+                    false
+                }
+                Phase::Move => s.split.resize_move(d.dx, d.dy),
+                Phase::Up => s.split.resize_end(d.cancelled()),
+            };
+            if changed {
+                // Both panes changed size: their tabs refit as soon as layout confirms it.
+                s.tabs.mark_refit();
+                tx.request_poll();
+            }
+        });
+    if vertical {
+        handle.w(DIVIDER).h_full()
+    } else {
+        handle.h(DIVIDER).w_full()
+    }
+}
+
+/// The translucent snap zones shown over the workspace while a tab is dragged: the two halves
+/// it can snap to, the one under the pointer lit up.
+fn snap_overlay(s: &Viewer, p: &Palette, hover: Option<SnapZone>) -> El {
+    let [_, _, w, h] = s.split.area;
+    let zones = match hover {
+        Some(SnapZone::Top | SnapZone::Bottom) => [SnapZone::Top, SnapZone::Bottom],
+        _ => [SnapZone::Left, SnapZone::Right],
+    };
+    let inset = 10.0;
+    let mut overlay = el()
+        .key("snap-overlay")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .inert()
+        .fill(p.stage.alpha(0.45));
+    for zone in zones {
+        let [x, y, zw, zh] = split::zone_frame(zone, w, h);
+        let hot = hover == Some(zone);
+        let pill = el()
+            .h(26.0)
+            .px(12.0)
+            .radius(13.0)
+            .center()
+            .fill(if hot { p.accent } else { p.surface })
+            .border(1.0, if hot { p.accent } else { p.hairline })
+            .child(text(zone.label()).font(font_ui(12.0, 600.0)).color(if hot { p.ink } else { p.ink_dim }).nowrap());
+        overlay = overlay.child(
+            el().key(format!("snap-zone-{}", zone.pane()))
+                .absolute(x + inset, y + inset)
+                .size((zw - 2.0 * inset).max(0.0), (zh - 2.0 * inset).max(0.0))
+                .radius(10.0)
+                .center()
+                .fill(p.accent.alpha(if hot { 0.30 } else { 0.07 }))
+                .border(if hot { 2.0 } else { 1.0 }, p.accent.alpha(if hot { 0.95 } else { 0.35 }))
+                .child(pill),
+        );
+    }
+    overlay
+}
+
+/// Everything between the thumbnail rail and the right edge: one pane, or two with the divider
+/// between them, and the snap zones on top while a tab is being dragged.
+fn workspace(s: &Viewer, p: &Palette) -> El {
+    let frames = s.split.frames();
+    let stacked = s.split.layout == SplitLayout::Horizontal;
+    let mut ws = (if stacked { col() } else { row() })
+        .key("workspace")
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .clip_soft(0.0)
+        .instant_changes()
+        .on_layout_tx(|s: &mut Viewer, r: [f32; 4], tx: &mut Tx| {
+            if s.split.set_area(r) {
+                s.relaid = true;
+                tx.request_poll();
+            }
+        })
+        .child(pane_view(s, p, 0, frames.panes[0]));
+    if s.split.is_split() {
+        ws = ws.child(divider(s, p)).child(pane_view(s, p, 1, frames.panes[1]));
+    }
+    if let Some(hover) = s.split.snap_overlay() {
+        ws = ws.child(snap_overlay(s, p, hover));
+    }
+    ws
 }
 
 fn view(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
@@ -1477,12 +2022,14 @@ fn view_inner(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
     let p = palette();
 
     let mut body = row().key("body").w_full().grow(1.0).min_h(0.0).clip_soft(0.0);
-    if s.sidebar && s.tab().doc.is_some() {
+    // In a split the rail keeps its place even when the focused pane is still empty, so the
+    // panes do not jump every time the focus moves.
+    if s.sidebar && (s.tab().doc.is_some() || s.split.is_split()) {
         body = body
             .child(sidebar(s, &p))
             .child(el().w(1.0).h_full().fill(p.hairline));
     }
-    body = body.child(viewport(s, &p));
+    body = body.child(workspace(s, &p));
 
     col()
         .key("root")
@@ -1553,6 +2100,17 @@ fn scene_tabs(s: &mut Viewer) {
     s.switch_tab(0);
     s.switch_tab(1);
 }
+/// Two different PDFs side by side: the catalogue on the left, with the focus, on page 5; the
+/// Iron Planter on the right on page 3.
+fn scene_split(s: &mut Viewer) {
+    s.open_bench(0);
+    s.open_bench(1);
+    s.set_split(SplitLayout::Vertical);
+    s.focus_pane(1);
+    s.goto_page(2);
+    s.focus_pane(0);
+    s.goto_page(4);
+}
 
 pub fn run() {
     sys::configure_fast_dxc();
@@ -1567,6 +2125,7 @@ pub fn run() {
             ("onda", scene_onda),
             ("zoom", scene_zoom),
             ("tabs", scene_tabs),
+            ("split", scene_split),
         ],
         setup: Some(setup),
         poll: Some(poll),
