@@ -3,6 +3,7 @@
 
 pub mod color;
 pub mod content;
+pub mod crypto;
 pub mod document;
 pub mod filters;
 pub mod font;
@@ -14,6 +15,7 @@ pub mod jpeg;
 pub mod object;
 pub mod raster;
 pub mod render;
+pub mod writer;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,7 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use self::color::CsCache;
 use self::content::DisplayList;
-use self::document::Document;
+use self::document::{Document, OpenError};
 use self::font::Font;
 use self::image::{ImageCache, ImageSource};
 use self::object::{Dict, Obj, Stream};
@@ -43,14 +45,30 @@ pub struct Pdf {
 pub const IMAGE_CACHE_BYTES: usize = 256 << 20;
 
 impl Pdf {
+    /// Opens an unencrypted file (or one protected by an owner password only).
     pub fn open(path: &str) -> Result<Pdf, String> {
         let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
         Pdf::from_bytes(data)
     }
 
+    /// Opens a file, decrypting it with `password` (user or owner) when it is encrypted.
+    /// `None` tries the empty password and reports `OpenError::PasswordRequired` otherwise.
+    pub fn open_with_password(path: &str, password: Option<&str>) -> Result<Pdf, OpenError> {
+        let data = std::fs::read(path).map_err(|e| OpenError::Other(format!("{path}: {e}")))?;
+        Pdf::from_bytes_with_password(data, password)
+    }
+
     pub fn from_bytes(data: Vec<u8>) -> Result<Pdf, String> {
         let file_size = data.len();
-        let doc = Document::open(data)?;
+        Ok(Pdf::from_document(Document::open(data)?, file_size))
+    }
+
+    pub fn from_bytes_with_password(data: Vec<u8>, password: Option<&str>) -> Result<Pdf, OpenError> {
+        let file_size = data.len();
+        Ok(Pdf::from_document(Document::open_with_password(data, password)?, file_size))
+    }
+
+    fn from_document(doc: Document, file_size: usize) -> Pdf {
         let mut oc_off = HashSet::new();
         if let Some(root) = doc.get_dict(&doc.trailer, "Root") {
             if let Some(ocp) = doc.get_dict(&root, "OCProperties") {
@@ -65,7 +83,7 @@ impl Pdf {
                 }
             }
         }
-        Ok(Pdf {
+        Pdf {
             doc,
             cs_cache: Mutex::new(HashMap::new()),
             fonts: Mutex::new(HashMap::new()),
@@ -74,7 +92,7 @@ impl Pdf {
             oc_off,
             next_id: AtomicU64::new(1 << 40),
             file_size,
-        })
+        }
     }
 
     pub fn page_count(&self) -> usize {

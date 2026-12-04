@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::pdf::content::DisplayList;
+use crate::pdf::document::OpenError;
 use crate::pdf::geom::IRect;
 use crate::pdf::render;
 use crate::pdf::Pdf;
@@ -58,11 +59,19 @@ pub struct DocState {
 }
 
 impl DocState {
+    /// Opens an unencrypted document (or one whose user password is empty).
+    #[allow(dead_code)] // password-less entry point kept for the tests and existing callers
     pub fn open(path: &str, generation: u64) -> Result<DocState, String> {
+        DocState::open_with_password(path, None, generation).map_err(|e| e.to_string())
+    }
+
+    /// Opens a document, decrypting it with `password` when it is encrypted. A missing or
+    /// wrong password is reported as `OpenError::PasswordRequired` / `OpenError::WrongPassword`.
+    pub fn open_with_password(path: &str, password: Option<&str>, generation: u64) -> Result<DocState, OpenError> {
         let t = Instant::now();
-        let pdf = Pdf::open(path)?;
+        let pdf = Pdf::open_with_password(path, password)?;
         if pdf.page_count() == 0 {
-            return Err(format!("{path}: nessuna pagina"));
+            return Err(OpenError::Other(format!("{path}: nessuna pagina")));
         }
         let sizes = (0..pdf.page_count()).map(|i| pdf.page_size(i)).collect();
         let name = std::path::Path::new(path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
@@ -138,7 +147,9 @@ impl DocState {
 }
 
 pub enum Msg {
-    Opened { generation: u64, result: Result<Arc<DocState>, String> },
+    /// Result of `Engine::open` / `Engine::open_with_password`. An encrypted document that
+    /// needs a (different) password fails with `OpenError::PasswordRequired` / `WrongPassword`.
+    Opened { generation: u64, result: Result<Arc<DocState>, OpenError> },
     Tile { generation: u64, key: JobKey, w: u32, h: u32, data: Vec<u8>, ms: f64, dl_ms: Option<f64> },
     Preview { generation: u64, page: u32, w: u32, h: u32, data: Vec<u8> },
 }
@@ -233,10 +244,17 @@ impl Engine {
     }
 
     /// Opens a document off the UI thread; the result arrives as `Msg::Opened`.
+    #[allow(dead_code)] // password-less entry point kept for the tests and existing callers
     pub fn open(&self, path: String, generation: u64) {
+        self.open_with_password(path, None, generation);
+    }
+
+    /// Opens a possibly encrypted document off the UI thread with `password` (user or owner);
+    /// the result arrives as `Msg::Opened`.
+    pub fn open_with_password(&self, path: String, password: Option<String>, generation: u64) {
         let sh = self.shared.clone();
         let _ = std::thread::Builder::new().name("pdf-open".into()).spawn(move || {
-            let result = DocState::open(&path, generation).map(Arc::new);
+            let result = DocState::open_with_password(&path, password.as_deref(), generation).map(Arc::new);
             sh.out.lock().unwrap().push(Msg::Opened { generation, result });
             sh.wake();
         });

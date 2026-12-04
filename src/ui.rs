@@ -25,6 +25,10 @@ use crate::cli;
 use crate::engine::{DocState, Engine, JobKey, Msg, Waker, TILE};
 use crate::sys;
 
+/// Password modals: unlock prompt for encrypted PDFs and the "Proteggi" export dialog.
+#[path = "ui_password.rs"]
+mod password;
+
 const MARGIN: f32 = 24.0;
 const GAP: f32 = 16.0;
 const TOOLBAR_H: f32 = 48.0;
@@ -262,6 +266,8 @@ pub struct Viewer {
     bench: Vec<String>,
     title: Option<String>,
     trace: bool,
+    /// State of the password modals (see `ui_password.rs`).
+    pw: password::PasswordUi,
 }
 
 fn init() -> Viewer {
@@ -319,6 +325,7 @@ fn init() -> Viewer {
         bench: cli::bench_paths(),
         title: None,
         trace: std::env::var_os("PDFRS_TRACE").is_some(),
+        pw: password::PasswordUi::default(),
     };
     put(&v.bridge.dpr, 1.0);
     let arg = rune::extra_args()
@@ -333,23 +340,32 @@ fn init() -> Viewer {
 
 impl Viewer {
     fn open_path(&mut self, path: &str) {
+        self.open_path_with(path, None);
+    }
+
+    /// Opens `path`; `password` unlocks an encrypted document. A missing or wrong password
+    /// brings up the unlock prompt (`ui_password.rs`) instead of an error.
+    fn open_path_with(&mut self, path: &str, password: Option<String>) {
         self.generation += 1;
         self.error = None;
+        self.pw.opening(path);
         let name = std::path::Path::new(path)
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| path.to_string());
         if self.sync {
-            match DocState::open(path, self.generation) {
+            match DocState::open_with_password(path, password.as_deref(), self.generation) {
                 Ok(d) => self.install(Arc::new(d)),
                 Err(e) => {
-                    self.doc = None;
-                    self.error = Some(e);
+                    if !self.password_needed(&e) {
+                        self.doc = None;
+                        self.error = Some(e.to_string());
+                    }
                 }
             }
         } else {
             self.loading = Some(name);
-            self.engine.open(path.to_string(), self.generation);
+            self.engine.open_with_password(path.to_string(), password, self.generation);
         }
         self.dirty = true;
     }
@@ -398,6 +414,7 @@ impl Viewer {
         self.tile_bytes = 0;
         self.loading = None;
         self.error = None;
+        self.pw.document_opened();
         self.title = Some(format!("{} \u{2014} PDF Viewer", doc.name));
 
         // Precompute virtualized thumbnail card positions.
@@ -613,7 +630,9 @@ impl Viewer {
                     Ok(doc) => self.install(doc),
                     Err(e) => {
                         self.loading = None;
-                        self.error = Some(e);
+                        if !self.password_needed(&e) {
+                            self.error = Some(e.to_string());
+                        }
                     }
                 }
                 true
@@ -936,6 +955,7 @@ fn poll_inner(s: &mut Viewer, t: f64, tx: &mut Tx) -> bool {
     for msg in s.engine.drain() {
         changed |= s.accept(msg);
     }
+    changed |= s.poll_password();
 
     if let Some(rx) = &s.dialog {
         match rx.try_recv() {
@@ -1007,6 +1027,10 @@ fn poll_inner(s: &mut Viewer, t: f64, tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut Viewer, e: &KeyEvent, tx: &mut Tx) -> bool {
+    // A password modal owns the keyboard: no navigation or shortcuts behind it.
+    if s.pw.is_open() {
+        return false;
+    }
     let n = s.doc.as_ref().map(|d| d.page_count()).unwrap_or(0);
     match &e.key {
         Key::Command('o') => s.open_dialog(),
@@ -1266,7 +1290,7 @@ fn toolbar(s: &Viewer, p: &Palette) -> El {
                 .live_text(&s.live_hud),
         );
 
-    row()
+    let mut bar = row()
         .key("toolbar")
         .w_full()
         .h(TOOLBAR_H)
@@ -1278,8 +1302,12 @@ fn toolbar(s: &Viewer, p: &Palette) -> El {
         .child(left_zone)
         .child(spacer())
         .child(center_island)
-        .child(spacer())
-        .child(hud_pill)
+        .child(spacer());
+    // "Proteggi": export a password-protected copy (only with a document open).
+    if let Some(protect) = password::protect_button(s, p) {
+        bar = bar.child(protect);
+    }
+    bar.child(hud_pill)
 }
 
 fn status_bar(s: &Viewer, p: &Palette) -> El {
@@ -1593,7 +1621,7 @@ fn view_inner(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
     }
     body = body.child(viewport(s, &p));
 
-    col()
+    let root = col()
         .key("root")
         .w_full()
         .h_full()
@@ -1613,7 +1641,12 @@ fn view_inner(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
         .child(el().w_full().h(1.0).fill(p.hairline))
         .child(body)
         .child(el().w_full().h(1.0).fill(p.hairline))
-        .child(status_bar(s, &p))
+        .child(status_bar(s, &p));
+    // Password modals are drawn above everything else.
+    match password::overlay(s, &p) {
+        Some(overlay) => root.child(overlay),
+        None => root,
+    }
 }
 
 // ============================================================================
@@ -1661,6 +1694,8 @@ pub fn run() {
             ("tecniche", scene_tecniche),
             ("onda", scene_onda),
             ("zoom", scene_zoom),
+            ("password", password::scene_password),
+            ("proteggi", password::scene_protect),
         ],
         setup: Some(setup),
         poll: Some(poll),
