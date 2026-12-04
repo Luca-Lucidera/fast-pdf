@@ -934,6 +934,42 @@ impl TabSet {
         self.begin_load(self.active, path)
     }
 
+    /// Re-triggers loading `path` into the tab with `id`, keeping its slot in place.
+    pub fn reload_tab(&mut self, id: u64, path: &str) -> Option<Opening> {
+        let index = self.index_of(id)?;
+        Some(self.begin_load(index, path))
+    }
+
+    /// Returns `(tab_id, path)` for the tab currently waiting on `generation`.
+    pub fn loading_target(&self, generation: u64) -> Option<(u64, String)> {
+        self.tabs
+            .iter()
+            .find(|t| t.generation == generation && t.loading.is_some())
+            .and_then(|t| t.path.as_ref().map(|p| (t.id, p.clone())))
+    }
+
+    /// Cancels an in-flight load for `generation` without marking an error (e.g. while prompting
+    /// for a PDF password). Returns the tab's index if found.
+    pub fn pause_load(&mut self, generation: u64) -> Option<usize> {
+        let index = self.tabs.iter().position(|t| t.generation == generation && t.loading.is_some())?;
+        let tab = &mut self.tabs[index];
+        tab.loading = None;
+        tab.dirty = true;
+        Some(index)
+    }
+
+    /// Clears a blank tab's path/loading/error back to a clean empty slot (when unlocking is cancelled).
+    pub fn reset_blank(&mut self, id: u64) {
+        if let Some(tab) = self.get_mut(id) {
+            if tab.doc.is_none() {
+                tab.path = None;
+                tab.loading = None;
+                tab.error = None;
+                tab.dirty = true;
+            }
+        }
+    }
+
     fn begin_load(&mut self, index: usize, path: &str) -> Opening {
         let generation = self.next_generation;
         self.next_generation += 1;

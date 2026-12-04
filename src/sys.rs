@@ -1,5 +1,6 @@
-//! Raw Win32 FFI (no external crates): process memory counters, native Open File dialog,
-//! Monitor #1 (`DISPLAY1`) work-area query, and Windows SDK `dxcompiler.dll` discovery.
+//! Raw Win32 FFI (no external crates): process memory counters, native Open / Save File
+//! dialogs, the system CSPRNG (`BCryptGenRandom`), Monitor #1 (`DISPLAY1`) work-area query, and
+//! Windows SDK `dxcompiler.dll` discovery.
 
 use std::path::{Path, PathBuf};
 
@@ -77,6 +78,67 @@ mod win {
     #[link(name = "comdlg32")]
     extern "system" {
         fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+        fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> i32;
+    }
+
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(algorithm: *mut c_void, buffer: *mut u8, len: u32, flags: u32) -> i32;
+    }
+
+    /// Fills `buf` from the system-preferred CSPRNG. Returns false if the call failed.
+    pub fn os_random(buf: &mut [u8]) -> bool {
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x2;
+        for chunk in buf.chunks_mut(1 << 30) {
+            // SAFETY: the pointer and length describe a live, writable buffer; a null algorithm
+            // handle is what BCRYPT_USE_SYSTEM_PREFERRED_RNG requires.
+            let status = unsafe { BCryptGenRandom(std::ptr::null_mut(), chunk.as_mut_ptr(), chunk.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+            if status < 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn save_file_dialog(initial_dir: Option<&str>, default_name: Option<&str>) -> Option<String> {
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+        let filter: Vec<u16> = "PDF (*.pdf)\0*.pdf\0Tutti i file (*.*)\0*.*\0\0".encode_utf16().collect();
+        let title = wide("Esporta PDF protetto");
+        let ext = wide("pdf");
+        let dir = initial_dir.map(wide);
+        let mut file = vec![0u16; 4096];
+        if let Some(name) = default_name {
+            // The dialog refuses to open when the proposed name is not a valid file name.
+            let clean: String = name.chars().filter(|c| !c.is_control() && !"<>:\"/\\|?*".contains(*c)).collect();
+            for (slot, unit) in file.iter_mut().zip(clean.encode_utf16().take(1024)) {
+                *slot = unit;
+            }
+        }
+        // SAFETY: all pointers reference live, NUL-terminated buffers for the duration of the call.
+        unsafe {
+            let mut ofn: OpenFileNameW = std::mem::zeroed();
+            ofn.lStructSize = std::mem::size_of::<OpenFileNameW>() as u32;
+            ofn.lpstrFilter = filter.as_ptr();
+            ofn.nFilterIndex = 1;
+            ofn.lpstrFile = file.as_mut_ptr();
+            ofn.nMaxFile = file.len() as u32;
+            ofn.lpstrTitle = title.as_ptr();
+            ofn.lpstrDefExt = ext.as_ptr();
+            if let Some(d) = &dir {
+                ofn.lpstrInitialDir = d.as_ptr();
+            }
+            // OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_OVERWRITEPROMPT
+            ofn.Flags = 0x0008_0000 | 0x0000_0800 | 0x0000_0008 | 0x0000_0004 | 0x0000_0002;
+            if GetSaveFileNameW(&mut ofn) == 0 {
+                return None;
+            }
+        }
+        let len = file.iter().position(|c| *c == 0).unwrap_or(0);
+        if len == 0 {
+            None
+        } else {
+            Some(String::from_utf16_lossy(&file[..len]))
+        }
     }
 
     #[link(name = "user32")]
@@ -177,7 +239,40 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{display1_work_area, memory, open_file_dialog};
+pub use win::{display1_work_area, memory, open_file_dialog, save_file_dialog};
+
+#[cfg(windows)]
+use win::os_random;
+
+#[cfg(not(windows))]
+fn os_random(buf: &mut [u8]) -> bool {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(buf)).is_ok()
+}
+
+/// Fills `buf` with cryptographically secure random bytes: Win32 `BCryptGenRandom` with the
+/// system-preferred RNG (`/dev/urandom` elsewhere).
+pub fn random_bytes(buf: &mut [u8]) {
+    if os_random(buf) {
+        return;
+    }
+    // Last resort when the OS source is unavailable: `RandomState` keys are seeded from OS
+    // entropy by the standard library, mixed here with the clock and a counter.
+    use std::hash::{BuildHasher, Hasher};
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    for (i, chunk) in buf.chunks_mut(8).enumerate() {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(nanos);
+        h.write_usize(i);
+        chunk.copy_from_slice(&h.finish().to_le_bytes()[..chunk.len()]);
+    }
+}
+
+/// Native "Save As" dialog for the protected export (unavailable off Windows).
+#[cfg(not(windows))]
+pub fn save_file_dialog(_initial_dir: Option<&str>, _default_name: Option<&str>) -> Option<String> {
+    None
+}
 
 #[cfg(not(windows))]
 pub fn display1_work_area() -> Option<(i32, i32, i32, i32)> {

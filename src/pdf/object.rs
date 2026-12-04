@@ -26,6 +26,9 @@ pub struct Stream {
     pub dict: Dict,
     pub start: usize,
     pub len: usize,
+    /// Object number and generation of the stream when it belongs to an encrypted document:
+    /// the per-object key that decrypts its data is derived from them.
+    pub crypt_id: Option<(u32, u16)>,
 }
 
 impl Dict {
@@ -306,7 +309,7 @@ impl<'a> Lexer<'a> {
         }
         let raw = &d[s..self.pos];
         if !has_hash {
-            return Token::Name(String::from_utf8_lossy(raw).into_owned());
+            return Token::Name(name_from_bytes(raw));
         }
         let mut out = Vec::with_capacity(raw.len());
         let mut i = 0;
@@ -321,7 +324,7 @@ impl<'a> Lexer<'a> {
             out.push(raw[i]);
             i += 1;
         }
-        Token::Name(String::from_utf8_lossy(&out).into_owned())
+        Token::Name(name_from_bytes(&out))
     }
 
     fn hex_string(&mut self) -> Token {
@@ -491,6 +494,45 @@ impl<'a> Lexer<'a> {
             Token::ArrayEnd | Token::DictEnd | Token::Eof => return None,
         })
     }
+}
+
+/// First code point of the private-use range that carries name bytes which are not UTF-8.
+const NAME_ESCAPE: u32 = 0xF700;
+
+/// Decodes the bytes of a name. Names are arbitrary byte strings: valid UTF-8 maps to itself
+/// and any other byte is carried through a private-use code point (`U+F700 + byte`), so that
+/// [`name_to_bytes`] can reproduce the original bytes exactly when a file is rewritten.
+pub fn name_from_bytes(raw: &[u8]) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(s) => {
+                out.push_str(s);
+                return out;
+            }
+            Err(e) => {
+                let (good, bad) = rest.split_at(e.valid_up_to());
+                out.push_str(std::str::from_utf8(good).unwrap_or_default());
+                out.push(char::from_u32(NAME_ESCAPE + bad[0] as u32).unwrap_or('\u{FFFD}'));
+                rest = &bad[1..];
+            }
+        }
+    }
+}
+
+/// The original bytes of a name decoded by [`name_from_bytes`].
+pub fn name_to_bytes(name: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(name.len());
+    for c in name.chars() {
+        let u = c as u32;
+        if (NAME_ESCAPE + 0x80..=NAME_ESCAPE + 0xFF).contains(&u) {
+            out.push((u - NAME_ESCAPE) as u8);
+        } else {
+            out.extend_from_slice(c.encode_utf8(&mut [0u8; 4]).as_bytes());
+        }
+    }
+    out
 }
 
 /// Decodes a PDF text string (PDFDocEncoding approximated as Latin-1, or UTF-16BE with BOM).

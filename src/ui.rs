@@ -26,9 +26,14 @@ use rune::{
 
 use crate::cli;
 use crate::engine::{DocState, Engine, JobKey, Msg, Waker, TILE};
+use crate::pdf::document::OpenError;
 use crate::split::{self, ScrollMark, SnapZone, SplitLayout, SplitView, DIVIDER, PANE_HEADER_H};
 use crate::sys;
 use crate::tab::{Discarded, DocTab, Fit, Opening, Pane, TabSet, THUMB_LABEL_GAP, THUMB_LABEL_H, THUMB_PAD_TOP, THUMB_W};
+
+/// Password modals: unlock prompt for encrypted PDFs and the "Proteggi" export dialog.
+#[path = "ui_password.rs"]
+mod password;
 
 const TABBAR_H: f32 = 36.0;
 const TAB_H: f32 = 30.0;
@@ -188,6 +193,8 @@ pub struct Viewer {
     /// Window title as last set.
     title: String,
     trace: bool,
+    /// State of the password modals (see `ui_password.rs`).
+    pw: password::PasswordUi,
 }
 
 fn init() -> Viewer {
@@ -221,6 +228,7 @@ fn init() -> Viewer {
         bench: cli::bench_paths(),
         title: APP_TITLE.to_string(),
         trace: std::env::var_os("PDFRS_TRACE").is_some(),
+        pw: password::PasswordUi::default(),
     };
     put(&v.bridge.dpr, 1.0);
     // Every PDF on the command line gets a tab of its own; the first one is shown.
@@ -286,15 +294,32 @@ impl Viewer {
 
     /// Carries out what the tab set decided for an open request.
     fn start(&mut self, opening: Opening, path: &str) {
+        self.start_with(opening, path, None);
+    }
+
+    /// Carries out an open request, optionally supplying a PDF password.
+    fn start_with(&mut self, opening: Opening, path: &str, password: Option<String>) {
         self.reveal_tab = true;
         let Opening::Load { generation, .. } = opening else {
             return;
         };
         if self.sync {
-            let result = DocState::open(path, generation).map(Arc::new);
+            let result = DocState::open_with_password(path, password.as_deref(), generation).map(Arc::new);
             self.finish_open(generation, result);
         } else {
-            self.engine.open(path.to_string(), generation);
+            self.engine.open_with_password(path.to_string(), password, generation);
+        }
+    }
+
+    /// Re-opens `path` in tab `tab_id` with `password` (used by the unlock prompt).
+    fn unlock_tab_with(&mut self, tab_id: u64, path: &str, password: String) {
+        if let Some(opening) = self.tabs.reload_tab(tab_id, path) {
+            self.start_with(opening, path, Some(password));
+        } else {
+            let opening = self.tabs.open_in_active(path, self.rail_y());
+            let rail = self.rail_y();
+            self.split.reconcile(&mut self.tabs, rail);
+            self.start_with(opening, path, Some(password));
         }
     }
 
@@ -379,14 +404,23 @@ impl Viewer {
     }
 
     /// Delivers a finished open to the tab that asked for it.
-    fn finish_open(&mut self, generation: u64, result: Result<Arc<DocState>, String>) -> bool {
+    fn finish_open(&mut self, generation: u64, result: Result<Arc<DocState>, OpenError>) -> bool {
+        if let Err(err) = &result {
+            if self.password_needed(generation, err) {
+                return true;
+            }
+        }
         // The document is fitted to the pane its tab is shown in, if it is on screen at all.
         let id = self.tabs.loading_id(generation);
         let shown = id.and_then(|id| self.split.pane_of(id));
         let pane = self.pane_at(shown.unwrap_or(self.split.focused));
-        let Some((index, garbage)) = self.tabs.finish_open(generation, result, &pane) else {
+        let ok = result.is_ok();
+        let Some((index, garbage)) = self.tabs.finish_open(generation, result.map_err(|e| e.to_string()), &pane) else {
             return false;
         };
+        if ok {
+            self.pw.document_opened();
+        }
         if let Some(garbage) = garbage {
             self.discard(garbage);
         }
@@ -804,6 +838,7 @@ fn poll_inner(s: &mut Viewer, t: f64, tx: &mut Tx) -> bool {
     for msg in s.engine.drain() {
         changed |= s.accept(msg);
     }
+    changed |= s.poll_password();
 
     if let Some(rx) = &s.dialog {
         match rx.try_recv() {
@@ -962,6 +997,10 @@ fn sync_panes(s: &mut Viewer, tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut Viewer, e: &KeyEvent, tx: &mut Tx) -> bool {
+    // A password modal owns the keyboard: no navigation or shortcuts behind it.
+    if s.pw.is_open() {
+        return false;
+    }
     let ctrl = e.mods.cmd || e.mods.ctrl;
     // Split view: Ctrl+\ side by side, Ctrl+Shift+\ stacked (Shift+\ types "|"), and the
     // arrows with Ctrl+Alt or Alt+Shift to move between the panes.
@@ -1483,7 +1522,13 @@ fn toolbar(s: &Viewer, p: &Palette) -> El {
         .child(spacer())
         .child(center_island)
         .child(spacer())
-        .child(row().gap(8.0).items_center().child(split_strip(s, p)).child(hud_pill))
+        .child({
+            let mut right = row().gap(8.0).items_center().child(split_strip(s, p));
+            if let Some(protect) = password::protect_button(s, p) {
+                right = right.child(protect);
+            }
+            right.child(hud_pill)
+        })
 }
 
 fn status_bar(s: &Viewer, p: &Palette) -> El {
@@ -2031,7 +2076,7 @@ fn view_inner(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
     }
     body = body.child(workspace(s, &p));
 
-    col()
+    let root = col()
         .key("root")
         .w_full()
         .h_full()
@@ -2051,7 +2096,12 @@ fn view_inner(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
         .child(el().w_full().h(1.0).fill(p.hairline))
         .child(body)
         .child(el().w_full().h(1.0).fill(p.hairline))
-        .child(status_bar(s, &p))
+        .child(status_bar(s, &p));
+    // Password modals are drawn above everything else.
+    match password::overlay(s, &p) {
+        Some(overlay) => root.child(overlay),
+        None => root,
+    }
 }
 
 // ============================================================================
@@ -2126,6 +2176,8 @@ pub fn run() {
             ("zoom", scene_zoom),
             ("tabs", scene_tabs),
             ("split", scene_split),
+            ("password", password::scene_password),
+            ("proteggi", password::scene_protect),
         ],
         setup: Some(setup),
         poll: Some(poll),
