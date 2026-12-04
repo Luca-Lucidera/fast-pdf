@@ -5,7 +5,7 @@
 //! (`set_wanted_multi`) and drains finished results (`drain`).
 //!
 //! Several documents can be served at once: a job is identified by the generation of its
-//! document plus its `JobKey`, so the tabs (and, later, the panes of a split view) never cancel
+//! document plus its `JobKey`, so the tabs and the two panes of a split view never cancel
 //! or shadow each other's work.
 
 use std::collections::HashMap;
@@ -266,7 +266,9 @@ impl Engine {
     }
 
     /// Replaces the set of wanted jobs with those of a single document: `set_wanted_multi` for
-    /// the common one-document case.
+    /// the common one-document case. The viewer always goes through `set_wanted_multi` (it may
+    /// be showing two documents), so this is a convenience for tools and tests.
+    #[allow(dead_code)]
     pub fn set_wanted(&self, doc: &Arc<DocState>, wanted: &[(JobKey, u32)]) {
         let wanted: Vec<(Arc<DocState>, JobKey, u32)> = wanted.iter().map(|(k, prio)| (doc.clone(), *k, *prio)).collect();
         self.set_wanted_multi(&wanted);

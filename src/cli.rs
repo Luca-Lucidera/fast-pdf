@@ -100,7 +100,7 @@ pub fn run(args: &[String]) -> Option<i32> {
                  pdfrs --render-png <file.pdf> [--page N | --pages A-B | --pages all]\n                    \
                  [--scale S | --width PX] [--out file.png | --out-dir dir]\n  \
                  pdfrs --bench [file.pdf ...] [--scale S] [--threads N]\n  \
-                 pdfrs --snap out.png [--scene iron|domino|catalogo|tecniche|onda|zoom|tabs] [--settle] [--size WxH]\n                    \
+                 pdfrs --snap out.png [--scene iron|domino|catalogo|tecniche|onda|zoom|tabs|split] [--settle] [--size WxH]\n                    \
                  istantanea PNG dell'interfaccia senza finestra (strumenti headless di Rune)\n\n\
                  TASTIERA:\n  \
                  Ctrl+O apri   Ctrl+G vai alla pagina   Ctrl+B miniature   Alt+1..4 PDF di benchmark\n  \
@@ -110,6 +110,12 @@ pub fn run(args: &[String]) -> Option<i32> {
                  Ctrl+T nuova scheda   Ctrl+W chiudi scheda   Ctrl+1..9 vai alla scheda 1..9\n  \
                  Ctrl+Tab / Ctrl+PagGiu scheda successiva   Ctrl+Maiusc+Tab / Ctrl+PagSu scheda precedente\n  \
                  clic centrale su una scheda per chiuderla   trascina uno o più PDF nella finestra per aprirli\n\n\
+                 VISTA DIVISA:\n  \
+                 Ctrl+\\ affianca (sinistra | destra)   Ctrl+Maiusc+\\ impila (sopra / sotto)   di nuovo per il pannello singolo\n  \
+                 Ctrl+Alt+Sinistra / Ctrl+Alt+Destra (o Alt+Maiusc+frecce) fuoco al pannello di sinistra / destra;\n  \
+                 con un solo pannello agganciano la scheda attiva a quel lato\n  \
+                 trascina una scheda sull'area di lavoro per agganciarla a Sinistra / Destra (Sopra / Sotto vicino ai bordi)\n  \
+                 trascina il divisore per ridimensionare, doppio clic per 50/50   clic o rotella in un pannello per dargli il fuoco\n\n\
                  AMBIENTE:\n  \
                  PDFRS_BENCH_DIR  cartella dei PDF di benchmark    PDFRS_TRACE=1  HUD anche su stderr\n"
             );

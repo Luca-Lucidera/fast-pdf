@@ -2,8 +2,8 @@
 //!
 //! A `DocTab` owns everything that belongs to one open document: scroll position, zoom, fit
 //! mode, page layout, rendered tiles and previews. It never looks at the window: the geometry it
-//! is shown in arrives as a `Pane`, so the same tab can be driven by the single viewport of
-//! today or by one half of a split view tomorrow.
+//! is shown in arrives as a `Pane`, so the same tab can be driven by the single viewport or by
+//! one half of a split view (see `split.rs`).
 //!
 //! A `TabSet` owns the tabs: which one is active, de-duplication by path, the empty start slot
 //! and the memory budgets that all the open documents share.
@@ -541,9 +541,12 @@ impl DocTab {
         if let Some(z) = self.fit_zoom(pane) {
             self.zoom = z;
         }
+        // A view resting against the top or the left edge stays there: the margin before the
+        // first page does not scale with the page, so it must not be scrolled into.
+        let (top, left) = (self.sy <= 0.5, self.sx <= 0.5);
         self.relayout(pane);
         let (x, y) = self.place(at);
-        self.scroll_to(pane, x, y, false);
+        self.scroll_to(pane, if left { 0.0 } else { x }, if top { 0.0 } else { y }, false);
     }
 
     /// Stores a rendered tile. Returns false when the tile was already there.
@@ -807,6 +810,50 @@ impl TabSet {
 
     pub fn index_of(&self, id: u64) -> Option<usize> {
         self.tabs.iter().position(|t| t.id == id)
+    }
+
+    /// The tab with this identity.
+    pub fn get(&self, id: u64) -> Option<&DocTab> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    pub fn get_mut(&mut self, id: u64) -> Option<&mut DocTab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    /// Adds an empty tab at the end without showing it and returns its identity: the slot a
+    /// second pane waits in for a document.
+    pub fn add_empty(&mut self) -> u64 {
+        let index = self.push_empty();
+        self.tabs[index].id
+    }
+
+    /// Identity of the tab waiting for the document requested as `generation`.
+    pub fn loading_id(&self, generation: u64) -> Option<u64> {
+        self.tabs.iter().find(|t| t.generation == generation && t.loading.is_some()).map(|t| t.id)
+    }
+
+    /// Makes the tab at `index` the active one without parking the tab being left: both stay on
+    /// screen, each in a pane of a split view, and only the focus moves. `thumbs_y` is the
+    /// scroll offset of the thumbnail rail, remembered for the tab that had it.
+    pub fn focus_shown(&mut self, index: usize, thumbs_y: f32) -> bool {
+        if index >= self.tabs.len() || index == self.active {
+            return false;
+        }
+        let left = &mut self.tabs[self.active];
+        if left.doc.is_some() {
+            left.thumbs_y = thumbs_y;
+        }
+        left.thumb_follow = None;
+        left.dirty = true;
+        self.active = index;
+        let tab = &mut self.tabs[index];
+        if tab.doc.is_some() {
+            tab.thumb_follow = Some(tab.thumbs_y);
+        }
+        tab.dirty = true;
+        self.stamp();
+        true
     }
 
     /// Index of the tab holding (or loading) the file at `path`.
