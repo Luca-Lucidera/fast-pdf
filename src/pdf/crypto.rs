@@ -883,26 +883,42 @@ pub fn prepare_export_password(scheme: Scheme, pw: &str) -> Result<Vec<u8>, Stri
     }
 }
 
-/// Password bytes for revisions 5-6 on read: SASLprep-normalized UTF-8 (query mode: unassigned
-/// code points allowed) truncated to 127 bytes first, with raw UTF-8 and Latin-1 read fallbacks.
+/// Password bytes for revisions 5-6 on read: Unicode 3.2 SASLprep (query mode) first, then a
+/// modern-Unicode NFKC read-only fallback (for files exported by writers using newer Unicode
+/// NFKC tables, e.g. `pin\u{1D2C}` -> `pinA`), then raw UTF-8 and Latin-1 fallbacks.
 fn modern_passwords(pw: &str) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
-    if let Ok(prepped) = saslprep(pw, true) {
-        let mut b = prepped.into_bytes();
+    let push_trunc = |out: &mut Vec<Vec<u8>>, mut b: Vec<u8>| {
         b.truncate(127);
-        out.push(b);
-    }
-    let mut utf8 = pw.as_bytes().to_vec();
-    utf8.truncate(127);
-    if !out.contains(&utf8) {
-        out.push(utf8);
-    }
-    if pw.chars().all(|c| (c as u32) < 256) {
-        let mut latin: Vec<u8> = pw.chars().map(|c| c as u32 as u8).collect();
-        latin.truncate(127);
-        if !out.contains(&latin) {
-            out.push(latin);
+        if !out.contains(&b) {
+            out.push(b);
         }
+    };
+    if let Ok(prepped) = saslprep(pw, true) {
+        push_trunc(&mut out, prepped.into_bytes());
+    }
+    // Read-only fallback: map RFC 3454 B.1 / C.1.2 and apply OS modern NFKC directly.
+    let mapped: String = pw
+        .chars()
+        .filter_map(|c| match c {
+            '\u{00AD}'
+            | '\u{034F}'
+            | '\u{1806}'
+            | '\u{180B}'..='\u{180D}'
+            | '\u{200B}'..='\u{200D}'
+            | '\u{2060}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}' => None,
+            '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => Some(' '),
+            _ => Some(c),
+        })
+        .collect();
+    if let Some(modern_nfkc) = crate::sys::nfkc(&mapped) {
+        push_trunc(&mut out, modern_nfkc.into_bytes());
+    }
+    push_trunc(&mut out, pw.as_bytes().to_vec());
+    if pw.chars().all(|c| (c as u32) < 256) {
+        push_trunc(&mut out, pw.chars().map(|c| c as u32 as u8).collect());
     }
     out
 }
@@ -1602,6 +1618,9 @@ mod tests {
         assert!(saslprep("\u{1F600}", false).is_err(), "unassigned code point rejected for stored strings");
         assert!(saslprep("\u{1F600}", true).is_ok(), "unassigned code point allowed for queries");
         assert!(SecurityHandler::create(Scheme::Aes256, "\u{1F600}", "owner", -4, id0, &mut rng).is_err());
+        // R17: modern-NFKC read-only fallback opens files keyed with modern NFKC output (e.g. pin\u{1D2C} -> pinA).
+        let (_, d_pina) = SecurityHandler::create(Scheme::Aes256, "pinA", "owner", -4, id0, &mut rng).unwrap();
+        assert!(reopen(&d_pina, id0, Some("pin\u{1D2C}")).is_ok(), "modern-NFKC read fallback matches pinA");
         // R12: nonempty passwords that normalize to empty (e.g. soft hyphen only) are rejected on export.
         assert!(SecurityHandler::create(Scheme::Aes256, "\u{00AD}", "owner", -4, id0, &mut rng).is_err());
         assert!(SecurityHandler::create(Scheme::Aes256, "user", "\u{00AD}", -4, id0, &mut rng).is_err());
