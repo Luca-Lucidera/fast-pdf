@@ -594,10 +594,39 @@ fn legacy_passwords(pw: &str) -> Vec<Vec<u8>> {
     out
 }
 
-/// RFC 4013 SASLprep mapping (RFC 3454 Table B.1 deletion, Table C.1.2 non-ASCII space -> ` `,
-/// and common NFKC compatibility equivalents such as fullwidth ASCII and ligatures).
-fn saslprep(pw: &str) -> String {
-    let mut out = String::with_capacity(pw.len());
+/// RFC 4013 §2.3 / RFC 3454 prohibited output code points (C.1.2, C.2.1, C.2.2, C.3-C.9).
+fn is_saslprep_prohibited(c: char) -> bool {
+    let u = c as u32;
+    matches!(
+        u,
+        // C.1.2: non-ASCII space characters
+        0x00A0 | 0x1680 | 0x2000..=0x200B | 0x202F | 0x205F | 0x3000
+        // C.2.1: ASCII control characters
+        | 0x0000..=0x001F | 0x007F
+        // C.2.2: Non-ASCII control characters
+        | 0x0080..=0x009F | 0x06DD | 0x070F | 0x180E | 0x200C..=0x200D
+        | 0x2028..=0x2029 | 0x2060..=0x2063 | 0x206A..=0x206F | 0xFEFF
+        | 0xFFF9..=0xFFFC | 0x1D173..=0x1D17A
+        // C.3: Private use
+        | 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+        // C.4: Non-character code points (plus xxFFFE/xxFFFF below)
+        | 0xFDD0..=0xFDEF
+        // C.6: Inappropriate for plain text
+        | 0xFFF9..=0xFFFD
+        // C.7: Inappropriate for canonical representation
+        | 0x2FF0..=0x2FFB
+        // C.8: Change display properties or deprecated
+        | 0x0340..=0x0341 | 0x200E..=0x200F | 0x202A..=0x202E
+        // C.9: Tagging characters
+        | 0xE0001 | 0xE0020..=0xE007F
+    ) || (u & 0xFFFE) == 0xFFFE
+}
+
+/// Full RFC 4013 SASLprep: Table B.1 deletion, Table C.1.2 non-ASCII space -> ` `, full Unicode
+/// NFKC normalization via `sys::nfkc`, RFC 4013 §2.3 prohibited output checks, and RFC 3454 §6
+/// bidirectional checks.
+pub fn saslprep(pw: &str) -> Result<String, String> {
+    let mut mapped = String::with_capacity(pw.len());
     for c in pw.chars() {
         match c {
             // RFC 3454 Table B.1: commonly mapped to nothing.
@@ -610,30 +639,75 @@ fn saslprep(pw: &str) -> String {
             | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}' => {}
             // RFC 3454 Table C.1.2: non-ASCII spaces mapped to ASCII SPACE.
-            '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => out.push(' '),
-            // Common NFKC compatibility equivalents.
-            '\u{FF01}'..='\u{FF5E}' => out.push(char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)),
-            '\u{FB00}' => out.push_str("ff"),
-            '\u{FB01}' => out.push_str("fi"),
-            '\u{FB02}' => out.push_str("fl"),
-            '\u{FB03}' => out.push_str("ffi"),
-            '\u{FB04}' => out.push_str("ffl"),
-            '\u{00B2}' => out.push('2'),
-            '\u{00B3}' => out.push('3'),
-            '\u{00B9}' => out.push('1'),
-            '\u{00B5}' => out.push('\u{03BC}'),
-            _ => out.push(c),
+            '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => mapped.push(' '),
+            _ => mapped.push(c),
         }
     }
-    out
+    let normalized = crate::sys::nfkc(&mapped).ok_or_else(|| "impossibile normalizzare la password (NFKC)".to_string())?;
+    let mut has_randal = false;
+    let mut has_l = false;
+    let mut first_class = None;
+    let mut last_class = None;
+    for c in normalized.chars() {
+        if is_saslprep_prohibited(c) {
+            return Err("la password contiene caratteri non consentiti da SASLprep".into());
+        }
+        let cls = crate::sys::bidi_class(c);
+        if first_class.is_none() {
+            first_class = Some(cls);
+        }
+        last_class = Some(cls);
+        match cls {
+            crate::sys::BidiClass::RandAL => has_randal = true,
+            crate::sys::BidiClass::L => has_l = true,
+            crate::sys::BidiClass::Other => {}
+        }
+    }
+    if has_randal {
+        if has_l {
+            return Err("la password mescola caratteri RTL e LTR (non consentito da SASLprep)".into());
+        }
+        if first_class != Some(crate::sys::BidiClass::RandAL) || last_class != Some(crate::sys::BidiClass::RandAL) {
+            return Err("una password con caratteri RTL deve iniziare e terminare con un carattere RTL (SASLprep)".into());
+        }
+    }
+    Ok(normalized)
 }
 
-/// Password bytes for revisions 5-6: SASLprep-normalized UTF-8 truncated to 127 bytes (used on
-/// export and as primary read candidate), with raw UTF-8 and Latin-1 read fallbacks.
+/// Prepares one password for export under `scheme`, enforcing ISO 32000-2 rules:
+/// - Intentionally empty passwords (`""`) remain empty.
+/// - Legacy revisions require every character to be representable in `PDFDocEncoding`.
+/// - AES-256 R6 applies full RFC 4013 SASLprep and rejects nonempty passwords that normalize
+///   to empty (e.g. only ignorable characters such as soft hyphens).
+pub fn prepare_export_password(scheme: Scheme, pw: &str) -> Result<Vec<u8>, String> {
+    if pw.is_empty() {
+        return Ok(Vec::new());
+    }
+    if scheme == Scheme::Aes256 {
+        let prepped = saslprep(pw)?;
+        if prepped.is_empty() {
+            return Err("la password non contiene caratteri validi dopo la normalizzazione".into());
+        }
+        let mut bytes = prepped.into_bytes();
+        bytes.truncate(127);
+        Ok(bytes)
+    } else {
+        pw.chars()
+            .map(pdf_doc_byte)
+            .collect::<Option<Vec<u8>>>()
+            .ok_or_else(|| "la password contiene caratteri non supportati da AES-128 (usa AES-256)".into())
+    }
+}
+
+/// Password bytes for revisions 5-6 on read: SASLprep-normalized UTF-8 truncated to 127 bytes
+/// first, with raw UTF-8 and Latin-1 read fallbacks for previously exported or non-conforming files.
 fn modern_passwords(pw: &str) -> Vec<Vec<u8>> {
-    let mut prepped = saslprep(pw).into_bytes();
-    prepped.truncate(127);
-    let mut out = vec![prepped];
+    let mut out = Vec::new();
+    if let Ok(prepped) = saslprep(pw) {
+        let mut b = prepped.into_bytes();
+        b.truncate(127);
+        out.push(b);
+    }
     let mut utf8 = pw.as_bytes().to_vec();
     utf8.truncate(127);
     if !out.contains(&utf8) {
@@ -922,10 +996,10 @@ impl SecurityHandler {
     ///
     /// `id0` is the first `/ID` element the file will carry and `rng` a cryptographically
     /// secure random source.
-    pub fn create(scheme: Scheme, user_password: &str, owner_password: &str, permissions: i32, id0: &[u8], rng: &mut dyn FnMut(&mut [u8])) -> (SecurityHandler, Dict) {
+    pub fn create(scheme: Scheme, user_password: &str, owner_password: &str, permissions: i32, id0: &[u8], rng: &mut dyn FnMut(&mut [u8])) -> Result<(SecurityHandler, Dict), String> {
+        let upw = prepare_export_password(scheme, user_password)?;
+        let opw = prepare_export_password(scheme, owner_password)?;
         if scheme == Scheme::Aes256 {
-            let upw = modern_passwords(user_password).swap_remove(0);
-            let opw = modern_passwords(owner_password).swap_remove(0);
             let mut key = [0u8; 32];
             rng(&mut key);
             let mut salts = [0u8; 32];
@@ -968,7 +1042,7 @@ impl SecurityHandler {
             ]);
             let named = vec![(Arc::from("StdCF"), Cipher::AesV3)];
             let h = SecurityHandler { version: 5, revision: 6, key: key.to_vec(), stream_cipher: Cipher::AesV3, string_cipher: Cipher::AesV3, named, encrypt_metadata: true, permissions, owner_authenticated: true };
-            return (h, d);
+            return Ok((h, d));
         }
 
         let (v, r, key_len, cipher): (i64, i64, usize, Cipher) = match scheme {
@@ -978,8 +1052,8 @@ impl SecurityHandler {
             Scheme::Rc4_128 => (2, 3, 16, Cipher::Rc4),
             _ => (4, 4, 16, Cipher::AesV2),
         };
-        let upad = pad_password(&legacy_passwords(user_password).swap_remove(0));
-        let opad = pad_password(&legacy_passwords(owner_password).swap_remove(0));
+        let upad = pad_password(&upw);
+        let opad = pad_password(&opw);
         let o = legacy_owner_value(&opad, &upad, r, key_len);
         let key = legacy_file_key(&upad, &o, permissions, id0, r, key_len, true);
         let u = legacy_user_value(&key, id0, r);
@@ -999,7 +1073,7 @@ impl SecurityHandler {
         entries.push(("U", bytes(&u)));
         entries.push(("P", Obj::Int(permissions as i64)));
         let h = SecurityHandler { version: v, revision: r, key, stream_cipher: cipher, string_cipher: cipher, named, encrypt_metadata: true, permissions, owner_authenticated: true };
-        (h, dict(entries))
+        Ok((h, dict(entries)))
     }
 
     /// Cipher of a named crypt filter (`/Crypt` filter with `/DecodeParms << /Name ... >>`).
@@ -1243,7 +1317,7 @@ mod tests {
             (Scheme::Aes256, 5, 6, Cipher::AesV3, 32),
         ] {
             let mut rng = test_rng();
-            let (made, d) = SecurityHandler::create(scheme, "utente", "proprietario", p, id0, &mut rng);
+            let (made, d) = SecurityHandler::create(scheme, "utente", "proprietario", p, id0, &mut rng).unwrap();
             assert_eq!((made.version, made.revision, made.key.len()), (v, r, key_len));
 
             assert!(matches!(reopen(&d, id0, None), Err(OpenError::PasswordRequired)), "{scheme:?}: no password");
@@ -1278,7 +1352,7 @@ mod tests {
         let id0 = b"an-id-of-16bytes";
         for scheme in [Scheme::Rc4_40, Scheme::Rc4_128, Scheme::Aes128, Scheme::Aes256] {
             let mut rng = test_rng();
-            let (made, d) = SecurityHandler::create(scheme, "", "solo-proprietario", -3904, id0, &mut rng);
+            let (made, d) = SecurityHandler::create(scheme, "", "solo-proprietario", -3904, id0, &mut rng).unwrap();
             let h = reopen(&d, id0, None).unwrap_or_else(|e| panic!("{scheme:?}: {e}"));
             assert_eq!(h.key, made.key);
             assert!(!h.owner_authenticated);
@@ -1291,36 +1365,60 @@ mod tests {
         let id0 = b"an-id-of-16bytes";
         for scheme in [Scheme::Rc4_40, Scheme::Rc4_128, Scheme::Aes128, Scheme::Aes256] {
             let mut rng = test_rng();
-            let (_, d) = SecurityHandler::create(scheme, "caro\u{20AC}", "perch\u{E9}", -4, id0, &mut rng);
+            let (_, d) = SecurityHandler::create(scheme, "caro\u{20AC}", "perch\u{E9}", -4, id0, &mut rng).unwrap();
             assert!(reopen(&d, id0, Some("caro\u{20AC}")).is_ok(), "{scheme:?}");
             assert!(reopen(&d, id0, Some("perch\u{E9}")).unwrap().owner_authenticated, "{scheme:?}");
             assert!(matches!(reopen(&d, id0, Some("caro-euro")), Err(OpenError::WrongPassword)));
         }
-        // R5: PDFDocEncoding encodes '€' (U+20AC) as 0xA0 on legacy revisions (matching ISO 32000-2 / MuPDF).
+        // R5: PDFDocEncoding encodes '€' (U+20AC) as 0xA0 on legacy revisions (matching ISO 32000-2 / MuPDF),
+        // and unrepresentable passwords like "東京" are rejected on legacy export (while accepted on AES-256).
         assert_eq!(legacy_passwords("caro\u{20AC}")[0], vec![b'c', b'a', b'r', b'o', 0xA0]);
+        for scheme in [Scheme::Rc4_40, Scheme::Rc4_128, Scheme::Aes128] {
+            let mut rng = test_rng();
+            assert!(SecurityHandler::create(scheme, "\u{6771}\u{4EAC}", "owner", -4, id0, &mut rng).is_err(), "{scheme:?}: reject non-PDFDocEncoding user pw");
+            assert!(SecurityHandler::create(scheme, "user", "\u{6771}\u{4EAC}", -4, id0, &mut rng).is_err(), "{scheme:?}: reject non-PDFDocEncoding owner pw");
+        }
+        {
+            let mut rng = test_rng();
+            let (_, d) = SecurityHandler::create(Scheme::Aes256, "\u{6771}\u{4EAC}", "owner", -4, id0, &mut rng).unwrap();
+            assert!(reopen(&d, id0, Some("\u{6771}\u{4EAC}")).is_ok());
+        }
         for (scheme, v, r, key_len) in [(Scheme::Rc4_40, 1i64, 2i64, 5usize), (Scheme::Rc4_128, 2, 3, 16), (Scheme::Aes128, 4, 4, 16)] {
             let mut rng = test_rng();
-            let (_, d) = SecurityHandler::create(scheme, "caro\u{20AC}", "owner", -4, id0, &mut rng);
-            // Independently derive the legacy file key from raw PDFDocEncoding bytes [c, a, r, o, 0xA0].
+            let (_, d) = SecurityHandler::create(scheme, "caro\u{20AC}", "owner", -4, id0, &mut rng).unwrap();
             let upad = pad_password(b"caro\xA0");
             let o = fit32(d.get("O").unwrap().as_str().unwrap());
             let expected_key = legacy_file_key(&upad, &o, -4, id0, r, key_len, true);
             let reopened = reopen(&d, id0, Some("caro\u{20AC}")).expect("PDFDocEncoding match");
             assert_eq!((reopened.version, reopened.revision, reopened.key), (v, r, expected_key), "{scheme:?}");
         }
-        // R6: AES-256 R6 applies SASLprep (NBSP -> space, soft hyphen stripped) on both export and read.
+        // R6: AES-256 R6 applies full RFC 4013 SASLprep (NBSP -> space, B.1 deletion, full NFKC
+        // composition such as decomposed "Cafe\u{0301}" <-> composed "Café", and RFC 3454 §6 bidi checks).
         let mut rng = test_rng();
-        let (_, d) = SecurityHandler::create(Scheme::Aes256, "a b", "owner", -4, id0, &mut rng);
+        let (_, d) = SecurityHandler::create(Scheme::Aes256, "a b", "owner", -4, id0, &mut rng).unwrap();
         assert!(reopen(&d, id0, Some("a\u{00A0}b")).is_ok(), "NBSP matches ASCII space via SASLprep");
         assert!(reopen(&d, id0, Some("a\u{00AD} b")).is_ok(), "soft hyphen stripped via SASLprep");
-        let (_, d_nbsp) = SecurityHandler::create(Scheme::Aes256, "a\u{00A0}b", "owner", -4, id0, &mut rng);
+        let (_, d_nbsp) = SecurityHandler::create(Scheme::Aes256, "a\u{00A0}b", "owner", -4, id0, &mut rng).unwrap();
         assert!(reopen(&d_nbsp, id0, Some("a b")).is_ok(), "export applies SASLprep");
+        // Decomposed "Cafe\u{0301}" normalizes to composed UTF-8 [43, 61, 66, c3, a9] ("Café").
+        assert_eq!(saslprep("Cafe\u{0301}").unwrap().as_bytes(), b"Caf\xC3\xA9");
+        let (_, d_nfd) = SecurityHandler::create(Scheme::Aes256, "Cafe\u{0301}", "owner", -4, id0, &mut rng).unwrap();
+        assert!(reopen(&d_nfd, id0, Some("Caf\u{00E9}")).is_ok(), "composed opens decomposed export");
+        let (_, d_nfc) = SecurityHandler::create(Scheme::Aes256, "Caf\u{00E9}", "owner", -4, id0, &mut rng).unwrap();
+        assert!(reopen(&d_nfc, id0, Some("Cafe\u{0301}")).is_ok(), "decomposed opens composed export");
+        // Bidi validation (RFC 3454 §6): mixed RTL+LTR and unanchored RTL are rejected; valid RTL passes.
+        assert!(saslprep("\u{0627}a\u{0627}").is_err(), "mixed RandAL + L prohibited");
+        assert!(saslprep("\u{0627}1").is_err(), "RandAL must end with RandAL");
+        assert!(saslprep("\u{0627}1\u{0628}").is_ok(), "valid RandAL string passes");
+        // R12: nonempty passwords that normalize to empty (e.g. soft hyphen only) are rejected on export.
+        assert!(SecurityHandler::create(Scheme::Aes256, "\u{00AD}", "owner", -4, id0, &mut rng).is_err());
+        assert!(SecurityHandler::create(Scheme::Aes256, "user", "\u{00AD}", -4, id0, &mut rng).is_err());
     }
 
     #[test]
     fn legacy_key_depends_on_document_id() {
         let mut rng = test_rng();
-        let (_, d) = SecurityHandler::create(Scheme::Aes128, "pw", "owner", -4, b"first-id-16bytes", &mut rng);
+        let (_, d) = SecurityHandler::create(Scheme::Aes128, "pw", "owner", -4, b"first-id-16bytes", &mut rng).unwrap();
         assert!(reopen(&d, b"first-id-16bytes", Some("pw")).is_ok());
         assert!(matches!(reopen(&d, b"other-id-16bytes", Some("pw")), Err(OpenError::WrongPassword)));
     }

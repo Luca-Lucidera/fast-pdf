@@ -157,6 +157,9 @@ pub struct DocTab {
     path_key: Option<String>,
     pub doc: Option<Arc<DocState>>,
     pub loading: Option<String>,
+    /// True while a load is paused waiting for a PDF password: reserves the tab slot so another
+    /// open cannot reuse it as blank.
+    pub locked: bool,
     pub error: Option<String>,
     pub zoom: f32,
     pub fit: Fit,
@@ -205,6 +208,7 @@ impl DocTab {
             path_key: None,
             doc: None,
             loading: None,
+            locked: false,
             error: None,
             zoom: 1.0,
             fit: Fit::Width,
@@ -242,7 +246,7 @@ impl DocTab {
 
     /// No document and none on its way: the slot can take the next document that is opened.
     pub fn is_blank(&self) -> bool {
-        self.doc.is_none() && self.loading.is_none()
+        self.doc.is_none() && self.loading.is_none() && !self.locked
     }
 
     /// A pristine start slot: blank, and not showing the error of a failed open either.
@@ -280,6 +284,7 @@ impl DocTab {
         self.path = Some(path.to_string());
         self.path_key = Some(path_key(path));
         self.loading = Some(file_name(path));
+        self.locked = false;
         self.error = None;
         self.dirty = true;
     }
@@ -287,6 +292,7 @@ impl DocTab {
     /// Records a failed open.
     pub fn fail(&mut self, error: String) {
         self.loading = None;
+        self.locked = false;
         self.error = Some(error);
         if let Some(doc) = &self.doc {
             // The previous document is still the one on screen.
@@ -974,6 +980,7 @@ impl TabSet {
         let index = self.tabs.iter().position(|t| t.generation == generation && t.loading.is_some())?;
         let tab = &mut self.tabs[index];
         tab.loading = None;
+        tab.locked = true;
         tab.dirty = true;
         Some(index)
     }
@@ -983,7 +990,9 @@ impl TabSet {
         if let Some(tab) = self.get_mut(id) {
             if tab.doc.is_none() {
                 tab.path = None;
+                tab.path_key = None;
                 tab.loading = None;
+                tab.locked = false;
                 tab.error = None;
                 tab.dirty = true;
             }

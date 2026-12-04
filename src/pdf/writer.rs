@@ -49,7 +49,7 @@ impl EncryptionAlgo {
         }
     }
 
-    fn scheme(self) -> Scheme {
+    pub fn scheme(self) -> Scheme {
         match self {
             EncryptionAlgo::Aes256 => Scheme::Aes256,
             EncryptionAlgo::Aes128 => Scheme::Aes128,
@@ -427,7 +427,7 @@ pub fn write_encrypted(doc: &Document, opts: &EncryptOptions, rng: &mut dyn FnMu
         opts.owner_password.clone()
     };
     let flags = opts.permissions.to_flags();
-    let (crypt, encrypt_dict) = SecurityHandler::create(opts.algorithm.scheme(), &opts.user_password, &owner_password, flags, &id, &mut |b: &mut [u8]| entropy.fill(b));
+    let (crypt, encrypt_dict) = SecurityHandler::create(opts.algorithm.scheme(), &opts.user_password, &owner_password, flags, &id, &mut |b: &mut [u8]| entropy.fill(b))?;
 
     let mut w = Writer { doc, buf: Vec::with_capacity(doc.data.len() + doc.data.len() / 16 + 4096), map, crypt, entropy };
     w.buf.extend_from_slice(format!("%PDF-{version}\n").as_bytes());
@@ -914,7 +914,7 @@ mod tests {
         for (scheme, cipher) in [(Scheme::Rc4_40, Cipher::Rc4), (Scheme::Rc4_128, Cipher::Rc4), (Scheme::Aes128, Cipher::AesV2)] {
             let id = *b"generation-test!";
             let mut rng = test_rng(7);
-            let (crypt, encrypt_dict) = SecurityHandler::create(scheme, "pw", "owner", -4, &id, &mut rng);
+            let (crypt, encrypt_dict) = SecurityHandler::create(scheme, "pw", "owner", -4, &id, &mut rng).unwrap();
             let content2 = format!("BT /F1 20 Tf 30 140 Td ({PAGE2_TEXT}) Tj ET\n");
             let content1 = format!("BT /F1 16 Tf 20 150 Td ({PAGE1_TEXT}) Tj ET\n");
             let iv = [0x5Au8; 16];

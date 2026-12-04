@@ -892,9 +892,9 @@ pub(super) fn toolbar_button(s: &Viewer, p: &Palette) -> El {
     b
 }
 
-fn chip(s: &Viewer, p: &Palette, asset: &SignatureAsset, enabled: bool) -> El {
+fn chip(s: &Viewer, p: &Palette, asset: &SignatureAsset) -> El {
     let id = asset.id;
-    let armed = enabled && s.sign.armed == Some(id);
+    let armed = s.sign.armed == Some(id);
     let mut c = el()
         .key(format!("sign-chip-{id}"))
         .role("button")
@@ -902,9 +902,9 @@ fn chip(s: &Viewer, p: &Palette, asset: &SignatureAsset, enabled: bool) -> El {
         .size(CHIP_W, CHIP_H)
         .radius(7.0)
         .fill(hex("#F4F4F1"))
-        .border(if armed { 2.0 } else { 1.0 }, if armed { p.accent } else { p.page_border });
-    if enabled {
-        c = c.cursor(Cursor::Pointer).on_press_tx(move |s: &mut Viewer, _| {
+        .border(if armed { 2.0 } else { 1.0 }, if armed { p.accent } else { p.page_border })
+        .cursor(Cursor::Pointer)
+        .on_press_tx(move |s: &mut Viewer, _| {
             s.sign.armed = if s.sign.armed == Some(id) { None } else { Some(id) };
             let tab_id = s.tab().id;
             if let Some(d) = s.sign.drafts.get_mut(&tab_id) {
@@ -912,9 +912,6 @@ fn chip(s: &Viewer, p: &Palette, asset: &SignatureAsset, enabled: bool) -> El {
             }
             s.sign.status = None;
         });
-    } else {
-        c = c.opacity(0.45);
-    }
     if let Some(px) = s.sign.thumbs.get(&id) {
         c = c.child(el().absolute(8.0, 5.0).size(CHIP_W - 16.0 - CHIP_BADGE, CHIP_H - 10.0).pixels_fit(px, SurfaceFit::Fit));
     }
@@ -942,9 +939,35 @@ pub(super) fn bar(s: &Viewer, p: &Palette) -> Option<El> {
     let tab_id = s.tab().id;
     let gen = s.tab().generation;
     let encrypted = doc_encrypted(s.tab());
+    if encrypted {
+        // Dedicated full-width notice row so the restriction is immediately readable even at
+        // 860x520 with a full signature library (no squeezed zero-width warning).
+        let warn_bar = row()
+            .key("sign-bar")
+            .w_full()
+            .h(BAR_H)
+            .px(14.0)
+            .gap(10.0)
+            .items_center()
+            .fill(p.rail)
+            .child(caption(p, "FIRME"))
+            .child(el().w(1.0).h(24.0).fill(p.hairline))
+            .child(el().size(7.0, 7.0).radius(3.5).fill(p.danger))
+            .child(
+                text("I PDF protetti da password non possono essere firmati.")
+                    .key("sign-status")
+                    .font(font_ui(12.0, 500.0))
+                    .color(p.danger)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(button(p, "sign-close", "Chiudi", Kind::Ghost, true, |s, _| toggle(s)));
+        return Some(col().key("sign-bar-shell").w_full().child(warn_bar).child(el().w_full().h(1.0).fill(p.hairline)));
+    }
     let mut library_row = row().key("sign-library-row").h(CHIP_H).gap(8.0).items_center();
     for a in &s.sign.assets {
-        library_row = library_row.child(chip(s, p, a, !encrypted));
+        library_row = library_row.child(chip(s, p, a));
     }
     let library = el()
         .key("sign-library")
@@ -954,7 +977,7 @@ pub(super) fn bar(s: &Viewer, p: &Palette) -> Option<El> {
         .items_center()
         .scroll_x()
         .child(library_row);
-    let mut new_btn = el()
+    let new_btn = el()
         .key("sign-new")
         .role("button")
         .label("Nuova firma")
@@ -962,33 +985,27 @@ pub(super) fn bar(s: &Viewer, p: &Palette) -> Option<El> {
         .px(14.0)
         .radius(7.0)
         .center()
+        .cursor(Cursor::Pointer)
         .fill(Color::TRANSPARENT)
+        .hover_fill(p.surface)
         .border(1.0, p.page_border)
-        .child(text("+ Nuova firma").font(font_ui(12.0, 500.0)).color(if encrypted { p.ink_subtle } else { p.ink }).nowrap());
-    if encrypted {
-        new_btn = new_btn.opacity(0.45);
-    } else {
-        new_btn = new_btn.cursor(Cursor::Pointer).hover_fill(p.surface).on_press_tx(|s: &mut Viewer, _| open_creator(s));
-    }
+        .on_press_tx(|s: &mut Viewer, _| open_creator(s))
+        .child(text("+ Nuova firma").font(font_ui(12.0, 500.0)).color(p.ink).nowrap());
 
     let selected = s.sign.draft(tab_id, gen).and_then(|d| d.selected);
-    let (message, tone) = if encrypted {
-        ("I PDF protetti da password non possono essere firmati.".to_string(), Tone::Bad)
-    } else {
-        match &s.sign.status {
-            Some((m, t)) => (m.clone(), *t),
-            None => {
-                let hint = if s.sign.armed.is_some() {
-                    "Clicca sulla pagina per posizionare la firma"
-                } else if selected.is_some() {
-                    "Trascina per spostare \u{00B7} Canc per rimuovere"
-                } else if s.sign.assets.is_empty() {
-                    "Crea la tua prima firma con \u{201C}+ Nuova firma\u{201D}"
-                } else {
-                    "Seleziona una firma, poi clicca sulla pagina"
-                };
-                (hint.to_string(), Tone::Info)
-            }
+    let (message, tone) = match &s.sign.status {
+        Some((m, t)) => (m.clone(), *t),
+        None => {
+            let hint = if s.sign.armed.is_some() {
+                "Clicca sulla pagina per posizionare la firma"
+            } else if selected.is_some() {
+                "Trascina per spostare \u{00B7} Canc per rimuovere"
+            } else if s.sign.assets.is_empty() {
+                "Crea la tua prima firma con \u{201C}+ Nuova firma\u{201D}"
+            } else {
+                "Seleziona una firma, poi clicca sulla pagina"
+            };
+            (hint.to_string(), Tone::Info)
         }
     };
     let message_color = match tone {
@@ -1516,8 +1533,8 @@ mod tests {
         use crate::tests::tiny_pdf_file;
         let a = tiny_pdf_file("sign-tab-a", 1);
         let b = tiny_pdf_file("sign-tab-b", 1);
-        let mut v = super::super::init();
-        v.sync = true;
+        let mut v = super::super::init_test();
+        assert!(v.sign.store.is_none(), "test viewer uses ephemeral signature store");
         v.open_path(&a);
         let tab_a = v.tab().id;
         let gen_a = v.tab().generation;
@@ -1550,6 +1567,20 @@ mod tests {
         assert_ne!(reloaded_a.generation, gen_a, "originating tab A explicitly reloaded over source");
         assert!(reloaded_a.doc.as_ref().unwrap().pdf.file_size > doc_a.pdf.file_size, "signed copy loaded");
         assert_eq!(v.sign.placed_count(tab_a, reloaded_a.generation), 0);
+
+        // R3: if originating tab closes during Save As to a brand-new path, completion opens the
+        // saved PDF in a background tab without stealing focus from tab B.
+        let save_as = std::env::temp_dir().join(format!("fast-pdf-sign-bg-{}.pdf", std::process::id())).to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&save_as);
+        v.close_tab_id(tab_a);
+        assert_eq!(v.tab().id, tab_b);
+        let (tx2, rx2) = mpsc::channel();
+        let _ = tx2.send(save_job(&doc_a, &assets, &placed, save_as.clone()));
+        v.sign.saving = Some(SavingJob { tab_id: tab_a, doc_generation: gen_a, rx: rx2 });
+        poll(&mut v);
+        assert_eq!(v.tab().id, tab_b, "focus stays on tab B when closed origin finishes Save As");
+        assert!(v.tabs.find_path(&save_as).is_some(), "saved copy opened in background tab");
+        let _ = std::fs::remove_file(&save_as);
     }
 
     #[test]
@@ -1564,8 +1595,7 @@ mod tests {
         let path = dir.join("locked.pdf").to_string_lossy().to_string();
         std::fs::write(&path, write_encrypted(&plain.doc, &opts, &mut test_rng(9)).unwrap()).unwrap();
 
-        let mut v = super::super::init();
-        v.sync = true;
+        let mut v = super::super::init_test();
         v.open_path(&path);
         demo_library(&mut v);
         v.sign.active = true;
