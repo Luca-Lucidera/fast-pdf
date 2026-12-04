@@ -4,6 +4,8 @@ mod cli;
 mod engine;
 mod pdf;
 mod png;
+mod sign;
+mod sign_font;
 mod sys;
 #[cfg(test)]
 mod tests;
