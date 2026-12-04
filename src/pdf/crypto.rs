@@ -1,0 +1,1246 @@
+//! Cryptography for password-protected PDF files, written from scratch on `std`:
+//! MD5, RC4, SHA-256/384/512, AES-128/256 in CBC mode, and the Standard security handler
+//! (ISO 32000-1 §7.6 for revisions 2-4, Adobe Supplement / ISO 32000-2 §7.6 for revisions 5-6).
+
+use std::sync::Arc;
+
+use super::document::OpenError;
+use super::object::{Dict, Obj};
+
+// ===================================================================== MD5
+
+const MD5_S: [u32; 64] = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10,
+    15, 21, 6, 10, 15, 21,
+];
+
+const MD5_K: [u32; 64] = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340,
+    0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c,
+    0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92,
+    0xffeff47d, 0x85845dd1, 0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+];
+
+/// Merkle–Damgård padding: `0x80`, zeros, then the bit length in `len_bytes` bytes.
+fn md_pad(data: &[u8], block: usize, len_bytes: usize, big_endian: bool) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(data.len() + 2 * block);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while msg.len() % block != block - len_bytes {
+        msg.push(0);
+    }
+    let bits = (data.len() as u128) * 8;
+    if big_endian {
+        msg.extend_from_slice(&bits.to_be_bytes()[16 - len_bytes..]);
+    } else {
+        msg.extend_from_slice(&bits.to_le_bytes()[..len_bytes]);
+    }
+    msg
+}
+
+/// MD5 (RFC 1321).
+pub fn md5(data: &[u8]) -> [u8; 16] {
+    let mut st: [u32; 4] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
+    for chunk in md_pad(data, 64, 8, false).chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, w) in chunk.chunks_exact(4).enumerate() {
+            m[i] = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        }
+        let [mut a, mut b, mut c, mut d] = st;
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let tmp = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(a.wrapping_add(f).wrapping_add(MD5_K[i]).wrapping_add(m[g]).rotate_left(MD5_S[i]));
+            a = tmp;
+        }
+        st[0] = st[0].wrapping_add(a);
+        st[1] = st[1].wrapping_add(b);
+        st[2] = st[2].wrapping_add(c);
+        st[3] = st[3].wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    for (i, w) in st.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+// ===================================================================== RC4
+
+/// RC4 stream cipher (encryption and decryption are the same operation).
+pub struct Rc4 {
+    s: [u8; 256],
+    i: u8,
+    j: u8,
+}
+
+impl Rc4 {
+    pub fn new(key: &[u8]) -> Rc4 {
+        let mut s = [0u8; 256];
+        for (i, v) in s.iter_mut().enumerate() {
+            *v = i as u8;
+        }
+        if !key.is_empty() {
+            let mut j = 0u8;
+            for i in 0..256 {
+                j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
+                s.swap(i, j as usize);
+            }
+        }
+        Rc4 { s, i: 0, j: 0 }
+    }
+
+    pub fn apply(&mut self, data: &mut [u8]) {
+        for b in data.iter_mut() {
+            self.i = self.i.wrapping_add(1);
+            self.j = self.j.wrapping_add(self.s[self.i as usize]);
+            self.s.swap(self.i as usize, self.j as usize);
+            let k = self.s[self.s[self.i as usize].wrapping_add(self.s[self.j as usize]) as usize];
+            *b ^= k;
+        }
+    }
+}
+
+/// One-shot RC4 over a copy of `data`.
+pub fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = data.to_vec();
+    Rc4::new(key).apply(&mut out);
+    out
+}
+
+// =================================================================== SHA-2
+
+/// Round constants of SHA-384/512 (FIPS 180-4). The upper 32 bits of the first 64 entries are
+/// exactly the SHA-256 constants, so one table serves the whole family.
+const SHA512_K: [u64; 80] = [
+    0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc, 0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118, 0xd807aa98a3030242, 0x12835b0145706fbe,
+    0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2, 0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694, 0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+    0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5, 0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4, 0xc6e00bf33da88fc2, 0xd5a79147930aa725,
+    0x06ca6351e003826f, 0x142929670a0e6e70, 0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df, 0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+    0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30, 0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8, 0x19a4c116b8d2d0c8, 0x1e376c085141ab53,
+    0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8, 0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3, 0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+    0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b, 0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178, 0x06f067aa72176fba, 0x0a637dc5a2c898a6,
+    0x113f9804bef90dae, 0x1b710b35131c471b, 0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c, 0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
+];
+
+const SHA512_IV: [u64; 8] = [0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1, 0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179];
+const SHA384_IV: [u64; 8] = [0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939, 0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4];
+
+/// SHA-256 (FIPS 180-4).
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut h = [0u32; 8];
+    for (i, v) in h.iter_mut().enumerate() {
+        *v = (SHA512_IV[i] >> 32) as u32;
+    }
+    let mut w = [0u32; 64];
+    for chunk in md_pad(data, 64, 8, true).chunks_exact(64) {
+        for (i, b) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let mut v = h;
+        for i in 0..64 {
+            let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+            let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
+            let t1 = v[7].wrapping_add(s1).wrapping_add(ch).wrapping_add((SHA512_K[i] >> 32) as u32).wrapping_add(w[i]);
+            let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+            let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+            let t2 = s0.wrapping_add(maj);
+            v = [t1.wrapping_add(t2), v[0], v[1], v[2], v[3].wrapping_add(t1), v[4], v[5], v[6]];
+        }
+        for i in 0..8 {
+            h[i] = h[i].wrapping_add(v[i]);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, v) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+fn sha512_core(iv: [u64; 8], data: &[u8]) -> [u8; 64] {
+    let mut h = iv;
+    let mut w = [0u64; 80];
+    for chunk in md_pad(data, 128, 16, true).chunks_exact(128) {
+        for (i, b) in chunk.chunks_exact(8).enumerate() {
+            w[i] = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        }
+        for i in 16..80 {
+            let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
+            let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let mut v = h;
+        for i in 0..80 {
+            let s1 = v[4].rotate_right(14) ^ v[4].rotate_right(18) ^ v[4].rotate_right(41);
+            let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
+            let t1 = v[7].wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA512_K[i]).wrapping_add(w[i]);
+            let s0 = v[0].rotate_right(28) ^ v[0].rotate_right(34) ^ v[0].rotate_right(39);
+            let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+            let t2 = s0.wrapping_add(maj);
+            v = [t1.wrapping_add(t2), v[0], v[1], v[2], v[3].wrapping_add(t1), v[4], v[5], v[6]];
+        }
+        for i in 0..8 {
+            h[i] = h[i].wrapping_add(v[i]);
+        }
+    }
+    let mut out = [0u8; 64];
+    for (i, v) in h.iter().enumerate() {
+        out[8 * i..8 * i + 8].copy_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+/// SHA-384 (FIPS 180-4).
+pub fn sha384(data: &[u8]) -> [u8; 48] {
+    let full = sha512_core(SHA384_IV, data);
+    let mut out = [0u8; 48];
+    out.copy_from_slice(&full[..48]);
+    out
+}
+
+/// SHA-512 (FIPS 180-4).
+pub fn sha512(data: &[u8]) -> [u8; 64] {
+    sha512_core(SHA512_IV, data)
+}
+
+// ===================================================================== AES
+
+const fn xtime(x: u8) -> u8 {
+    (x << 1) ^ (if x & 0x80 != 0 { 0x1b } else { 0 })
+}
+
+const fn gmul(mut a: u8, mut b: u8) -> u8 {
+    let mut p = 0u8;
+    while b != 0 {
+        if b & 1 != 0 {
+            p ^= a;
+        }
+        a = xtime(a);
+        b >>= 1;
+    }
+    p
+}
+
+/// The AES S-box, derived at compile time (multiplicative inverse in GF(2^8) + affine map).
+const fn gen_sbox() -> [u8; 256] {
+    let mut sbox = [0u8; 256];
+    let (mut p, mut q) = (1u8, 1u8);
+    loop {
+        // p := p * 3, q := q / 3, so that q stays the inverse of p.
+        p = p ^ xtime(p);
+        q ^= q << 1;
+        q ^= q << 2;
+        q ^= q << 4;
+        if q & 0x80 != 0 {
+            q ^= 0x09;
+        }
+        sbox[p as usize] = q ^ q.rotate_left(1) ^ q.rotate_left(2) ^ q.rotate_left(3) ^ q.rotate_left(4) ^ 0x63;
+        if p == 1 {
+            break;
+        }
+    }
+    sbox[0] = 0x63;
+    sbox
+}
+
+const fn gen_inv_sbox() -> [u8; 256] {
+    let s = gen_sbox();
+    let mut inv = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        inv[s[i] as usize] = i as u8;
+        i += 1;
+    }
+    inv
+}
+
+/// Encryption T-table: SubBytes + MixColumns of one byte, as a big-endian column.
+const fn gen_te() -> [u32; 256] {
+    let s = gen_sbox();
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let v = s[i];
+        t[i] = ((gmul(v, 2) as u32) << 24) | ((v as u32) << 16) | ((v as u32) << 8) | gmul(v, 3) as u32;
+        i += 1;
+    }
+    t
+}
+
+/// Decryption T-table: InvSubBytes + InvMixColumns of one byte.
+const fn gen_td() -> [u32; 256] {
+    let s = gen_inv_sbox();
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let v = s[i];
+        t[i] = ((gmul(v, 14) as u32) << 24) | ((gmul(v, 9) as u32) << 16) | ((gmul(v, 13) as u32) << 8) | gmul(v, 11) as u32;
+        i += 1;
+    }
+    t
+}
+
+static SBOX: [u8; 256] = gen_sbox();
+static INV_SBOX: [u8; 256] = gen_inv_sbox();
+static TE: [u32; 256] = gen_te();
+static TD: [u32; 256] = gen_td();
+
+/// AES block cipher (FIPS 197) with a 128, 192 or 256-bit key.
+pub struct Aes {
+    enc: [u32; 60],
+    dec: [u32; 60],
+    rounds: usize,
+}
+
+#[inline(always)]
+fn sub_word(w: u32) -> u32 {
+    ((SBOX[(w >> 24) as usize] as u32) << 24) | ((SBOX[((w >> 16) & 0xff) as usize] as u32) << 16) | ((SBOX[((w >> 8) & 0xff) as usize] as u32) << 8) | SBOX[(w & 0xff) as usize] as u32
+}
+
+impl Aes {
+    /// Expands `key`. Keys of an unexpected size are truncated or zero-padded to the nearest
+    /// valid size, so that damaged files can never make the cipher panic.
+    pub fn new(key: &[u8]) -> Aes {
+        let nk = match key.len() {
+            n if n >= 32 => 8,
+            n if n >= 24 => 6,
+            _ => 4,
+        };
+        let mut k = [0u8; 32];
+        let n = key.len().min(nk * 4);
+        k[..n].copy_from_slice(&key[..n]);
+        let rounds = nk + 6;
+        let mut enc = [0u32; 60];
+        for i in 0..nk {
+            enc[i] = u32::from_be_bytes([k[4 * i], k[4 * i + 1], k[4 * i + 2], k[4 * i + 3]]);
+        }
+        let mut rcon = 1u8;
+        for i in nk..4 * (rounds + 1) {
+            let mut t = enc[i - 1];
+            if i % nk == 0 {
+                t = sub_word(t.rotate_left(8)) ^ ((rcon as u32) << 24);
+                rcon = xtime(rcon);
+            } else if nk > 6 && i % nk == 4 {
+                t = sub_word(t);
+            }
+            enc[i] = enc[i - nk] ^ t;
+        }
+        // Equivalent inverse cipher: reversed round keys, InvMixColumns on the inner ones.
+        let mut dec = [0u32; 60];
+        for r in 0..=rounds {
+            for c in 0..4 {
+                let v = enc[4 * (rounds - r) + c];
+                dec[4 * r + c] = if r == 0 || r == rounds {
+                    v
+                } else {
+                    TD[SBOX[(v >> 24) as usize] as usize]
+                        ^ TD[SBOX[((v >> 16) & 0xff) as usize] as usize].rotate_right(8)
+                        ^ TD[SBOX[((v >> 8) & 0xff) as usize] as usize].rotate_right(16)
+                        ^ TD[SBOX[(v & 0xff) as usize] as usize].rotate_right(24)
+                };
+            }
+        }
+        Aes { enc, dec, rounds }
+    }
+
+    pub fn encrypt_block(&self, block: &mut [u8; 16]) {
+        let rk = &self.enc;
+        let mut s = [0u32; 4];
+        for c in 0..4 {
+            s[c] = u32::from_be_bytes([block[4 * c], block[4 * c + 1], block[4 * c + 2], block[4 * c + 3]]) ^ rk[c];
+        }
+        for r in 1..self.rounds {
+            let mut t = [0u32; 4];
+            for c in 0..4 {
+                t[c] = TE[(s[c] >> 24) as usize]
+                    ^ TE[((s[(c + 1) & 3] >> 16) & 0xff) as usize].rotate_right(8)
+                    ^ TE[((s[(c + 2) & 3] >> 8) & 0xff) as usize].rotate_right(16)
+                    ^ TE[(s[(c + 3) & 3] & 0xff) as usize].rotate_right(24)
+                    ^ rk[4 * r + c];
+            }
+            s = t;
+        }
+        for c in 0..4 {
+            let v = ((SBOX[(s[c] >> 24) as usize] as u32) << 24)
+                | ((SBOX[((s[(c + 1) & 3] >> 16) & 0xff) as usize] as u32) << 16)
+                | ((SBOX[((s[(c + 2) & 3] >> 8) & 0xff) as usize] as u32) << 8)
+                | SBOX[(s[(c + 3) & 3] & 0xff) as usize] as u32;
+            block[4 * c..4 * c + 4].copy_from_slice(&(v ^ rk[4 * self.rounds + c]).to_be_bytes());
+        }
+    }
+
+    pub fn decrypt_block(&self, block: &mut [u8; 16]) {
+        let rk = &self.dec;
+        let mut s = [0u32; 4];
+        for c in 0..4 {
+            s[c] = u32::from_be_bytes([block[4 * c], block[4 * c + 1], block[4 * c + 2], block[4 * c + 3]]) ^ rk[c];
+        }
+        for r in 1..self.rounds {
+            let mut t = [0u32; 4];
+            for c in 0..4 {
+                t[c] = TD[(s[c] >> 24) as usize]
+                    ^ TD[((s[(c + 3) & 3] >> 16) & 0xff) as usize].rotate_right(8)
+                    ^ TD[((s[(c + 2) & 3] >> 8) & 0xff) as usize].rotate_right(16)
+                    ^ TD[(s[(c + 1) & 3] & 0xff) as usize].rotate_right(24)
+                    ^ rk[4 * r + c];
+            }
+            s = t;
+        }
+        for c in 0..4 {
+            let v = ((INV_SBOX[(s[c] >> 24) as usize] as u32) << 24)
+                | ((INV_SBOX[((s[(c + 3) & 3] >> 16) & 0xff) as usize] as u32) << 16)
+                | ((INV_SBOX[((s[(c + 2) & 3] >> 8) & 0xff) as usize] as u32) << 8)
+                | INV_SBOX[(s[(c + 1) & 3] & 0xff) as usize] as u32;
+            block[4 * c..4 * c + 4].copy_from_slice(&(v ^ rk[4 * self.rounds + c]).to_be_bytes());
+        }
+    }
+}
+
+/// Appends PKCS#7 padding up to the next 16-byte boundary (always 1..=16 bytes).
+pub fn pkcs7_pad(data: &mut Vec<u8>) {
+    let n = 16 - data.len() % 16;
+    data.resize(data.len() + n, n as u8);
+}
+
+/// Removes PKCS#7 padding. Invalid padding (damaged file) leaves the data untouched.
+pub fn pkcs7_unpad(data: &mut Vec<u8>) -> bool {
+    let Some(&n) = data.last() else { return false };
+    let n = n as usize;
+    if n == 0 || n > 16 || n > data.len() || data[data.len() - n..].iter().any(|&b| b as usize != n) {
+        return false;
+    }
+    data.truncate(data.len() - n);
+    true
+}
+
+/// AES-CBC encryption. With `pad` the plaintext gets PKCS#7 padding; without it only whole
+/// blocks are processed (the callers pass block-aligned data). The IV is not prepended.
+pub fn aes_cbc_encrypt(key: &[u8], iv: &[u8; 16], data: &[u8], pad: bool) -> Vec<u8> {
+    let aes = Aes::new(key);
+    let mut out = Vec::with_capacity(data.len() + 16);
+    out.extend_from_slice(data);
+    if pad {
+        pkcs7_pad(&mut out);
+    } else {
+        out.truncate(out.len() / 16 * 16);
+    }
+    let mut prev = *iv;
+    for chunk in out.chunks_exact_mut(16) {
+        let mut b = [0u8; 16];
+        for i in 0..16 {
+            b[i] = chunk[i] ^ prev[i];
+        }
+        aes.encrypt_block(&mut b);
+        chunk.copy_from_slice(&b);
+        prev = b;
+    }
+    out
+}
+
+/// AES-CBC decryption of whole blocks (a trailing partial block is ignored); `unpad` strips
+/// the PKCS#7 padding.
+pub fn aes_cbc_decrypt(key: &[u8], iv: &[u8; 16], data: &[u8], unpad: bool) -> Vec<u8> {
+    let aes = Aes::new(key);
+    let mut out = data[..data.len() / 16 * 16].to_vec();
+    let mut prev = *iv;
+    for chunk in out.chunks_exact_mut(16) {
+        let mut b = [0u8; 16];
+        b.copy_from_slice(chunk);
+        let cipher = b;
+        aes.decrypt_block(&mut b);
+        for i in 0..16 {
+            chunk[i] = b[i] ^ prev[i];
+        }
+        prev = cipher;
+    }
+    if unpad {
+        pkcs7_unpad(&mut out);
+    }
+    out
+}
+
+// ============================================= Standard security handler
+
+/// Password padding string of Algorithm 2 (ISO 32000-1 §7.6.3.3).
+const PAD: [u8; 32] = [
+    0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08, 0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
+];
+
+/// How the bytes of a string or stream are protected.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cipher {
+    /// Not encrypted (`/Identity` crypt filter or `/CFM /None`).
+    Identity,
+    /// RC4 with a per-object key (`/CFM /V2` and every V < 4 document).
+    Rc4,
+    /// AES-128-CBC with a per-object key (`/CFM /AESV2`).
+    AesV2,
+    /// AES-256-CBC with the file key (`/CFM /AESV3`).
+    AesV3,
+}
+
+/// Encryption scheme of a newly protected document.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scheme {
+    /// V=5, R=6: AES-256-CBC (ISO 32000-2).
+    Aes256,
+    /// V=4, R=4: AES-128-CBC through crypt filters (PDF 1.6).
+    Aes128,
+    /// V=2, R=3: RC4 with a 128-bit key (legacy; only produced by the test-suite).
+    #[cfg(test)]
+    Rc4_128,
+    /// V=1, R=2: RC4 with a 40-bit key (legacy; only produced by the test-suite).
+    #[cfg(test)]
+    Rc4_40,
+}
+
+/// An authenticated Standard security handler: the file key plus the crypt-filter setup.
+pub struct SecurityHandler {
+    pub version: i64,
+    pub revision: i64,
+    key: Vec<u8>,
+    /// Default cipher of streams (`/StmF`).
+    pub stream_cipher: Cipher,
+    /// Cipher of strings (`/StrF`).
+    pub string_cipher: Cipher,
+    /// Named crypt filters of `/CF`, for streams with an explicit `/Crypt` filter.
+    named: Vec<(Arc<str>, Cipher)>,
+    pub encrypt_metadata: bool,
+    /// The `/P` permission flags.
+    pub permissions: i32,
+    /// True when the supplied password was the owner password.
+    pub owner_authenticated: bool,
+}
+
+/// Password bytes for revisions 2-4: PDFDocEncoding (approximated by Latin-1 when every
+/// character fits, as all common writers do), otherwise UTF-8. The second candidate covers
+/// writers that used the other convention.
+fn legacy_passwords(pw: &str) -> Vec<Vec<u8>> {
+    let utf8 = pw.as_bytes().to_vec();
+    let mut out = Vec::new();
+    if pw.chars().all(|c| (c as u32) < 256) {
+        out.push(pw.chars().map(|c| c as u32 as u8).collect());
+    }
+    if !out.contains(&utf8) {
+        out.push(utf8);
+    }
+    out
+}
+
+/// Password bytes for revisions 5-6: UTF-8 truncated to 127 bytes (SASLprep normalisation is
+/// not applied; it is the identity for the usual ASCII/Latin passwords). The Latin-1 form is
+/// tried as a fallback for non-conforming writers.
+fn modern_passwords(pw: &str) -> Vec<Vec<u8>> {
+    let mut utf8 = pw.as_bytes().to_vec();
+    utf8.truncate(127);
+    let mut out = vec![utf8];
+    if pw.chars().all(|c| (c as u32) < 256) {
+        let mut latin: Vec<u8> = pw.chars().map(|c| c as u32 as u8).collect();
+        latin.truncate(127);
+        if !out.contains(&latin) {
+            out.push(latin);
+        }
+    }
+    out
+}
+
+fn pad_password(pw: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let n = pw.len().min(32);
+    out[..n].copy_from_slice(&pw[..n]);
+    out[n..].copy_from_slice(&PAD[..32 - n]);
+    out
+}
+
+/// Copies up to 32 bytes of `s`, zero-padding short (damaged) values.
+fn fit32(s: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let n = s.len().min(32);
+    out[..n].copy_from_slice(&s[..n]);
+    out
+}
+
+/// Algorithm 2: the file encryption key of revisions 2-4.
+fn legacy_file_key(padded: &[u8; 32], o: &[u8; 32], p: i32, id0: &[u8], r: i64, key_len: usize, encrypt_metadata: bool) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(72 + id0.len());
+    buf.extend_from_slice(padded);
+    buf.extend_from_slice(o);
+    buf.extend_from_slice(&(p as u32).to_le_bytes());
+    buf.extend_from_slice(id0);
+    if r >= 4 && !encrypt_metadata {
+        buf.extend_from_slice(&[0xff; 4]);
+    }
+    let mut h = md5(&buf);
+    if r >= 3 {
+        for _ in 0..50 {
+            h = md5(&h[..key_len]);
+        }
+    }
+    h[..key_len].to_vec()
+}
+
+/// Algorithms 4 and 5: the `/U` value (32 bytes; only the first 16 are significant for R >= 3).
+fn legacy_user_value(key: &[u8], id0: &[u8], r: i64) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    if r == 2 {
+        out.copy_from_slice(&rc4(key, &PAD));
+    } else {
+        let mut buf = PAD.to_vec();
+        buf.extend_from_slice(id0);
+        let mut x = md5(&buf).to_vec();
+        for i in 0..20u8 {
+            let k: Vec<u8> = key.iter().map(|b| b ^ i).collect();
+            Rc4::new(&k).apply(&mut x);
+        }
+        out[..16].copy_from_slice(&x);
+    }
+    out
+}
+
+/// Steps a-d of Algorithm 3: the RC4 key derived from the owner password.
+fn legacy_owner_key(padded: &[u8; 32], r: i64, key_len: usize) -> Vec<u8> {
+    let mut h = md5(padded);
+    if r >= 3 {
+        for _ in 0..50 {
+            h = md5(&h);
+        }
+    }
+    h[..key_len].to_vec()
+}
+
+/// Algorithm 3: the `/O` value.
+fn legacy_owner_value(owner_padded: &[u8; 32], user_padded: &[u8; 32], r: i64, key_len: usize) -> [u8; 32] {
+    let okey = legacy_owner_key(owner_padded, r, key_len);
+    let mut o = *user_padded;
+    let passes = if r >= 3 { 20u8 } else { 1 };
+    for i in 0..passes {
+        let k: Vec<u8> = okey.iter().map(|b| b ^ i).collect();
+        Rc4::new(&k).apply(&mut o);
+    }
+    o
+}
+
+fn legacy_user_matches(key: &[u8], u: &[u8], id0: &[u8], r: i64) -> bool {
+    let expect = legacy_user_value(key, id0, r);
+    let n = if r == 2 { 32 } else { 16 };
+    u.len() >= n && u[..n] == expect[..n]
+}
+
+/// Algorithms 6 and 7: authenticates `pw` as user or owner password. Returns the file key and
+/// whether it was the owner password.
+#[allow(clippy::too_many_arguments)]
+fn legacy_authenticate(pw: &str, o: &[u8], u: &[u8], p: i32, id0: &[u8], r: i64, key_len: usize, encrypt_metadata: bool) -> Option<(Vec<u8>, bool)> {
+    let o32 = fit32(o);
+    for cand in legacy_passwords(pw) {
+        let padded = pad_password(&cand);
+        let key = legacy_file_key(&padded, &o32, p, id0, r, key_len, encrypt_metadata);
+        if legacy_user_matches(&key, u, id0, r) {
+            return Some((key, false));
+        }
+        // Owner password: recover the (padded) user password from /O, then proceed as above.
+        let okey = legacy_owner_key(&padded, r, key_len);
+        let mut user = o32;
+        let passes = if r >= 3 { 20u8 } else { 1 };
+        for i in (0..passes).rev() {
+            let k: Vec<u8> = okey.iter().map(|b| b ^ i).collect();
+            Rc4::new(&k).apply(&mut user);
+        }
+        let key = legacy_file_key(&user, &o32, p, id0, r, key_len, encrypt_metadata);
+        if legacy_user_matches(&key, u, id0, r) {
+            return Some((key, true));
+        }
+    }
+    None
+}
+
+/// Algorithm 2.B (ISO 32000-2 §7.6.4.3.4): the hardened hash of revision 6.
+fn hash_2b(pw: &[u8], salt: &[u8], udata: &[u8]) -> [u8; 32] {
+    let mut k: Vec<u8> = sha256(&[pw, salt, udata].concat()).to_vec();
+    let mut round = 0u32;
+    loop {
+        let mut unit = Vec::with_capacity(pw.len() + k.len() + udata.len());
+        unit.extend_from_slice(pw);
+        unit.extend_from_slice(&k);
+        unit.extend_from_slice(udata);
+        let k1 = unit.repeat(64);
+        let mut iv = [0u8; 16];
+        iv.copy_from_slice(&k[16..32]);
+        let e = aes_cbc_encrypt(&k[..16], &iv, &k1, false);
+        // The first 16 bytes as a big-endian number modulo 3 (256 ≡ 1 mod 3: a byte sum).
+        k = match e[..16].iter().map(|&b| b as u32).sum::<u32>() % 3 {
+            0 => sha256(&e).to_vec(),
+            1 => sha384(&e).to_vec(),
+            _ => sha512(&e).to_vec(),
+        };
+        round += 1;
+        if round >= 64 && e.last().copied().unwrap_or(0) as u32 <= round - 32 {
+            break;
+        }
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&k[..32]);
+    out
+}
+
+/// Hash of revisions 5 (plain SHA-256) and 6 (Algorithm 2.B).
+fn modern_hash(r: i64, pw: &[u8], salt: &[u8], udata: &[u8]) -> [u8; 32] {
+    if r == 5 {
+        sha256(&[pw, salt, udata].concat())
+    } else {
+        hash_2b(pw, salt, udata)
+    }
+}
+
+/// Algorithms 2.A, 11 and 12: authenticates `pw` against `/U` and `/O` of revisions 5-6 and
+/// unwraps the file key from `/UE` or `/OE`.
+fn modern_authenticate(pw: &str, o: &[u8], u: &[u8], oe: &[u8], ue: &[u8], r: i64) -> Option<(Vec<u8>, bool)> {
+    let zero = [0u8; 16];
+    for cand in modern_passwords(pw) {
+        if modern_hash(r, &cand, &u[32..40], &[]) == u[..32] {
+            let ik = modern_hash(r, &cand, &u[40..48], &[]);
+            return Some((aes_cbc_decrypt(&ik, &zero, &ue[..32], false), false));
+        }
+        if modern_hash(r, &cand, &o[32..40], &u[..48]) == o[..32] {
+            let ik = modern_hash(r, &cand, &o[40..48], &u[..48]);
+            return Some((aes_cbc_decrypt(&ik, &zero, &oe[..32], false), true));
+        }
+    }
+    None
+}
+
+fn name(n: &str) -> Obj {
+    Obj::Name(Arc::from(n))
+}
+
+fn bytes(b: &[u8]) -> Obj {
+    Obj::Str(Arc::from(b))
+}
+
+fn dict(entries: Vec<(&str, Obj)>) -> Dict {
+    Dict(entries.into_iter().map(|(k, v)| (Arc::from(k), v)).collect())
+}
+
+impl SecurityHandler {
+    /// Reads an `/Encrypt` dictionary and authenticates `password` (the empty password when
+    /// `None`), first as the user password and then as the owner password.
+    ///
+    /// `id0` is the first element of the trailer `/ID`; `resolve` follows indirect references
+    /// (without decrypting anything: strings of the `/Encrypt` dictionary are never encrypted).
+    pub fn open(enc: &Dict, id0: &[u8], password: Option<&str>, resolve: &dyn Fn(&Obj) -> Obj) -> Result<SecurityHandler, OpenError> {
+        let get = |d: &Dict, k: &str| d.get(k).map(resolve).unwrap_or(Obj::Null);
+        let filter = get(enc, "Filter");
+        if filter.as_name() != Some("Standard") {
+            return Err(OpenError::UnsupportedEncryption(format!("gestore di sicurezza /{}", filter.as_name().unwrap_or("?"))));
+        }
+        let v = get(enc, "V").as_int().unwrap_or(0);
+        let r = get(enc, "R").as_int().unwrap_or(0);
+        if !matches!(v, 1 | 2 | 4 | 5) || !(2..=6).contains(&r) || (v == 5) != (r >= 5) {
+            return Err(OpenError::UnsupportedEncryption(format!("gestore Standard V={v} R={r}")));
+        }
+        let string = |k: &str| -> Result<Vec<u8>, OpenError> { get(enc, k).as_str().map(|s| s.to_vec()).ok_or_else(|| OpenError::Other(format!("dizionario /Encrypt non valido: manca /{k}"))) };
+        let (o, u) = (string("O")?, string("U")?);
+        let mut permissions = get(enc, "P").as_int().unwrap_or(-1) as i32;
+        let mut encrypt_metadata = get(enc, "EncryptMetadata").as_bool().unwrap_or(true);
+
+        // Crypt filters (V >= 4); older documents use RC4 for everything.
+        let (mut stream_cipher, mut string_cipher) = (Cipher::Rc4, Cipher::Rc4);
+        let mut named: Vec<(Arc<str>, Cipher)> = Vec::new();
+        if v >= 4 {
+            if let Some(cf) = get(enc, "CF").as_dict() {
+                for (key, val) in &cf.0 {
+                    let entry = resolve(val);
+                    let Some(d) = entry.as_dict() else { continue };
+                    let cfm = get(d, "CFM");
+                    let cipher = match cfm.as_name() {
+                        None | Some("None") => Cipher::Identity,
+                        Some("V2") => Cipher::Rc4,
+                        Some("AESV2") => Cipher::AesV2,
+                        Some("AESV3") if v == 5 => Cipher::AesV3,
+                        Some(other) => return Err(OpenError::UnsupportedEncryption(format!("filtro di cifratura /{other}"))),
+                    };
+                    named.push((key.clone(), cipher));
+                }
+            }
+            let pick = |k: &str| match get(enc, k).as_name() {
+                None | Some("Identity") => Cipher::Identity,
+                Some(n) => named.iter().find(|(k, _)| &**k == n).map(|(_, c)| *c).unwrap_or(Cipher::Identity),
+            };
+            stream_cipher = pick("StmF");
+            string_cipher = pick("StrF");
+        }
+
+        // File key length in bytes. V=4 always uses 128-bit keys, whatever /Length says.
+        let key_len = match v {
+            1 => 5,
+            4 => 16,
+            5 => 32,
+            _ => {
+                let mut bits = get(enc, "Length").as_int().unwrap_or(40);
+                if (5..=16).contains(&bits) {
+                    bits *= 8; // some writers store bytes
+                }
+                ((bits / 8).clamp(5, 16)) as usize
+            }
+        };
+
+        let pw = password.unwrap_or("");
+        let found = if r >= 5 {
+            let (oe, ue) = (string("OE")?, string("UE")?);
+            if o.len() < 48 || u.len() < 48 || oe.len() < 32 || ue.len() < 32 {
+                return Err(OpenError::Other("dizionario /Encrypt non valido: valori /O /U /OE /UE troppo corti".into()));
+            }
+            modern_authenticate(pw, &o, &u, &oe, &ue, r)
+        } else {
+            legacy_authenticate(pw, &o, &u, permissions, id0, r, key_len, encrypt_metadata)
+        };
+        let Some((key, owner_authenticated)) = found else {
+            return Err(if password.is_none() { OpenError::PasswordRequired } else { OpenError::WrongPassword });
+        };
+
+        // Algorithm 13: /Perms carries an authenticated copy of /P and /EncryptMetadata.
+        if r >= 5 {
+            if let Some(perms) = get(enc, "Perms").as_str().filter(|p| p.len() >= 16) {
+                let mut b = [0u8; 16];
+                b.copy_from_slice(&perms[..16]);
+                Aes::new(&key).decrypt_block(&mut b);
+                if &b[9..12] == b"adb" {
+                    permissions = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                    encrypt_metadata = b[8] != b'F';
+                }
+            }
+        }
+        Ok(SecurityHandler { version: v, revision: r, key, stream_cipher, string_cipher, named, encrypt_metadata, permissions, owner_authenticated })
+    }
+
+    /// Creates the security handler of a new document together with its `/Encrypt` dictionary
+    /// (Algorithms 3-5 for [`Scheme::Aes128`], Algorithms 8-10 for [`Scheme::Aes256`]).
+    ///
+    /// `id0` is the first `/ID` element the file will carry and `rng` a cryptographically
+    /// secure random source.
+    pub fn create(scheme: Scheme, user_password: &str, owner_password: &str, permissions: i32, id0: &[u8], rng: &mut dyn FnMut(&mut [u8])) -> (SecurityHandler, Dict) {
+        if scheme == Scheme::Aes256 {
+            let upw = modern_passwords(user_password).swap_remove(0);
+            let opw = modern_passwords(owner_password).swap_remove(0);
+            let mut key = [0u8; 32];
+            rng(&mut key);
+            let mut salts = [0u8; 32];
+            rng(&mut salts);
+            let (uvs, uks, ovs, oks) = (&salts[..8], &salts[8..16], &salts[16..24], &salts[24..]);
+            let zero = [0u8; 16];
+            // Algorithm 8: /U and /UE.
+            let mut u = hash_2b(&upw, uvs, &[]).to_vec();
+            u.extend_from_slice(uvs);
+            u.extend_from_slice(uks);
+            let ue = aes_cbc_encrypt(&hash_2b(&upw, uks, &[]), &zero, &key, false);
+            // Algorithm 9: /O and /OE (salted with the complete /U).
+            let mut o = hash_2b(&opw, ovs, &u).to_vec();
+            o.extend_from_slice(ovs);
+            o.extend_from_slice(oks);
+            let oe = aes_cbc_encrypt(&hash_2b(&opw, oks, &u), &zero, &key, false);
+            // Algorithm 10: /Perms.
+            let mut perms = [0u8; 16];
+            perms[..4].copy_from_slice(&permissions.to_le_bytes());
+            perms[4..8].copy_from_slice(&[0xff; 4]);
+            perms[8] = b'T';
+            perms[9..12].copy_from_slice(b"adb");
+            rng(&mut perms[12..]);
+            Aes::new(&key).encrypt_block(&mut perms);
+            let cf = dict(vec![("StdCF", Obj::Dict(Arc::new(dict(vec![("Type", name("CryptFilter")), ("AuthEvent", name("DocOpen")), ("CFM", name("AESV3")), ("Length", Obj::Int(32))]))))]);
+            let d = dict(vec![
+                ("Filter", name("Standard")),
+                ("V", Obj::Int(5)),
+                ("R", Obj::Int(6)),
+                ("Length", Obj::Int(256)),
+                ("CF", Obj::Dict(Arc::new(cf))),
+                ("StmF", name("StdCF")),
+                ("StrF", name("StdCF")),
+                ("O", bytes(&o)),
+                ("U", bytes(&u)),
+                ("OE", bytes(&oe)),
+                ("UE", bytes(&ue)),
+                ("P", Obj::Int(permissions as i64)),
+                ("Perms", bytes(&perms)),
+            ]);
+            let named = vec![(Arc::from("StdCF"), Cipher::AesV3)];
+            let h = SecurityHandler { version: 5, revision: 6, key: key.to_vec(), stream_cipher: Cipher::AesV3, string_cipher: Cipher::AesV3, named, encrypt_metadata: true, permissions, owner_authenticated: true };
+            return (h, d);
+        }
+
+        let (v, r, key_len, cipher): (i64, i64, usize, Cipher) = match scheme {
+            #[cfg(test)]
+            Scheme::Rc4_40 => (1, 2, 5, Cipher::Rc4),
+            #[cfg(test)]
+            Scheme::Rc4_128 => (2, 3, 16, Cipher::Rc4),
+            _ => (4, 4, 16, Cipher::AesV2),
+        };
+        let upad = pad_password(&legacy_passwords(user_password).swap_remove(0));
+        let opad = pad_password(&legacy_passwords(owner_password).swap_remove(0));
+        let o = legacy_owner_value(&opad, &upad, r, key_len);
+        let key = legacy_file_key(&upad, &o, permissions, id0, r, key_len, true);
+        let u = legacy_user_value(&key, id0, r);
+        let mut entries = vec![("Filter", name("Standard")), ("V", Obj::Int(v)), ("R", Obj::Int(r))];
+        if v >= 2 {
+            entries.push(("Length", Obj::Int(key_len as i64 * 8)));
+        }
+        let mut named = Vec::new();
+        if v == 4 {
+            let cf = dict(vec![("StdCF", Obj::Dict(Arc::new(dict(vec![("Type", name("CryptFilter")), ("AuthEvent", name("DocOpen")), ("CFM", name("AESV2")), ("Length", Obj::Int(16))]))))]);
+            entries.push(("CF", Obj::Dict(Arc::new(cf))));
+            entries.push(("StmF", name("StdCF")));
+            entries.push(("StrF", name("StdCF")));
+            named.push((Arc::from("StdCF"), cipher));
+        }
+        entries.push(("O", bytes(&o)));
+        entries.push(("U", bytes(&u)));
+        entries.push(("P", Obj::Int(permissions as i64)));
+        let h = SecurityHandler { version: v, revision: r, key, stream_cipher: cipher, string_cipher: cipher, named, encrypt_metadata: true, permissions, owner_authenticated: true };
+        (h, dict(entries))
+    }
+
+    /// Cipher of a named crypt filter (`/Crypt` filter with `/DecodeParms << /Name ... >>`).
+    pub fn named_cipher(&self, name: &str) -> Cipher {
+        if name == "Identity" {
+            return Cipher::Identity;
+        }
+        self.named.iter().find(|(k, _)| &**k == name).map(|(_, c)| *c).unwrap_or(Cipher::Identity)
+    }
+
+    /// Algorithm 1: the key of one indirect object (the file key itself for AES-256).
+    fn object_key(&self, cipher: Cipher, num: u32, gen: u16) -> Vec<u8> {
+        if cipher == Cipher::AesV3 {
+            return self.key.clone();
+        }
+        let mut buf = Vec::with_capacity(self.key.len() + 9);
+        buf.extend_from_slice(&self.key);
+        buf.extend_from_slice(&num.to_le_bytes()[..3]);
+        buf.extend_from_slice(&gen.to_le_bytes());
+        if cipher == Cipher::AesV2 {
+            buf.extend_from_slice(b"sAlT");
+        }
+        md5(&buf)[..(self.key.len() + 5).min(16)].to_vec()
+    }
+
+    /// Decrypts a string or the raw bytes of a stream belonging to object `num gen`.
+    pub fn decrypt(&self, cipher: Cipher, num: u32, gen: u16, data: &[u8]) -> Vec<u8> {
+        match cipher {
+            Cipher::Identity => data.to_vec(),
+            Cipher::Rc4 => rc4(&self.object_key(cipher, num, gen), data),
+            Cipher::AesV2 | Cipher::AesV3 => {
+                // The first block is the initialisation vector.
+                if data.len() < 32 {
+                    return Vec::new();
+                }
+                let mut iv = [0u8; 16];
+                iv.copy_from_slice(&data[..16]);
+                aes_cbc_decrypt(&self.object_key(cipher, num, gen), &iv, &data[16..], true)
+            }
+        }
+    }
+
+    /// Encrypts a string or the raw bytes of a stream belonging to object `num gen`. For the
+    /// AES ciphers `iv` must be fresh random data; it is stored in front of the ciphertext.
+    pub fn encrypt(&self, cipher: Cipher, num: u32, gen: u16, data: &[u8], iv: &[u8; 16]) -> Vec<u8> {
+        match cipher {
+            Cipher::Identity => data.to_vec(),
+            Cipher::Rc4 => rc4(&self.object_key(cipher, num, gen), data),
+            Cipher::AesV2 | Cipher::AesV3 => {
+                let mut out = Vec::with_capacity(data.len() + 32);
+                out.extend_from_slice(iv);
+                out.extend_from_slice(&aes_cbc_encrypt(&self.object_key(cipher, num, gen), iv, data, true));
+                out
+            }
+        }
+    }
+
+    /// Human-readable name of the protection, e.g. `AES-256 (V5 R6)`.
+    pub fn describe(&self) -> String {
+        let algo = match (self.stream_cipher, self.string_cipher) {
+            (Cipher::AesV3, _) | (_, Cipher::AesV3) => "AES-256".to_string(),
+            (Cipher::AesV2, _) | (_, Cipher::AesV2) => "AES-128".to_string(),
+            (Cipher::Rc4, _) | (_, Cipher::Rc4) => format!("RC4 {} bit", self.key.len() * 8),
+            _ => "nessuna (Identity)".to_string(),
+        };
+        format!("{algo} (V{} R{})", self.version, self.revision)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(s: &str) -> Vec<u8> {
+        let s: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        s.chunks(2).map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap()).collect()
+    }
+
+    fn to_hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    #[test]
+    fn md5_rfc1321_test_suite() {
+        let cases: [(&str, &str); 7] = [
+            ("", "d41d8cd98f00b204e9800998ecf8427e"),
+            ("a", "0cc175b9c0f1b6a831c399e269772661"),
+            ("abc", "900150983cd24fb0d6963f7d28e17f72"),
+            ("message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
+            ("abcdefghijklmnopqrstuvwxyz", "c3fcd3d76192e4007dfb496cca67e13b"),
+            ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", "d174ab98d277d9f5a5611c2c9f419d9f"),
+            ("12345678901234567890123456789012345678901234567890123456789012345678901234567890", "57edf4a22be3c955ac49da2e2107b67a"),
+        ];
+        for (input, expect) in cases {
+            assert_eq!(to_hex(&md5(input.as_bytes())), expect, "md5({input:?})");
+        }
+    }
+
+    #[test]
+    fn rc4_known_vectors() {
+        // Classic vectors (also listed on the RC4 Wikipedia page).
+        assert_eq!(to_hex(&rc4(b"Key", b"Plaintext")), "bbf316e8d940af0ad3");
+        assert_eq!(to_hex(&rc4(b"Wiki", b"pedia")), "1021bf0420");
+        assert_eq!(to_hex(&rc4(b"Secret", b"Attack at dawn")), "45a01f645fc35b383552544b9bf5");
+        // RFC 6229, 40-bit key 0x0102030405: first 32 bytes of key stream.
+        let ks = rc4(&hex("0102030405"), &[0u8; 32]);
+        assert_eq!(to_hex(&ks), "b2396305f03dc027ccc3524a0a1118a86982944f18fc82d589c403a47a0d0919");
+        // RFC 6229, 128-bit key: first 16 bytes of key stream.
+        let ks = rc4(&hex("0102030405060708090a0b0c0d0e0f10"), &[0u8; 16]);
+        assert_eq!(to_hex(&ks), "9ac7cc9a609d1ef7b2932899cde41b97");
+        // Decryption is the same operation.
+        assert_eq!(rc4(b"Key", &rc4(b"Key", b"round trip")), b"round trip");
+    }
+
+    #[test]
+    fn sha256_nist_vectors() {
+        assert_eq!(to_hex(&sha256(b"")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(to_hex(&sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(to_hex(&sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+        assert_eq!(to_hex(&sha256(&vec![b'a'; 1_000_000])), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+    }
+
+    const TWO_BLOCKS: &[u8] = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+
+    #[test]
+    fn sha384_nist_vectors() {
+        assert_eq!(to_hex(&sha384(b"")), "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b");
+        assert_eq!(to_hex(&sha384(b"abc")), "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7");
+        assert_eq!(to_hex(&sha384(TWO_BLOCKS)), "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039");
+    }
+
+    #[test]
+    fn sha512_nist_vectors() {
+        assert_eq!(to_hex(&sha512(b"")), "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e");
+        assert_eq!(to_hex(&sha512(b"abc")), "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+        assert_eq!(
+            to_hex(&sha512(TWO_BLOCKS)),
+            "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"
+        );
+    }
+
+    #[test]
+    fn aes_fips197_block_vectors() {
+        let pt = hex("00112233445566778899aabbccddeeff");
+        for (key, expect) in [
+            ("000102030405060708090a0b0c0d0e0f", "69c4e0d86a7b0430d8cdb78070b4c55a"),
+            ("000102030405060708090a0b0c0d0e0f1011121314151617", "dda97ca4864cdfe06eaf70a0ec0d7191"),
+            ("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "8ea2b7ca516745bfeafc49904b496089"),
+        ] {
+            let aes = Aes::new(&hex(key));
+            let mut b = [0u8; 16];
+            b.copy_from_slice(&pt);
+            aes.encrypt_block(&mut b);
+            assert_eq!(to_hex(&b), expect);
+            aes.decrypt_block(&mut b);
+            assert_eq!(b.to_vec(), pt);
+        }
+        assert_eq!(SBOX[0x00], 0x63);
+        assert_eq!(SBOX[0x53], 0xed);
+        assert_eq!(INV_SBOX[0xed], 0x53);
+    }
+
+    const SP800_38A_PLAIN: &str = "6bc1bee22e409f96e93d7e117393172a ae2d8a571e03ac9c9eb76fac45af8e51 30c81c46a35ce411e5fbc1191a0a52ef f69f2445df4f9b17ad2b417be66c3710";
+
+    #[test]
+    fn aes128_cbc_nist_sp800_38a() {
+        let key = hex("2b7e151628aed2a6abf7158809cf4f3c");
+        let mut iv = [0u8; 16];
+        iv.copy_from_slice(&hex("000102030405060708090a0b0c0d0e0f"));
+        let plain = hex(SP800_38A_PLAIN);
+        let expect = hex("7649abac8119b246cee98e9b12e9197d 5086cb9b507219ee95db113a917678b2 73bed6b8e3c1743b7116e69e22229516 3ff1caa1681fac09120eca307586e1a7");
+        let ct = aes_cbc_encrypt(&key, &iv, &plain, false);
+        assert_eq!(ct, expect);
+        assert_eq!(aes_cbc_decrypt(&key, &iv, &ct, false), plain);
+    }
+
+    #[test]
+    fn aes256_cbc_nist_sp800_38a() {
+        let key = hex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4");
+        let mut iv = [0u8; 16];
+        iv.copy_from_slice(&hex("000102030405060708090a0b0c0d0e0f"));
+        let plain = hex(SP800_38A_PLAIN);
+        let expect = hex("f58c4c04d6e5f1ba779eabfb5f7bfbd6 9cfc4e967edb808d679f777bc6702c7d 39f23369a9d9bacfa530e26304231461 b2eb05e2c39be9fcda6c19078c6a9d1b");
+        let ct = aes_cbc_encrypt(&key, &iv, &plain, false);
+        assert_eq!(ct, expect);
+        assert_eq!(aes_cbc_decrypt(&key, &iv, &ct, false), plain);
+    }
+
+    #[test]
+    fn pkcs7_padding_round_trips_every_length() {
+        let key = hex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4");
+        let iv = [7u8; 16];
+        for len in 0..50usize {
+            let plain: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            for k in [&key[..16], &key[..]] {
+                let ct = aes_cbc_encrypt(k, &iv, &plain, true);
+                assert_eq!(ct.len(), (len / 16 + 1) * 16, "always pads to the next block");
+                assert_eq!(aes_cbc_decrypt(k, &iv, &ct, true), plain);
+            }
+        }
+        // Padding bytes are the pad length; a full block is added to aligned input.
+        let mut v = vec![1u8; 16];
+        pkcs7_pad(&mut v);
+        assert_eq!(&v[16..], &[16u8; 16]);
+        assert!(pkcs7_unpad(&mut v));
+        assert_eq!(v, vec![1u8; 16]);
+        // Invalid padding is left alone.
+        let mut bad = vec![1u8, 2, 3, 0];
+        assert!(!pkcs7_unpad(&mut bad));
+        assert_eq!(bad.len(), 4);
+        let mut bad = vec![9u8; 15];
+        bad.push(3);
+        assert!(!pkcs7_unpad(&mut bad));
+    }
+
+    /// Deterministic "random" source for reproducible tests.
+    fn test_rng() -> impl FnMut(&mut [u8]) {
+        let mut state = 0x9e3779b97f4a7c15u64;
+        move |buf: &mut [u8]| {
+            for b in buf.iter_mut() {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *b = (state >> 24) as u8;
+            }
+        }
+    }
+
+    fn reopen(d: &Dict, id0: &[u8], pw: Option<&str>) -> Result<SecurityHandler, OpenError> {
+        SecurityHandler::open(d, id0, pw, &|o: &Obj| o.clone())
+    }
+
+    #[test]
+    fn standard_handler_round_trips_every_revision() {
+        let id0 = b"0123456789abcdef";
+        let p = -1340;
+        for (scheme, v, r, cipher, key_len) in [
+            (Scheme::Rc4_40, 1, 2, Cipher::Rc4, 5),
+            (Scheme::Rc4_128, 2, 3, Cipher::Rc4, 16),
+            (Scheme::Aes128, 4, 4, Cipher::AesV2, 16),
+            (Scheme::Aes256, 5, 6, Cipher::AesV3, 32),
+        ] {
+            let mut rng = test_rng();
+            let (made, d) = SecurityHandler::create(scheme, "utente", "proprietario", p, id0, &mut rng);
+            assert_eq!((made.version, made.revision, made.key.len()), (v, r, key_len));
+
+            assert!(matches!(reopen(&d, id0, None), Err(OpenError::PasswordRequired)), "{scheme:?}: no password");
+            assert!(matches!(reopen(&d, id0, Some("sbagliata")), Err(OpenError::WrongPassword)), "{scheme:?}: wrong password");
+            assert!(matches!(reopen(&d, id0, Some("")), Err(OpenError::WrongPassword)), "{scheme:?}: explicit empty password");
+
+            let user = reopen(&d, id0, Some("utente")).unwrap_or_else(|e| panic!("{scheme:?}: user password rejected: {e}"));
+            assert_eq!(user.key, made.key);
+            assert!(!user.owner_authenticated);
+            assert_eq!((user.stream_cipher, user.string_cipher, user.permissions), (cipher, cipher, p));
+
+            let owner = reopen(&d, id0, Some("proprietario")).unwrap_or_else(|e| panic!("{scheme:?}: owner password rejected: {e}"));
+            assert_eq!(owner.key, made.key);
+            assert!(owner.owner_authenticated);
+
+            // Per-object encryption round-trips, and different objects use different keys.
+            let iv = [0x42u8; 16];
+            for len in [0usize, 1, 15, 16, 17, 1000] {
+                let plain: Vec<u8> = (0..len).map(|i| (i * 7) as u8).collect();
+                let ct = made.encrypt(cipher, 12, 0, &plain, &iv);
+                assert_eq!(user.decrypt(cipher, 12, 0, &ct), plain, "{scheme:?} len {len}");
+                if len >= 16 && cipher != Cipher::AesV3 {
+                    assert_ne!(user.decrypt(cipher, 13, 0, &ct), plain, "{scheme:?}: object key depends on the object number");
+                    assert_ne!(user.decrypt(cipher, 12, 1, &ct), plain, "{scheme:?}: object key depends on the generation");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_user_password_unlocks_without_prompting() {
+        let id0 = b"an-id-of-16bytes";
+        for scheme in [Scheme::Rc4_40, Scheme::Rc4_128, Scheme::Aes128, Scheme::Aes256] {
+            let mut rng = test_rng();
+            let (made, d) = SecurityHandler::create(scheme, "", "solo-proprietario", -3904, id0, &mut rng);
+            let h = reopen(&d, id0, None).unwrap_or_else(|e| panic!("{scheme:?}: {e}"));
+            assert_eq!(h.key, made.key);
+            assert!(!h.owner_authenticated);
+            assert!(reopen(&d, id0, Some("solo-proprietario")).unwrap().owner_authenticated);
+        }
+    }
+
+    #[test]
+    fn non_ascii_passwords_authenticate() {
+        let id0 = b"an-id-of-16bytes";
+        for scheme in [Scheme::Rc4_128, Scheme::Aes128, Scheme::Aes256] {
+            let mut rng = test_rng();
+            let (_, d) = SecurityHandler::create(scheme, "caffè-€uro", "perché", -4, id0, &mut rng);
+            assert!(reopen(&d, id0, Some("caffè-€uro")).is_ok(), "{scheme:?}");
+            assert!(reopen(&d, id0, Some("perché")).unwrap().owner_authenticated, "{scheme:?}");
+            assert!(matches!(reopen(&d, id0, Some("caffe-euro")), Err(OpenError::WrongPassword)));
+        }
+    }
+
+    #[test]
+    fn legacy_key_depends_on_document_id() {
+        let mut rng = test_rng();
+        let (_, d) = SecurityHandler::create(Scheme::Aes128, "pw", "owner", -4, b"first-id-16bytes", &mut rng);
+        assert!(reopen(&d, b"first-id-16bytes", Some("pw")).is_ok());
+        assert!(matches!(reopen(&d, b"other-id-16bytes", Some("pw")), Err(OpenError::WrongPassword)));
+    }
+
+    #[test]
+    fn unsupported_handlers_are_reported() {
+        let d = dict(vec![("Filter", name("Adobe.PubSec")), ("V", Obj::Int(4))]);
+        assert!(matches!(reopen(&d, b"", None), Err(OpenError::UnsupportedEncryption(_))));
+        let d = dict(vec![("Filter", name("Standard")), ("V", Obj::Int(3)), ("R", Obj::Int(3)), ("O", bytes(&[0; 32])), ("U", bytes(&[0; 32]))]);
+        assert!(matches!(reopen(&d, b"", None), Err(OpenError::UnsupportedEncryption(_))));
+        let d = dict(vec![("Filter", name("Standard")), ("V", Obj::Int(2)), ("R", Obj::Int(3))]);
+        assert!(matches!(reopen(&d, b"", None), Err(OpenError::Other(_))));
+    }
+
+    #[test]
+    fn revision_6_hash_matches_reference_value() {
+        // Reference values computed independently of this code: Algorithm 2.B written with
+        // Python's hashlib for SHA-2 and the OpenSSL command line for AES-128-CBC. The third
+        // case needs 75 rounds, which exercises the variable-length termination rule.
+        let udata: Vec<u8> = (0..48u8).collect();
+        for (pw, salt, udata, expect) in [
+            (&b"password"[..], &b"saltsalt"[..], &[][..], "740e2b0a0001ed6b0f587d85f7f61bbd555a36cee3857d5da145243b202112b7"),
+            (&b""[..], &[0u8, 1, 2, 3, 4, 5, 6, 7][..], &[][..], "1403c04eb647d2e60452dfc4eb0a5e0cf322e8a83a759eabbd17d498a93ba041"),
+            ("caffè-€uro".as_bytes(), &b"12345678"[..], &udata[..], "79262a15d3427758b8cf5ae2578d867addab5a7ec1900aae5326511fea473efb"),
+        ] {
+            assert_eq!(to_hex(&hash_2b(pw, salt, udata)), expect);
+        }
+        // Sensitive to every input.
+        let h = hash_2b(b"password", b"saltsalt", b"");
+        assert_ne!(h, hash_2b(b"passwore", b"saltsalt", b""));
+        assert_ne!(h, hash_2b(b"password", b"saltsalu", b""));
+        assert_ne!(h, hash_2b(b"password", b"saltsalt", &[0u8; 48]));
+    }
+}
