@@ -258,3 +258,225 @@ fn document_opens_asynchronously() {
     }
     assert!(ok && failed);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Synthetic documents: the multi-document tests below never depend on the benchmark PDFs.
+// ---------------------------------------------------------------------------------------------
+
+/// A minimal valid PDF with `pages` blank pages of `w` x `h` points.
+pub(crate) fn tiny_pdf(pages: usize, w: u32, h: u32) -> Vec<u8> {
+    let pages = pages.max(1);
+    let mut objects: Vec<String> = Vec::new();
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>".to_string());
+    let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 3 + 2 * i)).collect();
+    objects.push(format!("<< /Type /Pages /Kids [{}] /Count {pages} >>", kids.join(" ")));
+    for i in 0..pages {
+        objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] /Resources << >> /Contents {} 0 R >>", 4 + 2 * i));
+        let content = "0.2 0.4 0.9 rg 20 20 100 60 re f\n";
+        objects.push(format!("<< /Length {} >>\nstream\n{content}endstream", content.len()));
+    }
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::with_capacity(objects.len());
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for off in offsets {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes());
+    out
+}
+
+/// Writes a synthetic PDF to a file of its own in the temp directory and returns its path.
+pub(crate) fn tiny_pdf_file(name: &str, pages: usize) -> String {
+    let dir = std::env::temp_dir().join(format!("fast-pdf-tests-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join(format!("{name}.pdf"));
+    std::fs::write(&path, tiny_pdf(pages, 595, 842)).expect("write test pdf");
+    path.to_string_lossy().to_string()
+}
+
+fn tile_jobs(doc: &DocState, scale: u32) -> Vec<(JobKey, u32)> {
+    let (pw, ph) = doc.page_px(0, scale as f32 / 1000.0);
+    let (nx, ny) = ((pw as u32).div_ceil(TILE), (ph as u32).div_ceil(TILE));
+    let mut jobs = vec![(JobKey::Preview { page: 0 }, 0u32)];
+    for ty in 0..ny {
+        for tx in 0..nx {
+            jobs.push((JobKey::Tile { page: 0, scale, tx, ty }, 10 + tx + ty));
+        }
+    }
+    jobs
+}
+
+#[test]
+fn synthetic_pdf_opens_and_renders() {
+    let pdf = Pdf::from_bytes(tiny_pdf(3, 595, 842)).expect("synthetic PDF parses");
+    assert_eq!(pdf.page_count(), 3);
+    assert!(!pdf.doc.rebuilt, "the cross-reference table is valid");
+    assert_eq!(pdf.page_size(0), (595.0, 842.0));
+    let dl = pdf.display_list(0, false);
+    let (w, h, px) = render_page(&pdf, &dl, 0.5);
+    assert_eq!(px.len(), w * h * 4);
+    let (ink, _) = ink_stats(&px);
+    assert!(ink > 0.0, "the blue rectangle is painted");
+}
+
+#[test]
+fn engine_schedules_two_documents_without_cancelling_either() {
+    let a = Arc::new(DocState::open(&tiny_pdf_file("engine-two-a", 2), 11).unwrap());
+    let b = Arc::new(DocState::open(&tiny_pdf_file("engine-two-b", 2), 12).unwrap());
+    let engine = Engine::new(3);
+    // The very same job keys for both documents: they must not shadow each other.
+    let jobs = tile_jobs(&a, 1500);
+    let mut wanted: Vec<(Arc<DocState>, JobKey, u32)> = Vec::new();
+    for (key, prio) in &jobs {
+        wanted.push((a.clone(), *key, *prio));
+        wanted.push((b.clone(), *key, *prio));
+    }
+    engine.set_wanted_multi(&wanted);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut done: std::collections::HashSet<(u64, JobKey)> = std::collections::HashSet::new();
+    while done.len() < wanted.len() && Instant::now() < deadline {
+        for msg in engine.drain() {
+            match msg {
+                Msg::Tile { generation, key, w, h, data, .. } => {
+                    assert_eq!(data.len(), (w * h * 4) as usize);
+                    done.insert((generation, key));
+                }
+                Msg::Preview { generation, page, .. } => {
+                    done.insert((generation, JobKey::Preview { page }));
+                }
+                Msg::Opened { .. } => panic!("unexpected"),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for (key, _) in &jobs {
+        assert!(done.contains(&(11, *key)), "document A delivered {key:?}");
+        assert!(done.contains(&(12, *key)), "document B delivered {key:?}");
+    }
+    assert_eq!(done.len(), wanted.len(), "every job ran exactly for its own document");
+    assert_eq!(engine.cancelled(), 0, "neither document cancelled the other");
+    assert_eq!(engine.load(), (0, 0));
+}
+
+#[test]
+fn engine_keys_jobs_by_document_and_drops_only_what_is_unwanted() {
+    let a = Arc::new(DocState::open(&tiny_pdf_file("engine-keys-a", 1), 21).unwrap());
+    let b = Arc::new(DocState::open(&tiny_pdf_file("engine-keys-b", 1), 22).unwrap());
+    // No workers: the queue can be inspected deterministically.
+    let engine = Engine::new(0);
+    let keys = [JobKey::Preview { page: 0 }, JobKey::Tile { page: 0, scale: 1000, tx: 0, ty: 0 }, JobKey::Tile { page: 0, scale: 1000, tx: 1, ty: 0 }];
+    let mut wanted: Vec<(Arc<DocState>, JobKey, u32)> = Vec::new();
+    for (i, key) in keys.iter().enumerate() {
+        wanted.push((a.clone(), *key, i as u32));
+        wanted.push((b.clone(), *key, i as u32));
+    }
+    engine.set_wanted_multi(&wanted);
+    assert_eq!(engine.load(), (6, 0), "three jobs per document, same keys");
+    assert_eq!(engine.cancelled(), 0);
+
+    // A job listed twice is queued once.
+    let mut doubled = wanted.clone();
+    doubled.extend(wanted.iter().cloned());
+    engine.set_wanted_multi(&doubled);
+    assert_eq!(engine.load(), (6, 0));
+    assert_eq!(engine.cancelled(), 0);
+
+    // Dropping one job of A leaves B's job with the same key alone.
+    let fewer: Vec<_> = wanted.iter().filter(|(d, k, _)| !(d.generation == 21 && *k == keys[2])).cloned().collect();
+    engine.set_wanted_multi(&fewer);
+    assert_eq!(engine.load(), (5, 0));
+    assert_eq!(engine.cancelled(), 1);
+
+    // The single-document wrapper replaces the whole set: A's remaining jobs go.
+    engine.set_wanted(&b, &[(keys[0], 0), (keys[1], 1)]);
+    assert_eq!(engine.load(), (2, 0));
+    assert_eq!(engine.cancelled(), 4);
+}
+
+#[test]
+fn several_documents_open_in_parallel_with_their_own_generation() {
+    let engine = Engine::new(1);
+    let paths = [tiny_pdf_file("open-par-a", 1), tiny_pdf_file("open-par-b", 2), tiny_pdf_file("open-par-c", 3)];
+    for (i, path) in paths.iter().enumerate() {
+        engine.open(path.clone(), 30 + i as u64);
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut pages: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    while pages.len() < 3 && Instant::now() < deadline {
+        for msg in engine.drain() {
+            if let Msg::Opened { generation, result } = msg {
+                let doc = result.expect("synthetic PDF opens");
+                assert_eq!(doc.generation, generation);
+                pages.insert(generation, doc.page_count());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!((pages.get(&30), pages.get(&31), pages.get(&32)), (Some(&1), Some(&2), Some(&3)));
+}
+
+#[test]
+fn document_caches_can_be_trimmed_and_rebuilt() {
+    let doc = DocState::open(&tiny_pdf_file("trim-caches", 2), 40).unwrap();
+    assert_eq!(doc.cache_bytes(), 0);
+    let (first, spent) = doc.display_list(0);
+    assert!(spent.is_some(), "the first request interprets the page");
+    assert!(doc.cache_bytes() > 0);
+    doc.trim_caches();
+    assert_eq!(doc.cache_bytes(), 0);
+    let (again, spent) = doc.display_list(0);
+    assert!(spent.is_some(), "after a trim the page is interpreted again");
+    assert_eq!(first.items.len(), again.items.len());
+}
+
+/// Writes the two-page sample protected with `user` / `owner` to a temporary file.
+fn protected_sample(tag: &str, user: &str, owner: &str) -> (std::path::PathBuf, String) {
+    use crate::pdf::writer::{fixtures, write_encrypted, EncryptOptions, EncryptionAlgo, PdfPermissions};
+    let plain = Pdf::from_bytes(fixtures::sample_pdf()).unwrap();
+    let opts = EncryptOptions { user_password: user.into(), owner_password: owner.into(), permissions: PdfPermissions::default(), algorithm: EncryptionAlgo::Aes256 };
+    let dir = std::env::temp_dir().join(format!("fast-pdf-engine-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("protetto.pdf");
+    std::fs::write(&path, write_encrypted(&plain.doc, &opts, &mut fixtures::test_rng(9)).unwrap()).unwrap();
+    (dir, path.to_string_lossy().to_string())
+}
+
+#[test]
+fn engine_reports_password_errors_and_opens_with_the_password() {
+    use crate::pdf::document::OpenError;
+    let (dir, path) = protected_sample("async", "utente", "padrone");
+    let engine = Engine::new(1);
+    engine.open(path.clone(), 1);
+    engine.open_with_password(path.clone(), Some("sbagliata".into()), 2);
+    engine.open_with_password(path.clone(), Some("utente".into()), 3);
+    engine.open_with_password(path.clone(), Some("padrone".into()), 4);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut seen = [false; 4];
+    while Instant::now() < deadline && seen != [true; 4] {
+        for msg in engine.drain() {
+            let Msg::Opened { generation, result } = msg else { panic!("unexpected message") };
+            match (generation, result) {
+                (1, Err(OpenError::PasswordRequired)) => seen[0] = true,
+                (2, Err(OpenError::WrongPassword)) => seen[1] = true,
+                (3, Ok(d)) => seen[2] = d.page_count() == 2 && !d.pdf.doc.encryption().unwrap().owner_authenticated,
+                (4, Ok(d)) => seen[3] = d.pdf.doc.encryption().unwrap().owner_authenticated,
+                (g, r) => panic!("unexpected result for generation {g}: {:?}", r.map(|_| ()).map_err(|e| e.to_string())),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(seen, [true; 4]);
+
+    // The decrypted document renders through the regular job pipeline.
+    let doc = DocState::open_with_password(&path, Some("utente"), 5).unwrap();
+    assert!(DocState::open(&path, 6).is_err(), "the password-less API reports the lock as an error");
+    let Some(Msg::Preview { w, h, data, .. }) = Engine::run_inline(&doc, JobKey::Preview { page: 0 }) else { panic!("no preview") };
+    assert_eq!(data.len(), (w * h * 4) as usize);
+    assert!(data.chunks_exact(4).any(|p| p[0] > 200 && p[1] < 90), "the red rectangle of the sample page is visible");
+    let _ = std::fs::remove_dir_all(&dir);
+}
