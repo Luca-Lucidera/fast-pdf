@@ -363,6 +363,8 @@ impl Viewer {
         let origin_alive = self.tabs.get(origin_tab).is_some_and(|t| t.generation == origin_gen);
         match (origin_alive, existing_id) {
             (_, Some(target_id)) => {
+                // Explicitly reloading `target_id` supersedes any pending unlock prompt on it.
+                self.pw.tab_closed(target_id);
                 if let Some(opening) = self.tabs.reload_tab(target_id, path) {
                     self.start(opening, path);
                 }
@@ -371,6 +373,7 @@ impl Viewer {
                 }
             }
             (true, None) => {
+                self.pw.tab_closed(origin_tab);
                 if let Some(opening) = self.tabs.reload_tab(origin_tab, path) {
                     self.start(opening, path);
                 }
