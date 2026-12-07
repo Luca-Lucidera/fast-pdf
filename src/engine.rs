@@ -17,6 +17,7 @@ use crate::pdf::content::DisplayList;
 use crate::pdf::document::OpenError;
 use crate::pdf::geom::IRect;
 use crate::pdf::render;
+use crate::pdf::text::PageText;
 use crate::pdf::Pdf;
 
 /// Tile edge in device pixels.
@@ -24,6 +25,9 @@ pub const TILE: u32 = 512;
 /// Budget of the display-list cache.
 const DL_BUDGET: usize = 96 << 20;
 const DL_MAX: usize = 48;
+/// Budget of the positioned page-text cache (used for selection & copy).
+const TEXT_BUDGET: usize = 16 << 20;
+const TEXT_MAX: usize = 64;
 /// Helper threads a single job may use to decode the images it needs in parallel.
 const DECODE_THREADS: usize = 8;
 
@@ -35,6 +39,8 @@ pub enum JobKey {
     Preview { page: u32 },
     /// One tile of a page at `scale` (device pixels per point, in 1/1000).
     Tile { page: u32, scale: u32, tx: u32, ty: u32 },
+    /// Lightweight positioned text extraction for selection/copy on `page`.
+    Text { page: u32 },
 }
 
 /// Identity of a job across documents: the document generation and the job inside it.
@@ -53,7 +59,20 @@ struct DlCache {
     bytes: usize,
 }
 
-/// An open document with its per-page display-list cache.
+struct TextEntry {
+    slot: Arc<OnceLock<Arc<PageText>>>,
+    used: u64,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct TextCache {
+    map: HashMap<usize, TextEntry>,
+    tick: u64,
+    bytes: usize,
+}
+
+/// An open document with its per-page display-list and text-layout caches.
 pub struct DocState {
     pub pdf: Pdf,
     pub path: String,
@@ -63,6 +82,7 @@ pub struct DocState {
     pub sizes: Vec<(f32, f32)>,
     pub open_ms: f64,
     dls: Mutex<DlCache>,
+    texts: Mutex<TextCache>,
 }
 
 impl DocState {
@@ -82,7 +102,16 @@ impl DocState {
         }
         let sizes = (0..pdf.page_count()).map(|i| pdf.page_size(i)).collect();
         let name = std::path::Path::new(path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
-        Ok(DocState { pdf, path: path.to_string(), name, generation, sizes, open_ms: t.elapsed().as_secs_f64() * 1000.0, dls: Mutex::new(DlCache::default()) })
+        Ok(DocState {
+            pdf,
+            path: path.to_string(),
+            name,
+            generation,
+            sizes,
+            open_ms: t.elapsed().as_secs_f64() * 1000.0,
+            dls: Mutex::new(DlCache::default()),
+            texts: Mutex::new(TextCache::default()),
+        })
     }
 
     pub fn page_count(&self) -> usize {
@@ -140,16 +169,96 @@ impl DocState {
         (dl, spent)
     }
 
-    /// Bytes held by the caches of this document (display lists and decoded images).
-    pub fn cache_bytes(&self) -> usize {
-        self.dls.lock().unwrap().bytes + self.pdf.image_cache.bytes()
+    /// Returns the positioned text layout of `page`, extracting it at most once even under
+    /// concurrent requests. Any panic in the content interpreter is caught and cached as an
+    /// empty `PageText` so malformed PDFs never crash the UI or retry endlessly.
+    pub fn page_text(&self, page: usize) -> Arc<PageText> {
+        let slot = {
+            let mut g = self.texts.lock().unwrap();
+            g.tick += 1;
+            let tick = g.tick;
+            let e = g.map.entry(page).or_insert_with(|| TextEntry {
+                slot: Arc::new(OnceLock::new()),
+                used: tick,
+                bytes: 0,
+            });
+            e.used = tick;
+            e.slot.clone()
+        };
+        if let Some(t) = slot.get() {
+            return t.clone();
+        }
+        let mut computed = false;
+        let pt = slot
+            .get_or_init(|| {
+                computed = true;
+                let extracted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.pdf.page_text(page)
+                }))
+                .unwrap_or_default();
+                Arc::new(extracted)
+            })
+            .clone();
+        if computed {
+            let mut g = self.texts.lock().unwrap();
+            let bytes = pt.bytes().max(1);
+            let mut added = false;
+            if let Some(e) = g.map.get_mut(&page) {
+                if e.bytes == 0 {
+                    e.bytes = bytes;
+                    added = true;
+                }
+            }
+            if added {
+                g.bytes += bytes;
+            }
+            while g.bytes > TEXT_BUDGET || g.map.len() > TEXT_MAX {
+                let victim = g
+                    .map
+                    .iter()
+                    .filter(|(k, e)| **k != page && e.bytes > 0)
+                    .min_by_key(|(_, e)| e.used)
+                    .map(|(k, _)| *k);
+                match victim {
+                    Some(k) => {
+                        if let Some(e) = g.map.remove(&k) {
+                            g.bytes -= e.bytes;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+        pt
     }
 
-    /// Drops the cached display lists and decoded images. They are rebuilt on demand, so this
-    /// only costs time: used on documents that are open in a tab nobody is looking at.
+    /// Non-blocking cache lookup for `page`'s text layout (returns `None` if not extracted yet).
+    pub fn cached_page_text(&self, page: usize) -> Option<Arc<PageText>> {
+        let mut g = self.texts.lock().unwrap();
+        g.tick += 1;
+        let tick = g.tick;
+        let e = g.map.get_mut(&page)?;
+        e.used = tick;
+        e.slot.get().cloned()
+    }
+
+    /// Bytes held by the caches of this document (display lists, page text, and decoded images).
+    pub fn cache_bytes(&self) -> usize {
+        self.dls.lock().unwrap().bytes
+            + self.texts.lock().unwrap().bytes
+            + self.pdf.image_cache.bytes()
+    }
+
+    /// Drops the cached display lists, page text, and decoded images. They are rebuilt on demand,
+    /// so this only costs time: used on documents that are open in a tab nobody is looking at.
     pub fn trim_caches(&self) {
         {
             let mut g = self.dls.lock().unwrap();
+            g.map.retain(|_, e| e.bytes == 0);
+            g.bytes = 0;
+        }
+        {
+            let mut g = self.texts.lock().unwrap();
             g.map.retain(|_, e| e.bytes == 0);
             g.bytes = 0;
         }
@@ -175,6 +284,8 @@ pub enum Msg {
     Opened { generation: u64, result: Result<Arc<DocState>, OpenError> },
     Tile { generation: u64, key: JobKey, w: u32, h: u32, data: Vec<u8>, ms: f64, dl_ms: Option<f64> },
     Preview { generation: u64, page: u32, w: u32, h: u32, data: Vec<u8> },
+    #[allow(dead_code)]
+    Text { generation: u64, page: u32 },
 }
 
 struct Job {
@@ -234,6 +345,13 @@ fn execute(doc: &DocState, key: JobKey, cancel: Option<&AtomicBool>) -> Option<M
             render::predecode(&doc.pdf, &dl, s, area, DECODE_THREADS, cancel);
             let data = render::render(&doc.pdf, &dl, s, area, cancel)?;
             Some(Msg::Tile { generation: doc.generation, key, w: area.width() as u32, h: area.height() as u32, data, ms: t0.elapsed().as_secs_f64() * 1000.0, dl_ms })
+        }
+        JobKey::Text { page } => {
+            if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                return None;
+            }
+            let _ = doc.page_text(page as usize);
+            Some(Msg::Text { generation: doc.generation, page })
         }
     }
 }

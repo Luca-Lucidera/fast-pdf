@@ -50,6 +50,8 @@ pub struct Font {
     enc_cmap: Option<CMap>,
     to_unicode: Option<CMap>,
     glyphs: Mutex<HashMap<u32, Option<Arc<GlyphOutline>>>>,
+    ascent: f32,
+    descent: f32,
     pub kind: &'static str,
 }
 
@@ -127,6 +129,8 @@ impl Font {
             enc_cmap: None,
             to_unicode: None,
             glyphs: Mutex::new(HashMap::new()),
+            ascent: 0.88,
+            descent: -0.22,
             kind: "none",
         };
         if let Obj::Stream(s) = doc.get(dict, "ToUnicode") {
@@ -186,8 +190,28 @@ impl Font {
         false
     }
 
+    fn load_metrics(&mut self, doc: &Document, desc: Option<&Dict>) {
+        let Some(desc) = desc else { return };
+        if let Some(a) = doc.get_num(desc, "Ascent") {
+            let a = (a as f32) / 1000.0;
+            if a.is_finite() && a > 0.3 && a < 1.5 {
+                self.ascent = a.clamp(0.65, 1.15);
+            }
+        }
+        if let Some(d) = doc.get_num(desc, "Descent") {
+            let mut d = (d as f32) / 1000.0;
+            if d > 0.0 && d < 0.6 {
+                d = -d;
+            }
+            if d.is_finite() && d < -0.02 && d > -0.8 {
+                self.descent = d.clamp(-0.45, -0.10);
+            }
+        }
+    }
+
     fn load_simple(&mut self, doc: &Document, dict: &Dict, subtype: &str, name: &str) {
         let desc = doc.get_dict(dict, "FontDescriptor");
+        self.load_metrics(doc, desc.as_deref());
         let flags = desc.as_ref().and_then(|d| doc.get_int(d, "Flags")).unwrap_or(0);
         self.embedded = self.load_program(doc, desc.as_deref());
         let mut substituted_symbolic = false;
@@ -362,6 +386,7 @@ impl Font {
         let Some(cid_font) = desc_fonts.as_array().and_then(|a| a.first()).map(|o| doc.resolve(o)) else { return };
         let Some(cf) = cid_font.as_dict() else { return };
         let desc = doc.get_dict(cf, "FontDescriptor");
+        self.load_metrics(doc, desc.as_deref());
         let flags = desc.as_ref().and_then(|d| doc.get_int(d, "Flags")).unwrap_or(0);
         self.embedded = self.load_program(doc, desc.as_deref());
         if !self.embedded {
@@ -506,5 +531,15 @@ impl Font {
 
     pub fn has_outlines(&self) -> bool {
         !matches!(self.outlines, Outlines::None)
+    }
+
+    /// Typographic ascent in em units (positive).
+    pub fn ascent(&self) -> f32 {
+        self.ascent
+    }
+
+    /// Typographic descent in em units (negative).
+    pub fn descent(&self) -> f32 {
+        self.descent
     }
 }

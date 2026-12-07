@@ -510,6 +510,9 @@ pub fn toggle(s: &mut Viewer) {
         return;
     }
     s.sign.active = !s.sign.active;
+    if s.sign.active {
+        s.text_sel.clear();
+    }
     if !s.sign.active {
         s.sign.armed = None;
         s.sign.hover_target = None;

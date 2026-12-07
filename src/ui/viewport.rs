@@ -10,6 +10,7 @@ use gpui::{
 use super::icons;
 use super::overlays::Popover;
 use super::sign;
+use super::text_select;
 use super::theme::{FONT_UI, Theme, icon, tooltip};
 use super::{DragMode, Viewer};
 use crate::engine::TILE;
@@ -185,15 +186,17 @@ fn pane_viewport(viewer: &Viewer, theme: &Theme, pane_idx: usize, tab: &DocTab, 
     let dpr = tab.layout.dpr.max(0.25);
     let can_pan = tab.layout.w as f32 / dpr > slot.vw + 1.0 || tab.layout.h as f32 / dpr > slot.vh + 1.0;
 
-    let vp_cursor = sign::viewport_cursor(viewer, tab).unwrap_or_else(|| {
-        if matches!(viewer.drag_mode, DragMode::Pan { pane, .. } if pane == pane_idx) {
-            CursorStyle::ClosedHand
-        } else if can_pan && tab.doc.is_some() {
-            CursorStyle::OpenHand
-        } else {
-            CursorStyle::Arrow
-        }
-    });
+    let vp_cursor = sign::viewport_cursor(viewer, tab)
+        .or_else(|| text_select::viewport_cursor(viewer, pane_idx, tab))
+        .unwrap_or_else(|| {
+            if matches!(viewer.drag_mode, DragMode::Pan { pane, .. } if pane == pane_idx) {
+                CursorStyle::ClosedHand
+            } else if can_pan && tab.doc.is_some() {
+                CursorStyle::OpenHand
+            } else {
+                CursorStyle::Arrow
+            }
+        });
 
     let bounds_cell = viewer.pane_bounds[pane_idx].clone();
     let measure = canvas(
@@ -247,17 +250,49 @@ fn pane_viewport(viewer: &Viewer, theme: &Theme, pane_idx: usize, tab: &DocTab, 
             let bounds = this.pane_bounds[pane_idx].get();
             let lx = f32::from(ev.position.x) - f32::from(bounds.origin.x);
             let ly = f32::from(ev.position.y) - f32::from(bounds.origin.y);
-            if sign::on_viewport_hover(this, pane_idx, lx, ly) {
+            let mut changed = sign::on_viewport_hover(this, pane_idx, lx, ly);
+            changed |= text_select::on_viewport_hover(this, pane_idx, lx, ly);
+            if changed {
                 cx.notify();
             }
         }))
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.overlays.popover = None;
+                if matches!(this.drag_mode, DragMode::SelectText { .. }) {
+                    text_select::on_drag_up(this);
+                }
+                this.focus_pane(pane_idx, window, cx);
+                let Some(tab) = this.tabs.get(this.split.panes[pane_idx].tab_id) else { return };
+                if tab.doc.is_none() {
+                    return;
+                }
+                this.drag_mode = DragMode::Pan {
+                    pane: pane_idx,
+                    start_mouse: (f32::from(ev.position.x), f32::from(ev.position.y)),
+                    start_scroll: (tab.sx, tab.sy),
+                };
+                cx.notify();
+            }),
+        )
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 this.focus_pane(pane_idx, window, cx);
+                let bounds = this.pane_bounds[pane_idx].get();
+                let lx = f32::from(ev.position.x) - f32::from(bounds.origin.x);
+                let ly = f32::from(ev.position.y) - f32::from(bounds.origin.y);
+                let hit_page = this
+                    .tabs
+                    .get(this.split.panes[pane_idx].tab_id)
+                    .and_then(|t| text_select::page_point(t, lx, ly, true))
+                    .map(|(p, _, _)| p);
                 this.overlays.popover = Some(Popover::ContextMenu {
                     pane: pane_idx,
+                    page: hit_page,
                     x: f32::from(ev.position.x),
                     y: f32::from(ev.position.y),
                 });
@@ -277,6 +312,17 @@ fn pane_viewport(viewer: &Viewer, theme: &Theme, pane_idx: usize, tab: &DocTab, 
                 let my = f32::from(ev.position.y);
 
                 if sign::on_viewport_mouse_down(this, pane_idx, lx, ly, mx, my, cx) {
+                    return;
+                }
+                if text_select::on_viewport_mouse_down(
+                    this,
+                    pane_idx,
+                    lx,
+                    ly,
+                    ev.click_count,
+                    ev.modifiers.shift,
+                    cx,
+                ) {
                     return;
                 }
 
@@ -481,6 +527,9 @@ fn pane_viewport(viewer: &Viewer, theme: &Theme, pane_idx: usize, tab: &DocTab, 
 
     // 4. Placed signatures on visible pages
     sign::append_page_overlays(viewer, theme, tab, sx, sy, &mut layer, cx);
+
+    // 4b. Text selection highlights + floating quick-copy pill
+    text_select::append_page_overlays(viewer, theme, pane_idx, tab, sx, sy, &mut layer, cx);
 
     // 5. Sleek vertical scrollbar for effortless long-document scrubbing
     let content_h = tab.layout.h as f32 / dpr;

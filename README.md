@@ -53,7 +53,7 @@ In the viewer, an encrypted document opens a password prompt automatically, and 
 
 ### Keyboard Shortcuts
 
-- `Ctrl+O` Open PDF · `Ctrl+G` Jump to page · `Ctrl+B` Toggle thumbnails · `F12` / `Ctrl+Shift+D` Toggle Developer Diagnostics overlay
+- `Ctrl+O` Open PDF · `Ctrl+F` Search · `Ctrl+C` Copy selected text · `Ctrl+A` Select all text on current page · `V` / `H` Select / Hand tool · `Ctrl+G` Jump to page · `Ctrl+B` Toggle thumbnails · `F12` / `Ctrl+Shift+D` Toggle Developer Diagnostics overlay
 - `Alt+Home` Back to the Home screen · on Home: `Ctrl+F` search recents, `Esc` back to the open document
 - `Ctrl+Wheel` Pointer-anchored zoom · `+`/`-` Zoom · `Ctrl+0` 100% · `W` Fit Width · `P` Fit Page
 - Arrows / `PageUp` / `PageDown` / `Space` / `Home` / `End` Navigate

@@ -19,6 +19,7 @@ use super::icons;
 use super::password;
 use super::sign;
 use super::text_input::TextInput;
+use super::text_select;
 use super::theme::{FONT_UI, TITLEBAR_H, TOOLBAR_H, Theme, icon, tooltip};
 use super::Viewer;
 use crate::app_state::RecentDoc;
@@ -87,7 +88,7 @@ pub enum ConfirmKind {
 pub enum Popover {
     ZoomMenu,
     PanePicker { pane: usize, x: f32, y: f32 },
-    ContextMenu { pane: usize, x: f32, y: f32 },
+    ContextMenu { pane: usize, page: Option<usize>, x: f32, y: f32 },
 }
 
 // ============================================================================
@@ -151,7 +152,7 @@ impl DocSearch {
             let mut out = Vec::with_capacity(n);
             for i in 0..n {
                 let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    doc.pdf.display_list(i, true).text.to_lowercase()
+                    doc.pdf.page_text(i).plain_text().to_lowercase()
                 }))
                 .unwrap_or_default();
                 out.push(text);
@@ -789,6 +790,9 @@ pub fn render_shortcuts(viewer: &Viewer, theme: &Theme, cx: &mut Context<Viewer>
                                 ("Prima / ultima pagina", "Home / Fine"),
                                 ("Vai alla pagina", "Ctrl+G"),
                                 ("Cerca nel documento", "Ctrl+F"),
+                                ("Copia testo selezionato", "Ctrl+C"),
+                                ("Seleziona testo della pagina", "Ctrl+A"),
+                                ("Strumento seleziona / mano", "V / H"),
                                 ("Barra laterale miniature", "Ctrl+B"),
                             ],
                         ))
@@ -1206,14 +1210,21 @@ pub fn render_popover(viewer: &Viewer, theme: &Theme, window: &Window, cx: &mut 
             let px_y = y.clamp(TITLEBAR_H + TOOLBAR_H, (win_h - 260.0).max(TITLEBAR_H + TOOLBAR_H));
             div().absolute().left(px(px_x)).top(px(px_y)).child(list).into_any_element()
         }
-        Popover::ContextMenu { pane, x, y } => {
-            let tab = viewer.tabs.get(viewer.split.panes[pane.min(1)].tab_id).unwrap_or_else(|| viewer.tab());
+        Popover::ContextMenu { pane, page, x, y } => {
+            let tab_id = viewer.split.panes[pane.min(1)].tab_id;
+            let tab = viewer.tabs.get(tab_id).unwrap_or_else(|| viewer.tab());
+            let target_tab_id = tab.id;
+            let target_page = page.unwrap_or(tab.current);
             let has_doc = tab.doc.is_some();
+            let has_sel = viewer.text_sel.has_selection_for(tab);
+            let can_copy = tab.doc.as_ref().is_none_or(|d| text_select::copy_allowed(d));
             let encrypted = sign::doc_encrypted(tab);
             let doc_path = tab.doc.as_ref().map(|d| d.path.clone());
+            let mut item_count = 0usize;
+            let mut div_count = 0usize;
 
             let mut list = div()
-                .w(px(244.0))
+                .w(px(252.0))
                 .p(px(5.0))
                 .rounded(px(10.0))
                 .bg(theme.surface)
@@ -1223,7 +1234,69 @@ pub fn render_popover(viewer: &Viewer, theme: &Theme, window: &Window, cx: &mut 
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+            if has_sel {
+                item_count += 3;
+                div_count += 1;
+                list = list
+                    .child(menu_item(
+                        theme,
+                        "ctx-copy-sel",
+                        if can_copy { "Copia testo" } else { "Copia testo (protetto)" },
+                        Some("Ctrl+C"),
+                        Some(if can_copy { icons::COPY } else { icons::LOCK }),
+                        can_copy,
+                        !can_copy,
+                        |this, _, cx| {
+                            text_select::copy_selection(this, cx);
+                        },
+                        cx,
+                    ))
+                    .child(menu_item(
+                        theme,
+                        "ctx-search-sel",
+                        "Cerca testo selezionato",
+                        None,
+                        Some(icons::SEARCH),
+                        false,
+                        !can_copy,
+                        |this, w, cx| {
+                            text_select::search_selection(this, w, cx);
+                        },
+                        cx,
+                    ))
+                    .child(menu_item(
+                        theme,
+                        "ctx-clear-sel",
+                        "Deseleziona",
+                        Some("Esc"),
+                        Some(icons::X),
+                        false,
+                        false,
+                        |this, _, cx| {
+                            this.text_sel.clear();
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(div().my(px(4.0)).h(px(1.0)).w_full().bg(theme.hairline));
+            }
+
+            item_count += 10 + usize::from(doc_path.is_some());
+            div_count += 3;
+            list = list
+                .child(menu_item(
+                    theme,
+                    "ctx-select-page",
+                    "Seleziona testo della pagina",
+                    Some("Ctrl+A"),
+                    Some(icons::TEXT_CURSOR),
+                    false,
+                    !has_doc || viewer.sign.active,
+                    move |this, _, cx| text_select::select_page_all_at(this, target_tab_id, target_page, cx),
+                    cx,
+                ))
                 .child(menu_item(
                     theme,
                     "ctx-search",
@@ -1346,8 +1419,10 @@ pub fn render_popover(viewer: &Viewer, theme: &Theme, window: &Window, cx: &mut 
                 ));
             }
 
-            let px_x = x.clamp(8.0, (win_w - 254.0).max(8.0));
-            let px_y = y.clamp(TITLEBAR_H, (win_h - 360.0).max(TITLEBAR_H));
+            // 30px per item + 2px gap + 9px per divider + 16px outer padding/margin
+            let menu_h = item_count as f32 * 32.0 + div_count as f32 * 11.0 + 20.0;
+            let px_x = x.clamp(8.0, (win_w - 262.0).max(8.0));
+            let px_y = y.clamp(TITLEBAR_H, (win_h - menu_h).max(TITLEBAR_H));
             div().absolute().left(px(px_x)).top(px(px_y)).child(list).into_any_element()
         }
     };

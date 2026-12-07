@@ -18,6 +18,7 @@ pub mod object;
 pub mod raster;
 pub mod render;
 pub mod sign_write;
+pub mod text;
 pub mod writer;
 
 use std::collections::{HashMap, HashSet};
@@ -110,6 +111,11 @@ impl Pdf {
     /// Interprets a page into a display list (not cached here; see the engine).
     pub fn display_list(&self, index: usize, collect_text: bool) -> DisplayList {
         content::interpret(self, index, collect_text)
+    }
+
+    /// Extracts positioned, selectable text for `index` without rasterizing paths or decoding images.
+    pub fn page_text(&self, index: usize) -> text::PageText {
+        content::extract_text(self, index)
     }
 
     /// Loads (once) the font described by `obj` (a reference or a direct dictionary).

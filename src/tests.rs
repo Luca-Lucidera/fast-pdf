@@ -194,6 +194,7 @@ fn engine_renders_tiles_and_previews_on_worker_threads() {
                     assert_eq!(data.len(), (w * h * 4) as usize);
                     previews += 1;
                 }
+                Msg::Text { .. } => {}
                 Msg::Opened { .. } => panic!("unexpected"),
             }
         }
@@ -349,6 +350,9 @@ fn engine_schedules_two_documents_without_cancelling_either() {
                 Msg::Preview { generation, page, .. } => {
                     done.insert((generation, JobKey::Preview { page }));
                 }
+                Msg::Text { generation, page } => {
+                    done.insert((generation, JobKey::Text { page }));
+                }
                 Msg::Opened { .. } => panic!("unexpected"),
             }
         }
@@ -478,5 +482,208 @@ fn engine_reports_password_errors_and_opens_with_the_password() {
     let Some(Msg::Preview { w, h, data, .. }) = Engine::run_inline(&doc, JobKey::Preview { page: 0 }) else { panic!("no preview") };
     assert_eq!(data.len(), (w * h * 4) as usize);
     assert!(data.chunks_exact(4).any(|p| p[0] > 200 && p[1] < 90), "the red rectangle of the sample page is visible");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Builds a two-page PDF with real text (page 1 upright, page 2 rotated 90 degrees).
+fn text_sample_pdf() -> Vec<u8> {
+    let p1 = b"BT /F1 14 Tf 60 760 Td (Ciao mondo PDF) Tj 0 -22 Td [(Seconda) -260 (riga) -260 (di) -260 (testo)] TJ ET";
+    let p2 = b"BT /F1 12 Tf 72 700 Td (Pagina ruotata) Tj ET";
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Rotate 90 /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec(),
+        format!("<< /Length {} >>\nstream\n{}\nendstream", p1.len(), std::str::from_utf8(p1).unwrap()).into_bytes(),
+        format!("<< /Length {} >>\nstream\n{}\nendstream", p2.len(), std::str::from_utf8(p2).unwrap()).into_bytes(),
+    ];
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = vec![0usize];
+    for (i, body) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for off in &offsets[1..] {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
+}
+
+#[test]
+fn page_text_selection_and_hit_testing_work_on_real_pdf() {
+    let pdf = Pdf::from_bytes(text_sample_pdf()).expect("text sample PDF opens");
+    let pt = pdf.page_text(0);
+    assert_eq!(pt.lines.len(), 2);
+    assert_eq!(pt.plain_text(), "Ciao mondo PDF\nSeconda riga di testo");
+
+    // Coordinates are y-down in page space (MediaBox height 842, y=760 -> baseline ~82pt from top)
+    let l0 = &pt.lines[0];
+    let l1 = &pt.lines[1];
+    assert!(l0.baseline > 70.0 && l0.baseline < 95.0, "baseline={}", l0.baseline);
+    assert!(l1.baseline > l0.baseline + 15.0);
+
+    // Hit-test middle of "mondo" on line 0 and double-click expand
+    let mondo_idx = pt.chars.iter().position(|c| c.ch == 'm').expect("has 'm'");
+    let mr = pt.chars[mondo_idx].rect;
+    let cx = (mr.x0 + mr.x1) * 0.5;
+    let cy = (mr.y0 + mr.y1) * 0.5;
+    assert!(pt.is_over_text(cx, cy));
+    let hit = pt.hit_test(cx, cy).expect("hit");
+    let (ws, we) = pt.word_range(hit);
+    assert_eq!(pt.extract_text(ws, we), "mondo");
+
+    // Selection spanning from "mondo" to "riga" crosses two lines cleanly
+    let riga_end = pt.chars.iter().position(|c| c.ch == 'g').unwrap() + 2;
+    let rects = pt.selection_rects(ws, riga_end);
+    assert_eq!(rects.len(), 2);
+    assert_eq!(pt.extract_text(ws, riga_end), "mondo PDF\nSeconda riga");
+
+    // Rotated page (/Rotate 90) still extracts readable text inside page bounds
+    let pt2 = pdf.page_text(1);
+    assert_eq!(pt2.plain_text(), "Pagina ruotata");
+    let (pw, ph) = pdf.page_size(1);
+    assert!(pw > ph, "rotated A4 is landscape");
+    for ch in &pt2.chars {
+        assert!(ch.rect.x0 >= 0.0 && ch.rect.x1 <= pw + 2.0, "rect x out of bounds: {:?}", ch.rect);
+        assert!(ch.rect.y0 >= 0.0 && ch.rect.y1 <= ph + 2.0, "rect y out of bounds: {:?}", ch.rect);
+    }
+}
+
+#[test]
+fn engine_text_job_warms_page_text_cache() {
+    let dir = std::env::temp_dir().join(format!("fast-pdf-text-job-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("sample-text.pdf");
+    std::fs::write(&path, text_sample_pdf()).unwrap();
+
+    let doc = DocState::open(&path.to_string_lossy(), 77).unwrap();
+    assert!(doc.cached_page_text(0).is_none());
+    let msg = Engine::run_inline(&doc, JobKey::Text { page: 0 });
+    assert!(matches!(msg, Some(Msg::Text { generation: 77, page: 0 })));
+    let cached = doc.cached_page_text(0).expect("text cache populated");
+    assert!(cached.plain_text().contains("Ciao mondo PDF"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn page_text_handles_tc_tz_faux_bold_cropbox_userunit_form_and_rotations() {
+    // Helper to build a minimal multi-page PDF with custom page dicts, optional Form XObject, and content streams.
+    let p1_tc_tz_fb = b"BT /F1 12 Tf 3.5 Tc 40 760 Td (TITOLO) Tj 0 Tc 50 Tz 0 -20 Td (Hello) Tj 100 Tz 0 -20 Td (Faux) Tj ET BT /F1 12 Tf 40.25 720 Td (Faux) Tj ET";
+    // Page 2: CropBox [50 100 350 500], UserUnit 2 -> visible size 600x800pt; Form XObject clipped to [0 0 100 50]
+    let p2_crop_form = b"BT /F1 12 Tf 60 460 Td (DentroCrop) Tj ET q 1 0 0 1 60 400 cm /Fm1 Do Q";
+    let form_stream = b"BT /F1 12 Tf 5 20 Td (Visibile) Tj 200 20 Td (Tagliato) Tj ET";
+    // Page 3: /Rotate 180; Page 4: /Rotate 270
+    let p3_rot180 = b"BT /F1 12 Tf 72 700 Td (Testo 180 gradi) Tj ET";
+    let p4_rot270 = b"BT /F1 12 Tf 72 700 Td (Testo 270 gradi) Tj ET";
+
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 7 0 R >> >> /Contents 8 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /CropBox [50 100 350 500] /UserUnit 2 /Resources << /Font << /F1 7 0 R >> /XObject << /Fm1 9 0 R >> >> /Contents 10 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Rotate 180 /Resources << /Font << /F1 7 0 R >> >> /Contents 11 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Rotate 270 /Resources << /Font << /F1 7 0 R >> >> /Contents 12 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec(),
+        format!("<< /Length {} >>\nstream\n{}\nendstream", p1_tc_tz_fb.len(), std::str::from_utf8(p1_tc_tz_fb).unwrap()).into_bytes(),
+        format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 100 50] /Resources << /Font << /F1 7 0 R >> >> /Length {} >>\nstream\n{}\nendstream",
+            form_stream.len(),
+            std::str::from_utf8(form_stream).unwrap()
+        )
+        .into_bytes(),
+        format!("<< /Length {} >>\nstream\n{}\nendstream", p2_crop_form.len(), std::str::from_utf8(p2_crop_form).unwrap()).into_bytes(),
+        format!("<< /Length {} >>\nstream\n{}\nendstream", p3_rot180.len(), std::str::from_utf8(p3_rot180).unwrap()).into_bytes(),
+        format!("<< /Length {} >>\nstream\n{}\nendstream", p4_rot270.len(), std::str::from_utf8(p4_rot270).unwrap()).into_bytes(),
+    ];
+
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = vec![0usize];
+    for (i, body) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for off in &offsets[1..] {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+
+    let pdf = Pdf::from_bytes(out).expect("complex text PDF opens");
+
+    // Page 0: Tc doesn't break TITOLO, condensed Tz keeps both l's in Hello, full-run faux-bold dedups Faux
+    let pt0 = pdf.page_text(0);
+    assert_eq!(pt0.plain_text(), "TITOLO\nHello\nFaux");
+
+    // Page 1: CropBox + UserUnit + Form XObject clipping
+    let pt1 = pdf.page_text(1);
+    let txt1 = pt1.plain_text();
+    assert!(txt1.contains("DentroCrop"), "got: {txt1}");
+    assert!(txt1.contains("Visibile"), "got: {txt1}");
+    assert!(!txt1.contains("Tagliato"), "clipped text must not be selectable: {txt1}");
+    let (pw1, ph1) = pdf.page_size(1);
+    assert!((pw1 - 600.0).abs() < 1.0 && (ph1 - 800.0).abs() < 1.0);
+    for ch in &pt1.chars {
+        assert!(ch.rect.x0 >= 0.0 && ch.rect.x1 <= pw1 + 2.0);
+        assert!(ch.rect.y0 >= 0.0 && ch.rect.y1 <= ph1 + 2.0);
+    }
+
+    // Pages 2 & 3: /Rotate 180 and /Rotate 270 extract cleanly and support char_at + word_range
+    for (p, expected, word) in [(2usize, "Testo 180 gradi", "180"), (3usize, "Testo 270 gradi", "270")] {
+        let pt = pdf.page_text(p);
+        assert_eq!(pt.plain_text(), expected);
+        assert_eq!(pt.lines.len(), 1);
+        let idx_start = pt.chars.iter().position(|c| c.ch == word.chars().next().unwrap()).unwrap();
+        let m = pt.chars[idx_start].mid;
+        let hit = pt.char_at(m[0], m[1]).unwrap();
+        let (ws, we) = pt.word_range(hit);
+        assert_eq!(pt.extract_text(ws, we), word);
+    }
+}
+
+#[test]
+fn text_cache_is_counted_trimmed_and_copy_permissions_enforced() {
+    use crate::pdf::writer::{fixtures, write_encrypted, EncryptOptions, EncryptionAlgo, PdfPermissions};
+
+    let dir = std::env::temp_dir().join(format!("fast-pdf-text-cache-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Text cache participates in cache_bytes and trim_caches
+    let plain_path = dir.join("cache.pdf");
+    std::fs::write(&plain_path, text_sample_pdf()).unwrap();
+    let doc = DocState::open(&plain_path.to_string_lossy(), 88).unwrap();
+    assert_eq!(doc.cache_bytes(), 0);
+    let pt = doc.page_text(0);
+    assert!(!pt.is_empty());
+    assert!(doc.cache_bytes() > 0);
+    assert!(doc.cached_page_text(0).is_some());
+    doc.trim_caches();
+    assert_eq!(doc.cache_bytes(), 0);
+    assert!(doc.cached_page_text(0).is_none());
+
+    // 2. Encryption allow_copy=false blocks user copy but allows owner copy
+    let plain = Pdf::from_bytes(text_sample_pdf()).unwrap();
+    let opts = EncryptOptions {
+        user_password: "u".into(),
+        owner_password: "o".into(),
+        permissions: PdfPermissions { allow_print: true, allow_copy: false, allow_modify: false, allow_annotations: false },
+        algorithm: EncryptionAlgo::Aes256,
+    };
+    let enc_path = dir.join("nocopy.pdf");
+    std::fs::write(&enc_path, write_encrypted(&plain.doc, &opts, &mut fixtures::test_rng(3)).unwrap()).unwrap();
+
+    let user_doc = DocState::open_with_password(&enc_path.to_string_lossy(), Some("u"), 89).unwrap();
+    let owner_doc = DocState::open_with_password(&enc_path.to_string_lossy(), Some("o"), 90).unwrap();
+    assert!(!crate::ui::text_select::copy_allowed(&user_doc));
+    assert!(crate::ui::text_select::copy_allowed(&owner_doc));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

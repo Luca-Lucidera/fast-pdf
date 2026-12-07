@@ -36,6 +36,7 @@ mod password;
 mod sidebar;
 mod sign;
 mod text_input;
+pub(crate) mod text_select;
 mod theme;
 mod viewport;
 
@@ -81,6 +82,10 @@ pub enum DragMode {
         start_w: f32,
     },
     SignPadDraw,
+    SelectText {
+        pane: usize,
+        tab_id: u64,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -161,6 +166,7 @@ pub struct Viewer {
     pub diag: diagnostics::DiagnosticsState,
     pub pw: password::PasswordUi,
     pub sign: sign::SignState,
+    pub text_sel: text_select::TextSelectState,
     pub home: home::Home,
     pub overlays: OverlayState,
 }
@@ -347,6 +353,7 @@ impl Viewer {
             diag: diagnostics::DiagnosticsState::default(),
             pw: password::PasswordUi::new(pw_unlock_input, pw_user_input, pw_confirm_input, pw_owner_input),
             sign: sign::SignState::new(ephemeral, sign_name_input),
+            text_sel: text_select::TextSelectState::default(),
             home: home_state,
             overlays: OverlayState::new(doc_search_input),
         };
@@ -404,7 +411,7 @@ impl Viewer {
 
         // Initialize requested scene or command-line files or Home/Onboarding
         if let Some(scene) = cfg.scene.clone() {
-            v.apply_scene(&scene, window, cx);
+            v.apply_scene(&scene, &cfg.pdfs, window, cx);
         } else if !cfg.pdfs.is_empty() {
             v.open_paths(&cfg.pdfs, window, cx);
         } else {
@@ -788,6 +795,7 @@ impl Viewer {
         if let Some(id) = closed_id {
             self.pw.tab_closed(id, cx);
             self.sign.clear_tab(id);
+            self.text_sel.clear_tab(id);
         }
         if let Some(g) = garbage {
             self.discard(g);
@@ -1119,6 +1127,7 @@ impl Viewer {
                 let accepted = self.tabs.deliver_preview(generation, page as usize, w, h, data);
                 accepted.into_iter().any(|id| self.split.pane_of(id).is_some())
             }
+            Msg::Text { generation, page } => text_select::on_text_ready(self, generation, page as usize, cx),
         }
     }
 
@@ -1184,6 +1193,7 @@ impl Viewer {
         }
 
         changed |= sign::poll(self, window, cx);
+        changed |= text_select::poll(self, cx);
         changed |= home::poll(self);
         let sq = self.overlays.search.input.read(cx).text().to_string();
         let active_gen = self.tab().generation;
@@ -1317,6 +1327,9 @@ impl Viewer {
                 sign::on_pad_move(self, mx, my);
                 cx.notify();
             }
+            DragMode::SelectText { pane, tab_id } => {
+                text_select::on_drag_move(self, pane, tab_id, mx, my, window, cx);
+            }
         }
     }
 
@@ -1340,6 +1353,10 @@ impl Viewer {
             }
             DragMode::SignPadDraw => {
                 sign::on_pad_up(self);
+                cx.notify();
+            }
+            DragMode::SelectText { .. } => {
+                text_select::on_drag_up(self);
                 cx.notify();
             }
             _ => cx.notify(),
@@ -1502,6 +1519,17 @@ impl Viewer {
         // Document Ctrl shortcuts
         if ctrl {
             match ks.key.as_str() {
+                "c" => {
+                    if text_select::copy_selection(self, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+                "a" => {
+                    cx.stop_propagation();
+                    text_select::select_page_all(self, cx);
+                    return;
+                }
                 "f" => {
                     overlays::open_doc_search(self, window, cx);
                     return;
@@ -1552,6 +1580,8 @@ impl Viewer {
             match ks.key.as_str() {
                 "+" | "=" => self.zoom_step(1, window, cx),
                 "-" => self.zoom_step(-1, window, cx),
+                "v" => text_select::set_tool(self, text_select::ToolMode::Select, cx),
+                "h" => text_select::set_tool(self, text_select::ToolMode::Hand, cx),
                 "w" => self.set_fit(Fit::Width, window, cx),
                 "p" => self.set_fit(Fit::Page, window, cx),
                 "space" => self.scroll_pane_by(pane_idx, 0.0, if shift { -0.88 } else { 0.88 } * vh, window, cx),
@@ -1564,7 +1594,10 @@ impl Viewer {
                 "home" => self.goto_page(0, window, cx),
                 "end" => self.goto_page(n.saturating_sub(1), window, cx),
                 "escape" => {
-                    if self.diag.open {
+                    let active_tab = self.tabs.active();
+                    if self.text_sel.clear_for(active_tab) {
+                        cx.notify();
+                    } else if self.diag.open {
                         self.diag.open = false;
                         cx.notify();
                     } else {
@@ -1578,7 +1611,7 @@ impl Viewer {
 
     // ---- Snapshot Scenes
 
-    fn apply_scene(&mut self, scene: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_scene(&mut self, scene: &str, pdfs: &[String], window: &mut Window, cx: &mut Context<Self>) {
         // Use synchronous open for deterministic scene initialization
         self.sync = true;
         match scene {
@@ -1587,6 +1620,28 @@ impl Viewer {
             "onboarding" => home::scene_onboarding(self, 0),
             "onboarding-2" => home::scene_onboarding(self, 1),
             "onboarding-3" => home::scene_onboarding(self, 2),
+            "selezione" => {
+                if !pdfs.is_empty() {
+                    self.open_paths(pdfs, window, cx);
+                } else {
+                    self.open_bench(0, window, cx);
+                }
+                text_select::scene_select_demo(self);
+            }
+            "selezione-menu" => {
+                if !pdfs.is_empty() {
+                    self.open_paths(pdfs, window, cx);
+                } else {
+                    self.open_bench(0, window, cx);
+                }
+                text_select::scene_select_demo(self);
+                self.overlays.popover = Some(Popover::ContextMenu {
+                    pane: 0,
+                    page: Some(0),
+                    x: 880.0,
+                    y: 480.0,
+                });
+            }
             "catalogo" => {
                 self.open_bench(1, window, cx);
                 self.goto_page(4, window, cx);
@@ -2103,22 +2158,74 @@ fn render_toolbar(viewer: &Viewer, theme: &Theme, window: &Window, cx: &mut Cont
         );
 
     if has_doc {
-        left = left.child(toolbar_icon_btn(
-            theme,
-            "tb-search",
-            icons::SEARCH,
-            "Cerca testo nel documento",
-            Some("Ctrl+F"),
-            viewer.overlays.search.open,
-            |this, w, cx| {
-                if this.overlays.search.open {
-                    overlays::close_doc_search(this, w, cx);
-                } else {
-                    overlays::open_doc_search(this, w, cx);
-                }
-            },
-            cx,
-        ));
+        let sel_on = viewer.text_sel.tool == text_select::ToolMode::Select;
+        let hand_on = viewer.text_sel.tool == text_select::ToolMode::Hand;
+        let tool_group = div()
+            .h(px(32.0))
+            .px(px(3.0))
+            .rounded(px(8.0))
+            .bg(theme.well)
+            .border_1()
+            .border_color(theme.hairline)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .id("tb-tool-select")
+                    .size(px(26.0))
+                    .rounded(px(5.5))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .bg(if sel_on { theme.surface } else { rgba(0x00000000) })
+                    .hover(move |s| if sel_on { s.bg(theme.surface) } else { s.bg(theme.surface_hover) })
+                    .tooltip(tooltip("Seleziona testo da copiare", Some("V")))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        text_select::set_tool(this, text_select::ToolMode::Select, cx);
+                    }))
+                    .child(icon(icons::TEXT_CURSOR, px(14.0), if sel_on { theme.accent } else { theme.ink_muted })),
+            )
+            .child(
+                div()
+                    .id("tb-tool-hand")
+                    .size(px(26.0))
+                    .rounded(px(5.5))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(CursorStyle::PointingHand)
+                    .bg(if hand_on { theme.surface } else { rgba(0x00000000) })
+                    .hover(move |s| if hand_on { s.bg(theme.surface) } else { s.bg(theme.surface_hover) })
+                    .tooltip(tooltip("Strumento mano (trascina per scorrere)", Some("H")))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        text_select::set_tool(this, text_select::ToolMode::Hand, cx);
+                    }))
+                    .child(icon(icons::HAND, px(14.0), if hand_on { theme.accent } else { theme.ink_muted })),
+            );
+
+        left = left
+            .child(toolbar_icon_btn(
+                theme,
+                "tb-search",
+                icons::SEARCH,
+                "Cerca testo nel documento",
+                Some("Ctrl+F"),
+                viewer.overlays.search.open,
+                |this, w, cx| {
+                    if this.overlays.search.open {
+                        overlays::close_doc_search(this, w, cx);
+                    } else {
+                        overlays::open_doc_search(this, w, cx);
+                    }
+                },
+                cx,
+            ))
+            .child(tool_group);
     }
 
     // Center zone: Page navigation + Zoom dropdown + Fit toggles (zero duplicate 100% button!)
@@ -2547,6 +2654,7 @@ impl Render for Viewer {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 let pdfs = home::pdf_paths(paths.paths());
                 if !pdfs.is_empty() {
