@@ -118,7 +118,8 @@ pub fn run(args: &[String]) -> Option<i32> {
                  --password <pw>  password (utente o proprietario) per --info, --text, --render-png, --encrypt;\n                   \
                  senza la password corretta il comando termina con codice 3\n\n\
                  TASTIERA:\n  \
-                 Ctrl+O apri   Ctrl+G vai alla pagina   Ctrl+B miniature   F12 / Ctrl+Maiusc+D overlay diagnostica\n  \
+                 Ctrl+O apri   Ctrl+G vai alla pagina   Ctrl+F cerca   Ctrl+B miniature   F12 / Ctrl+Maiusc+D overlay diagnostica\n  \
+                 Ctrl+C copia testo selezionato   Ctrl+A seleziona testo della pagina   V strumento seleziona   H strumento mano\n  \
                  Alt+Home torna alla Home   nella Home: Ctrl+F cerca nei recenti, Esc torna al documento\n  \
                  + / - zoom   Ctrl+0 100%   W adatta larghezza   P adatta pagina   Ctrl+rotella zoom sul puntatore\n  \
                  frecce, PagSu/PagGiu, Spazio, Home/Fine scorrimento e navigazione\n  \

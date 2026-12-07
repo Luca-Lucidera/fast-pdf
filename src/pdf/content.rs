@@ -13,6 +13,7 @@ use super::geom::{Matrix, Path, Rect};
 use super::image::ImageSource;
 use super::object::{Dict, Lexer, Obj, Stream, Token};
 use super::raster::StrokeStyle;
+use super::text::{PageText, RawGlyph};
 use super::Pdf;
 
 pub const NO_CLIP: u32 = u32::MAX;
@@ -143,7 +144,9 @@ struct Interp<'a> {
     tlm: Matrix,
     hidden: u32,
     mc_stack: Vec<bool>,
+    render_graphics: bool,
     collect_text: bool,
+    raw_glyphs: Option<Vec<RawGlyph>>,
     text_last: Option<(f32, f32)>,
     dev_gray: Arc<ColorSpace>,
     dev_rgb: Arc<ColorSpace>,
@@ -161,9 +164,28 @@ fn rgba(rgb: [u8; 3], alpha: f32) -> [u8; 4] {
 
 /// Interprets page `index` into a display list.
 pub fn interpret(pdf: &Pdf, index: usize, collect_text: bool) -> DisplayList {
+    run_page(pdf, index, true, collect_text, false).0
+}
+
+/// Extracts positioned, selectable text for page `index` without decoding images or outlines.
+pub fn extract_text(pdf: &Pdf, index: usize) -> PageText {
+    let raw = run_page(pdf, index, false, false, true).1.unwrap_or_default();
+    PageText::from_raw(raw)
+}
+
+fn run_page(
+    pdf: &Pdf,
+    index: usize,
+    render_graphics: bool,
+    collect_text: bool,
+    collect_layout: bool,
+) -> (DisplayList, Option<Vec<RawGlyph>>) {
     let doc = &pdf.doc;
     let Some(page) = doc.pages.get(index) else {
-        return DisplayList { width: 1.0, height: 1.0, items: Vec::new(), clips: Vec::new(), text: String::new(), glyph_count: 0, image_count: 0, path_count: 0 };
+        return (
+            DisplayList { width: 1.0, height: 1.0, items: Vec::new(), clips: Vec::new(), text: String::new(), glyph_count: 0, image_count: 0, path_count: 0 },
+            collect_layout.then(Vec::new),
+        );
     };
     let (w, h) = page.size();
     let (w, h) = (w as f32, h as f32);
@@ -221,7 +243,9 @@ pub fn interpret(pdf: &Pdf, index: usize, collect_text: bool) -> DisplayList {
         tlm: Matrix::IDENTITY,
         hidden: 0,
         mc_stack: Vec::new(),
+        render_graphics,
         collect_text,
+        raw_glyphs: collect_layout.then(Vec::new),
         text_last: None,
         dev_gray,
         dev_rgb: Arc::new(ColorSpace::Rgb(None)),
@@ -231,7 +255,7 @@ pub fn interpret(pdf: &Pdf, index: usize, collect_text: bool) -> DisplayList {
     let content = doc.page_content(page);
     let res = Res { dict: page.resources.clone().unwrap_or_default(), parent: None };
     it.run(&content, &res, 0);
-    it.dl
+    (it.dl, it.raw_glyphs)
 }
 
 impl<'a> Interp<'a> {
@@ -370,13 +394,13 @@ impl<'a> Interp<'a> {
             b"W" => self.pending_clip = Some(false),
             b"W*" => self.pending_clip = Some(true),
             // ---- colour
-            b"g" => self.set_color(true, self.dev_gray.clone(), &[num(ops, 0) as f32]),
-            b"G" => self.set_color(false, self.dev_gray.clone(), &[num(ops, 0) as f32]),
-            b"rg" => self.set_color(true, self.dev_rgb.clone(), &[num(ops, 0) as f32, num(ops, 1) as f32, num(ops, 2) as f32]),
-            b"RG" => self.set_color(false, self.dev_rgb.clone(), &[num(ops, 0) as f32, num(ops, 1) as f32, num(ops, 2) as f32]),
-            b"k" => self.set_color(true, self.dev_cmyk.clone(), &[num(ops, 0) as f32, num(ops, 1) as f32, num(ops, 2) as f32, num(ops, 3) as f32]),
-            b"K" => self.set_color(false, self.dev_cmyk.clone(), &[num(ops, 0) as f32, num(ops, 1) as f32, num(ops, 2) as f32, num(ops, 3) as f32]),
-            b"cs" | b"CS" => {
+            b"g" if self.render_graphics => self.set_color(true, self.dev_gray.clone(), &[num(ops, 0) as f32]),
+            b"G" if self.render_graphics => self.set_color(false, self.dev_gray.clone(), &[num(ops, 0) as f32]),
+            b"rg" if self.render_graphics => self.set_color(true, self.dev_rgb.clone(), &[num(ops, 0) as f32, num(ops, 1) as f32, num(ops, 2) as f32]),
+            b"RG" if self.render_graphics => self.set_color(false, self.dev_rgb.clone(), &[num(ops, 0) as f32, num(ops, 1) as f32, num(ops, 2) as f32]),
+            b"k" if self.render_graphics => self.set_color(true, self.dev_cmyk.clone(), &[num(ops, 0) as f32, num(ops, 1) as f32, num(ops, 2) as f32, num(ops, 3) as f32]),
+            b"K" if self.render_graphics => self.set_color(false, self.dev_cmyk.clone(), &[num(ops, 0) as f32, num(ops, 1) as f32, num(ops, 2) as f32, num(ops, 3) as f32]),
+            b"cs" | b"CS" if self.render_graphics => {
                 if let Some(name) = ops.first().and_then(|o| o.as_name()) {
                     let cs = match name {
                         "DeviceGray" | "G" => self.dev_gray.clone(),
@@ -392,7 +416,7 @@ impl<'a> Interp<'a> {
                     self.set_color(k == b"cs", cs, &init);
                 }
             }
-            b"sc" | b"scn" | b"SC" | b"SCN" => {
+            b"sc" | b"scn" | b"SC" | b"SCN" if self.render_graphics => {
                 let fill = k[0] == b's';
                 let comps: Vec<f32> = ops.iter().filter_map(|o| o.as_num()).map(|v| v as f32).collect();
                 let cs = if fill { self.gs.fill_cs.clone() } else { self.gs.stroke_cs.clone() };
@@ -557,6 +581,19 @@ impl<'a> Interp<'a> {
     }
 
     fn paint(&mut self, fill: Option<bool>, stroke: bool, close: bool) {
+        if !self.render_graphics {
+            if let Some(eo) = self.pending_clip.take() {
+                if !self.path.is_empty() {
+                    if close {
+                        self.path.close();
+                    }
+                    let dev = self.path.transformed(&self.gs.ctm);
+                    self.push_clip(dev, eo);
+                }
+            }
+            self.path.clear();
+            return;
+        }
         if close {
             self.path.close();
         }
@@ -617,9 +654,18 @@ impl<'a> Interp<'a> {
         let m0 = Matrix::new(fs * th, 0.0, 0.0, fs, 0.0, rise).then(&self.tm).then(&ctm);
         let lin = [m0.a as f32, m0.b as f32, m0.c as f32, m0.d as f32];
         let tr = self.gs.tr;
-        let visible = self.hidden == 0 && tr != 3 && tr != 7 && font.has_outlines() && m0.det().abs() > 1e-12;
+        let visible = self.render_graphics && self.hidden == 0 && tr != 3 && tr != 7 && font.has_outlines() && m0.det().abs() > 1e-12;
         let collect = self.collect_text && self.hidden == 0;
+        let collect_raw = self.raw_glyphs.is_some() && self.hidden == 0 && m0.det().abs() > 1e-12;
+        let clip_bbox = if collect_raw {
+            self.dl.clips[self.gs.clip as usize].bbox.inflate(2.0)
+        } else {
+            Rect::EMPTY
+        };
+        let ascent = font.ascent();
+        let descent = font.descent();
         let mut glyphs: Vec<(Arc<GlyphOutline>, f32, f32)> = Vec::new();
+        let mut raw_out: Vec<RawGlyph> = Vec::new();
         let mut bbox = Rect::EMPTY;
         let mut tm = self.tm;
         let size = (lin[2].hypot(lin[3])).max(0.01);
@@ -645,6 +691,11 @@ impl<'a> Interp<'a> {
                             }
                         }
                         let w = font.width(code) as f64;
+                        let is_space = nbytes == 1 && code == 32;
+                        let mut tx = w * fs + tc;
+                        if is_space {
+                            tx += tw;
+                        }
                         if collect {
                             if let Some((lx, ly)) = last {
                                 let dy = (oy - ly).abs();
@@ -660,9 +711,42 @@ impl<'a> Interp<'a> {
                                 None => text.push('\u{FFFD}'),
                             }
                         }
-                        let mut tx = w * fs + tc;
-                        if nbytes == 1 && code == 32 {
-                            tx += tw;
+                        if collect_raw {
+                            if let Some(u) = font.unicode(code) {
+                                if !u.is_empty() {
+                                    let adv = if is_space { tx * th } else { w * fs * th };
+                                    let (gx1, gy1) = t.apply(adv, rise);
+                                    let (gx1, gy1) = (gx1 as f32, gy1 as f32);
+                                    let extra_tc = if !is_space && tc > 0.0 {
+                                        let (nx, ny) = t.apply(tx * th, rise);
+                                        ((nx as f32 - gx1).hypot(ny as f32 - gy1)).max(0.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    let mut gr = Rect::EMPTY;
+                                    for &(px, py) in &[
+                                        (ox + lin[2] * descent, oy + lin[3] * descent),
+                                        (ox + lin[2] * ascent, oy + lin[3] * ascent),
+                                        (gx1 + lin[2] * descent, gy1 + lin[3] * descent),
+                                        (gx1 + lin[2] * ascent, gy1 + lin[3] * ascent),
+                                    ] {
+                                        gr.add(px, py);
+                                    }
+                                    if gr.is_empty() || gr.intersects(&clip_bbox) {
+                                        raw_out.push(RawGlyph {
+                                            text: u,
+                                            origin: [ox, oy],
+                                            end: [gx1, gy1],
+                                            up: [lin[2], lin[3]],
+                                            ascent,
+                                            descent,
+                                            font_size: size,
+                                            extra_tc,
+                                            is_space,
+                                        });
+                                    }
+                                }
+                            }
                         }
                         tm = Matrix::translate(tx * th, 0.0).then(&tm);
                         if collect {
@@ -677,6 +761,9 @@ impl<'a> Interp<'a> {
         if collect {
             self.dl.text.push_str(&text);
             self.text_last = last;
+        }
+        if let Some(dest) = &mut self.raw_glyphs {
+            dest.extend(raw_out);
         }
         if glyphs.is_empty() || bbox.is_empty() {
             return;
@@ -722,7 +809,7 @@ impl<'a> Interp<'a> {
     }
 
     fn image(&mut self, id: Option<u32>, s: &Arc<Stream>, res: &Res) {
-        if self.hidden > 0 {
+        if !self.render_graphics || self.hidden > 0 {
             return;
         }
         let cs_res = self.doc.get_dict(&res.dict, "ColorSpace");
@@ -773,7 +860,8 @@ impl<'a> Interp<'a> {
                 self.push_clip(dev, false);
             }
         }
-        let is_group = doc.get_dict(&s.dict, "Group").map(|g| g.name("S") == Some("Transparency")).unwrap_or(false);
+        let is_group = self.render_graphics
+            && doc.get_dict(&s.dict, "Group").map(|g| g.name("S") == Some("Transparency")).unwrap_or(false);
         let mut group_start = None;
         if is_group && self.gs.fill_alpha < 0.995 && self.hidden == 0 {
             let alpha = (self.gs.fill_alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;

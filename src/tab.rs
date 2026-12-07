@@ -716,6 +716,13 @@ impl DocTab {
             if self.previews.get(last).map(|p| p.is_none()).unwrap_or(false) {
                 wanted.push((JobKey::Preview { page }, if page_visible { 0 } else { 40 }));
             }
+            if page_visible {
+                if let Some(doc) = &self.doc {
+                    if doc.cached_page_text(last).is_none() {
+                        wanted.push((JobKey::Text { page }, 25));
+                    }
+                }
+            }
             let tx0 = ((px0 - b.x).max(0)) / t;
             let tx1 = ((px1 - b.x).min(b.w) + t - 1) / t;
             let ty0 = ((py0 - b.y).max(0)) / t;

@@ -1593,6 +1593,9 @@ mod tests {
                         assert!(t.accept_preview(page, w, h, data));
                         done.insert((generation, JobKey::Preview { page }));
                     }
+                    Msg::Text { generation, page } => {
+                        done.insert((generation, JobKey::Text { page }));
+                    }
                     Msg::Opened { .. } => panic!("unexpected"),
                 }
             }
