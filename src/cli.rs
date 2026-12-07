@@ -112,13 +112,13 @@ pub fn run(args: &[String]) -> Option<i32> {
                  [--algo aes256|aes128] [--no-print] [--no-copy] [--no-modify] [--no-annotate]\n                    \
                  esporta una copia protetta da password (AES-256 se non indicato)\n  \
                  pdfrs --bench [file.pdf ...] [--scale S] [--threads N]\n  \
-                 pdfrs --snap out.png [--scene iron|domino|catalogo|tecniche|onda|zoom|tabs|split|password|proteggi|firma|firma-crea|firma-digita|home|home-empty|onboarding] [--settle] [--size WxH]\n                    \
-                 istantanea PNG dell'interfaccia senza finestra (strumenti headless di Rune)\n\n\
+                 pdfrs --snap out.png [--scene iron|catalogo|catalogo-dark|diag|split|password|proteggi|firma|firma-crea|home|home-empty|onboarding] [--size WxH]\n                    \
+                 istantanea PNG dell'interfaccia GPUI\n\n\
                  PDF PROTETTI:\n  \
                  --password <pw>  password (utente o proprietario) per --info, --text, --render-png, --encrypt;\n                   \
                  senza la password corretta il comando termina con codice 3\n\n\
                  TASTIERA:\n  \
-                 Ctrl+O apri   Ctrl+G vai alla pagina   Ctrl+B miniature   Alt+1..4 PDF di benchmark\n  \
+                 Ctrl+O apri   Ctrl+G vai alla pagina   Ctrl+B miniature   F12 / Ctrl+Maiusc+D overlay diagnostica\n  \
                  Alt+Home torna alla Home   nella Home: Ctrl+F cerca nei recenti, Esc torna al documento\n  \
                  + / - zoom   Ctrl+0 100%   W adatta larghezza   P adatta pagina   Ctrl+rotella zoom sul puntatore\n  \
                  frecce, PagSu/PagGiu, Spazio, Home/Fine scorrimento e navigazione\n  \
@@ -134,7 +134,7 @@ pub fn run(args: &[String]) -> Option<i32> {
                  trascina una scheda sull'area di lavoro per agganciarla a Sinistra / Destra (Sopra / Sotto vicino ai bordi)\n  \
                  trascina il divisore per ridimensionare, doppio clic per 50/50   clic o rotella in un pannello per dargli il fuoco\n\n\
                  AMBIENTE:\n  \
-                 PDFRS_BENCH_DIR  cartella dei PDF di benchmark    PDFRS_TRACE=1  HUD anche su stderr\n  \
+                 PDFRS_BENCH_DIR  cartella dei PDF di benchmark    PDFRS_DIAG=1  apri overlay diagnostica all'avvio\n  \
                  PDFRS_STATE_DIR  cartella di stato e anteprime (predefinita: %LOCALAPPDATA%\\fast-pdf)\n  \
                  PDFRS_SIGNATURES  file della libreria delle firme    PDFRS_SIGN_SAVE_AS  salva il PDF firmato senza finestra di dialogo\n"
             );

@@ -478,6 +478,46 @@ impl SplitView {
         }
     }
 
+    /// Splits the workspace as `layout` with explicit tab IDs `[pane0, pane1]`, keeping focus
+    /// on pane 0. Used when comparing two independent views of the same document.
+    pub fn enter_with(&mut self, tabs: &mut TabSet, layout: SplitLayout, want: [u64; 2], focused: usize, thumbs_y: f32) {
+        if layout == SplitLayout::Single {
+            self.exit(tabs, thumbs_y);
+            return;
+        }
+        self.arrange(tabs, layout, want, focused, thumbs_y);
+    }
+
+    /// Assigns tab `id` to `pane` (or swaps panes if the other pane already shows `id`), focusing `pane`.
+    /// If the displaced tab was an empty slot or a duplicate split view, it is closed cleanly.
+    pub fn set_pane_tab(&mut self, tabs: &mut TabSet, pane: usize, id: u64, thumbs_y: f32) -> Option<Discarded> {
+        if !self.is_split() || pane > 1 || tabs.index_of(id).is_none() {
+            return None;
+        }
+        let mut want = [self.panes[0].tab_id, self.panes[1].tab_id];
+        let old = want[pane];
+        if old == id {
+            self.focus(tabs, pane, thumbs_y);
+            return None;
+        }
+        if want[1 - pane] == id {
+            want.swap(0, 1);
+            self.arrange(tabs, self.layout, want, pane, thumbs_y);
+            return None;
+        }
+        want[pane] = id;
+        self.arrange(tabs, self.layout, want, pane, thumbs_y);
+        let drop_old = tabs
+            .get(old)
+            .is_some_and(|t| t.is_empty() || t.clone_of.is_some());
+        if drop_old && tabs.len() > 1 {
+            if let Some(idx) = tabs.index_of(old) {
+                return tabs.close(idx);
+            }
+        }
+        None
+    }
+
     /// Closes `pane` (not its document): the other pane takes the whole workspace.
     pub fn close_pane(&mut self, tabs: &mut TabSet, pane: usize, thumbs_y: f32) -> Option<Discarded> {
         if !self.is_split() || pane > 1 {
@@ -485,8 +525,10 @@ impl SplitView {
         }
         let (keep, gone) = (self.panes[1 - pane].tab_id, self.panes[pane].tab_id);
         self.arrange(tabs, SplitLayout::Single, [keep, 0], 0, thumbs_y);
-        // The empty slot the split was waiting with has no reason to linger in the tab bar.
-        let index = tabs.index_of(gone).filter(|_| tabs.len() > 1 && tabs.get(gone).is_some_and(|t| t.is_empty()))?;
+        // Empty slots or temporary duplicate split views have no reason to linger in the tab bar.
+        let index = tabs
+            .index_of(gone)
+            .filter(|_| tabs.len() > 1 && tabs.get(gone).is_some_and(|t| t.is_empty() || t.clone_of.is_some()))?;
         tabs.close(index)
     }
 
