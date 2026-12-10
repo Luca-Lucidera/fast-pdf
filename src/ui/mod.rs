@@ -142,6 +142,8 @@ impl LaunchConfig {
     }
 }
 
+type OpenUrlQueue = Arc<Mutex<(Vec<String>, Option<Waker>)>>;
+
 pub struct Viewer {
     focus_handle: FocusHandle,
     pub engine: Engine,
@@ -162,6 +164,7 @@ pub struct Viewer {
     page_input_synced: String,
     dialog: Option<mpsc::Receiver<Vec<String>>>,
     dialog_here: bool,
+    open_urls: OpenUrlQueue,
     pub bench: Vec<String>,
     window_title: String,
     started_at: Instant,
@@ -174,7 +177,7 @@ pub struct Viewer {
 }
 
 impl Viewer {
-    fn new(cfg: LaunchConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(cfg: LaunchConfig, open_urls: OpenUrlQueue, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let ephemeral = cfg.snap_out.is_some() || cfg.scene.is_some();
         let sync = false;
         let threads = Engine::default_threads();
@@ -349,6 +352,7 @@ impl Viewer {
             page_input_synced: "1".into(),
             dialog: None,
             dialog_here: false,
+            open_urls: open_urls.clone(),
             bench: cli::bench_paths(),
             window_title: APP_TITLE.into(),
             started_at: Instant::now(),
@@ -364,18 +368,7 @@ impl Viewer {
         let weak_close = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_window, app| {
             let Some(entity) = weak_close.upgrade() else { return true };
-            entity.update(app, |this, cx| {
-                if this.overlays.allow_close_once {
-                    return true;
-                }
-                let (total_count, docs_count) = this.sign.total_unsaved(&this.tabs);
-                if total_count > 0 {
-                    this.overlays.confirm = Some(ConfirmKind::CloseWindowUnsaved { total_count, docs_count });
-                    cx.notify();
-                    return false;
-                }
-                true
-            })
+            entity.update(app, |this, cx| this.can_close_window(cx))
         });
 
         cx.observe_window_bounds(window, |this, window, cx| {
@@ -411,11 +404,18 @@ impl Viewer {
         })
         .detach();
 
-        // Initialize requested scene or command-line files or Home/Onboarding
+        // Connect platform open-URL queue (e.g. macOS Finder "Open With") and drain any queued at launch.
+        let mut initial_pdfs = cfg.pdfs.clone();
+        if let Ok(mut q) = open_urls.lock() {
+            q.1 = v.waker.clone();
+            initial_pdfs.append(&mut q.0);
+        }
+
+        // Initialize requested scene or command-line/OS-opened files or Home/Onboarding
         if let Some(scene) = cfg.scene.clone() {
-            v.apply_scene(&scene, &cfg.pdfs, window, cx);
-        } else if !cfg.pdfs.is_empty() {
-            v.open_paths(&cfg.pdfs, window, cx);
+            v.apply_scene(&scene, &initial_pdfs, window, cx);
+        } else if !initial_pdfs.is_empty() {
+            v.open_paths(&initial_pdfs, window, cx);
         } else {
             home::launch(&mut v);
         }
@@ -463,6 +463,19 @@ impl Viewer {
 
         window.focus(&v.focus_handle);
         v
+    }
+
+    fn can_close_window(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.overlays.allow_close_once {
+            return true;
+        }
+        let (total_count, docs_count) = self.sign.total_unsaved(&self.tabs);
+        if total_count > 0 {
+            self.overlays.confirm = Some(ConfirmKind::CloseWindowUnsaved { total_count, docs_count });
+            cx.notify();
+            return false;
+        }
+        true
     }
 
     fn now_secs(&self) -> f64 {
@@ -1207,6 +1220,16 @@ impl Viewer {
             }
         }
 
+        let queued_urls: Vec<String> = self
+            .open_urls
+            .lock()
+            .map(|mut q| std::mem::take(&mut q.0))
+            .unwrap_or_default();
+        if !queued_urls.is_empty() {
+            self.open_paths(&queued_urls, window, cx);
+            changed = true;
+        }
+
         changed |= sign::poll(self, window, cx);
         changed |= text_select::poll(self, cx);
         changed |= home::poll(self);
@@ -1733,7 +1756,7 @@ pub fn render_titlebar_chrome(
         true
     };
 
-    let win_btn = |id: &'static str, area: WindowControlArea, ic: &'static str, is_close: bool| {
+    let win_btn = |id: &'static str, area: WindowControlArea, ic: &'static str, is_close: bool, cx: &mut Context<Viewer>| {
         let mut btn = div()
             .id(id)
             .w(px(46.0))
@@ -1752,12 +1775,16 @@ pub fn render_titlebar_chrome(
             })
             .child(icon(ic, px(13.0), theme.ink_muted));
         if cfg!(target_os = "linux") {
-            btn = btn.on_click(move |_, window, _| match area {
+            btn = btn.on_click(cx.listener(move |this, _, window, cx| match area {
                 WindowControlArea::Min => window.minimize_window(),
                 WindowControlArea::Max => window.zoom_window(),
-                WindowControlArea::Close => window.remove_window(),
+                WindowControlArea::Close => {
+                    if this.can_close_window(cx) {
+                        window.remove_window();
+                    }
+                }
                 WindowControlArea::Drag => {}
-            });
+            }));
         }
         btn
     };
@@ -1766,7 +1793,7 @@ pub fn render_titlebar_chrome(
         let wc = window.window_controls();
         let mut row = div().h_full().flex().flex_row().items_center().flex_shrink_0();
         if !cfg!(target_os = "linux") || wc.minimize {
-            row = row.child(win_btn("win-min", WindowControlArea::Min, icons::WIN_MIN, false));
+            row = row.child(win_btn("win-min", WindowControlArea::Min, icons::WIN_MIN, false, cx));
         }
         if !cfg!(target_os = "linux") || wc.maximize {
             row = row.child(win_btn(
@@ -1774,9 +1801,10 @@ pub fn render_titlebar_chrome(
                 WindowControlArea::Max,
                 if maximized { icons::WIN_RESTORE } else { icons::WIN_MAX },
                 false,
+                cx,
             ));
         }
-        row.child(win_btn("win-close", WindowControlArea::Close, icons::WIN_CLOSE, true))
+        row.child(win_btn("win-close", WindowControlArea::Close, icons::WIN_CLOSE, true, cx))
     });
 
     let mac_spacer = || {
@@ -2105,11 +2133,36 @@ pub(super) fn save_dialog_dir(doc_path: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-pub(super) fn ensure_pdf_extension(mut path: PathBuf) -> String {
-    if path.extension().is_none() {
-        path.set_extension("pdf");
+fn file_url_to_path(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("file://")?;
+    let encoded = if let Some(after_localhost) = rest.strip_prefix("localhost/") {
+        format!("/{after_localhost}")
+    } else if rest.starts_with('/') {
+        rest.to_string()
+    } else {
+        return None;
+    };
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
     }
-    path.to_string_lossy().into_owned()
+    String::from_utf8(out).ok()
 }
 
 fn toolbar_icon_btn(
@@ -2787,8 +2840,27 @@ impl Render for Viewer {
 pub fn run() {
     let cfg = LaunchConfig::from_args();
     let (win_w, win_h) = cfg.size;
+    let open_urls: OpenUrlQueue = Arc::new(Mutex::new((Vec::new(), None)));
 
-    Application::new().with_assets(icons::Icons).run(move |cx: &mut App| {
+    let app = Application::new().with_assets(icons::Icons);
+    let url_queue = open_urls.clone();
+    app.on_open_urls(move |urls| {
+        let paths: Vec<String> = urls.iter().filter_map(|u| file_url_to_path(u)).collect();
+        if paths.is_empty() {
+            return;
+        }
+        let waker = if let Ok(mut q) = url_queue.lock() {
+            q.0.extend(paths);
+            q.1.clone()
+        } else {
+            None
+        };
+        if let Some(w) = waker {
+            w();
+        }
+    });
+
+    app.run(move |cx: &mut App| {
         cx.set_global(ActiveTheme(ThemeMode::Light));
 
         let opts = WindowOptions {
@@ -2809,7 +2881,27 @@ pub fn run() {
         };
 
         let launch = cfg.clone();
-        cx.open_window(opts, move |window, cx| cx.new(|cx| Viewer::new(launch, window, cx)))
+        let urls = open_urls.clone();
+        cx.open_window(opts, move |window, cx| cx.new(|cx| Viewer::new(launch, urls, window, cx)))
             .expect("open GPUI window");
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_url_to_path;
+
+    #[test]
+    fn decodes_local_file_urls_for_macos_open_with() {
+        assert_eq!(
+            file_url_to_path("file:///Users/luca/Contratto%202026%20gi%C3%A0.pdf").as_deref(),
+            Some("/Users/luca/Contratto 2026 gi\u{E0}.pdf")
+        );
+        assert_eq!(
+            file_url_to_path("file://localhost/tmp/doc.pdf").as_deref(),
+            Some("/tmp/doc.pdf")
+        );
+        assert_eq!(file_url_to_path("https://example.com/a.pdf"), None);
+        assert_eq!(file_url_to_path("file://remote-host/share/a.pdf"), None);
+    }
 }

@@ -17,7 +17,7 @@ use super::icons;
 use super::overlays::{ConfirmKind, ToastAction, ToastTone};
 use super::text_input::TextInput;
 use super::theme::{FONT_UI, Theme, icon, tooltip};
-use super::{DragMode, Viewer, ensure_pdf_extension, save_dialog_dir};
+use super::{DragMode, Viewer, save_dialog_dir};
 use crate::engine::DocState;
 use crate::gfx::GpuImage;
 use crate::pdf::sign_write;
@@ -881,7 +881,7 @@ fn start_save(s: &mut Viewer, cx: &mut Context<Viewer>) {
 
     let prompt = cx.prompt_for_new_path(&dir, Some(&suggested));
     cx.spawn(async move |_this, _cx| match prompt.await {
-        Ok(Ok(Some(path))) => run_write(ensure_pdf_extension(path)),
+        Ok(Ok(Some(path))) => run_write(path.to_string_lossy().into_owned()),
         _ => {
             let _ = tx_cancel.send(SaveMsg::Cancelled);
             if let Some(w) = &waker_cancel {

@@ -12,7 +12,7 @@ use gpui::{
 use super::icons;
 use super::text_input::TextInput;
 use super::theme::{FONT_UI, Theme, icon, tooltip};
-use super::{Viewer, ensure_pdf_extension, save_dialog_dir};
+use super::{Viewer, save_dialog_dir};
 use crate::engine::DocState;
 use crate::pdf::crypto::prepare_export_password;
 use crate::pdf::document::OpenError;
@@ -329,7 +329,7 @@ pub fn start_export(s: &mut Viewer, cx: &mut Context<Viewer>) {
             }
         };
         let path = match prompt.await {
-            Ok(Ok(Some(path))) => ensure_pdf_extension(path),
+            Ok(Ok(Some(path))) => path.to_string_lossy().into_owned(),
             _ => {
                 notify(&tx, &waker, ExportEvent::Cancelled);
                 return;
