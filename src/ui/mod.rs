@@ -2923,6 +2923,7 @@ pub fn run() {
             window_min_size: Some(size(px(860.0), px(520.0))),
             focus: true,
             show: true,
+            app_id: Some(APP_TITLE.into()),
             ..Default::default()
         };
 
