@@ -47,6 +47,7 @@ pub enum ToastAction {
     UndoRemoveRecent(RecentDoc),
     UndoDeleteSignature(SignatureAsset),
     RevealInExplorer(String),
+    OpenUrl(String),
 }
 
 impl ToastAction {
@@ -54,6 +55,7 @@ impl ToastAction {
         match self {
             ToastAction::UndoRemoveRecent(_) | ToastAction::UndoDeleteSignature(_) => "Annulla",
             ToastAction::RevealInExplorer(_) => "Mostra nella cartella",
+            ToastAction::OpenUrl(_) => "Apri release",
         }
     }
 }
@@ -77,6 +79,7 @@ pub enum ConfirmKind {
     CloseTabUnsaved { tab_id: u64, doc_name: String, count: usize },
     CloseWindowUnsaved { total_count: usize, docs_count: usize },
     DiscardSignatureCreator,
+    InstallUpdateUnsaved { tag: String, total_count: usize, docs_count: usize, creator_dirty: bool },
 }
 
 // ============================================================================
@@ -299,6 +302,9 @@ pub fn run_toast_action(viewer: &mut Viewer, action: ToastAction, _window: &mut 
         ToastAction::RevealInExplorer(path) => {
             cx.reveal_path(std::path::Path::new(&path));
         }
+        ToastAction::OpenUrl(url) => {
+            cx.open_url(&url);
+        }
     }
     cx.notify();
 }
@@ -496,6 +502,23 @@ pub fn render_confirm(viewer: &Viewer, theme: &Theme, cx: &mut Context<Viewer>) 
             "Scarta firma",
             "Continua a modificare",
         ),
+        ConfirmKind::InstallUpdateUnsaved { tag, total_count, docs_count, creator_dirty } => {
+            let body = if *total_count > 0 {
+                let plural = if *total_count == 1 { "1 firma non salvata".to_string() } else { format!("{total_count} firme non salvate") };
+                let docs = if *docs_count == 1 { "1 documento".to_string() } else { format!("{docs_count} documenti") };
+                let extra = if *creator_dirty { " e una firma in creazione" } else { "" };
+                format!("Hai {plural} in {docs}{extra}. L\u{2019}aggiornamento a {tag} chiuder\u{00E0} e riavvier\u{00E0} l\u{2019}app: se continui ora le firme non salvate andranno perse.")
+            } else {
+                format!("Stai creando una firma non ancora salvata nella libreria. L\u{2019}aggiornamento a {tag} chiuder\u{00E0} e riavvier\u{00E0} l\u{2019}app: se continui ora andr\u{00E0} persa.")
+            };
+            (
+                "Salvare le firme prima di aggiornare?".to_string(),
+                body,
+                None,
+                "Aggiorna e chiudi",
+                "Annulla",
+            )
+        }
     };
 
     let kind_danger = kind.clone();
@@ -558,6 +581,9 @@ pub fn render_confirm(viewer: &Viewer, theme: &Theme, cx: &mut Context<Viewer>) 
                     ConfirmKind::DiscardSignatureCreator => {
                         sign::force_close_creator(this);
                         cx.notify();
+                    }
+                    ConfirmKind::InstallUpdateUnsaved { .. } => {
+                        this.finish_apply_update(window, cx);
                     }
                 }
             }))

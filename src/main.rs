@@ -17,6 +17,7 @@ mod tab;
 #[cfg(test)]
 mod tests;
 mod ui;
+mod updater;
 mod win_assoc;
 
 fn main() {

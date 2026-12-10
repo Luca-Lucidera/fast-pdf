@@ -14,6 +14,7 @@ Native cross-platform desktop PDF viewer (Windows, macOS, Linux) written in Rust
 - **Separated Developer Diagnostics Overlay** (`src/ui/diagnostics.rs`): completely hidden from everyday users by default; press `F12` or `Ctrl+Shift+D` (or set `PDFRS_DIAG=1`) to open a floating developer HUD with live FPS, UI render ms, tile avg/max ms, display-list ms, cache & RAM usage, worker queue/thread counts, PDF structure inspector, and quick benchmark document switcher.
 
 - **Home & onboarding** (`src/app_state.rs`, `src/ui/home.rs`): launched without a file, the app lands on a Home screen with the recently opened documents (page-1 cover previews, pin, remove, search, resume at the last page) and, on a first run, a three-step welcome tour. State lives in `%LOCALAPPDATA%\fpdf\state.json` (hand-written JSON, atomic writes) with covers cached as raw RGBA in `thumbs\`; covers are read or rendered on background threads.
+- **In-app updater** (`src/updater.rs`): non-blocking startup check against GitHub Releases (`Luca-Lucidera/fast-pdf`) with SemVer 2.0.0 comparison (ignoring drafts and prereleases), a titlebar update pill when a newer release is available, live download progress, SHA-256 verification against `SHA256SUMS.txt`, and platform-aware installation (Windows Inno Setup installer or portable zip self-replace, macOS `.app` bundle swap or Finder reveal, Linux binary replace or archive reveal).
 
 ## Download & Releases
 

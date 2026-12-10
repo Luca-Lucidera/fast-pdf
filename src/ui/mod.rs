@@ -30,6 +30,7 @@ use crate::single_instance::{self, AcquireOutcome};
 use crate::split::{self, DIVIDER, PANE_HEADER_H, SplitLayout, SplitView};
 use crate::sys;
 use crate::tab::{Discarded, DocTab, Fit, Opening, Pane, TabSet};
+use crate::updater::{self, PollOutcome, UpdateStatus, Updater};
 
 mod diagnostics;
 mod home;
@@ -43,7 +44,7 @@ pub(crate) mod text_select;
 mod theme;
 mod viewport;
 
-use overlays::{ConfirmKind, OverlayState, Popover, ToastTone};
+use overlays::{ConfirmKind, OverlayState, Popover, ToastAction, ToastTone};
 use text_input::{InputEvent, TextInput};
 use theme::{ActiveTheme, FONT_UI, SIDEBAR_W, TITLEBAR_H, TOOLBAR_H, Theme, ThemeMode, icon, tooltip};
 
@@ -222,6 +223,7 @@ pub struct Viewer {
     pub text_sel: text_select::TextSelectState,
     pub home: home::Home,
     pub overlays: OverlayState,
+    pub updater: Updater,
 }
 
 impl Viewer {
@@ -410,6 +412,7 @@ impl Viewer {
             text_sel: text_select::TextSelectState::default(),
             home: home_state,
             overlays: OverlayState::new(doc_search_input),
+            updater: Updater::new(),
         };
 
         // Intercept window close if there are unsaved placed signatures.
@@ -455,6 +458,11 @@ impl Viewer {
         // Connect platform open-URL / single-instance IPC queue and drain any files queued at launch.
         let mut initial_pdfs = cfg.pdfs.clone();
         initial_pdfs.extend(open_urls.attach_waker_and_take_initial(v.waker.clone()));
+
+        // Non-blocking startup update check against GitHub Releases (never runs in ephemeral/snap mode).
+        if !ephemeral {
+            v.updater.start_check(v.waker.clone());
+        }
 
         // Initialize requested scene or command-line/OS-opened files or Home/Onboarding
         if let Some(scene) = cfg.scene.clone() {
@@ -651,6 +659,73 @@ impl Viewer {
             }
         } else {
             self.open_in_new_tab(path, window, cx);
+        }
+    }
+
+    fn try_apply_update(&mut self, tag: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (total_count, docs_count) = self.sign.total_unsaved(&self.tabs);
+        let creator_dirty = self.sign.creator_has_unsaved(cx);
+        if total_count > 0 || creator_dirty {
+            self.overlays.confirm = Some(ConfirmKind::InstallUpdateUnsaved {
+                tag,
+                total_count,
+                docs_count,
+                creator_dirty,
+            });
+            return true;
+        }
+        self.finish_apply_update(window, cx);
+        false
+    }
+
+    pub fn trigger_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.updater.status {
+            UpdateStatus::Available(_) | UpdateStatus::Failed { .. } => {
+                if self.updater.start_download(self.waker.clone()) {
+                    cx.notify();
+                }
+            }
+            UpdateStatus::ReadyToApply { release, .. } => {
+                let tag = release.display_version();
+                if self.try_apply_update(tag, window, cx) {
+                    cx.notify();
+                }
+            }
+            UpdateStatus::Idle
+            | UpdateStatus::Checking
+            | UpdateStatus::Downloading { .. }
+            | UpdateStatus::Verifying(_)
+            | UpdateStatus::Installing(_) => {}
+        }
+    }
+
+    pub fn finish_apply_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (release, prepared) = match std::mem::replace(&mut self.updater.status, UpdateStatus::Idle) {
+            UpdateStatus::ReadyToApply { release, prepared } => (release, prepared),
+            other => {
+                self.updater.status = other;
+                return;
+            }
+        };
+        self.updater.status = UpdateStatus::Installing(release.clone());
+        cx.notify();
+        match updater::apply_prepared(&prepared) {
+            Ok(()) => {
+                self.overlays.allow_close_once = true;
+                window.remove_window();
+                cx.quit();
+            }
+            Err(err) => {
+                let url = release.html_url.clone();
+                self.updater.status = UpdateStatus::Failed { release, error: err.clone() };
+                self.overlays.notify_toast(
+                    format!("Aggiornamento non riuscito: {err}"),
+                    ToastTone::Bad,
+                    Some(ToastAction::OpenUrl(url)),
+                    None,
+                );
+                cx.notify();
+            }
         }
     }
 
@@ -1287,6 +1362,41 @@ impl Viewer {
         changed |= sign::poll(self, window, cx);
         changed |= text_select::poll(self, cx);
         changed |= home::poll(self);
+        match self.updater.poll() {
+            PollOutcome::None => {}
+            PollOutcome::Changed => changed = true,
+            PollOutcome::ApplyReady { release } => {
+                if self.try_apply_update(release.display_version(), window, cx) {
+                    changed = true;
+                } else {
+                    return;
+                }
+            }
+            PollOutcome::ManualArchive { path, url, message } => {
+                cx.reveal_path(&path);
+                self.overlays.notify_toast(
+                    message,
+                    ToastTone::Good,
+                    Some(ToastAction::RevealInExplorer(path.to_string_lossy().into_owned())),
+                    Some(ToastAction::OpenUrl(url)),
+                );
+                changed = true;
+            }
+            PollOutcome::OpenReleasePage { url, message } => {
+                cx.open_url(&url);
+                self.overlays.notify_toast(message, ToastTone::Info, None, None);
+                changed = true;
+            }
+            PollOutcome::Error { url, message } => {
+                self.overlays.notify_toast(
+                    format!("Aggiornamento non riuscito: {message}"),
+                    ToastTone::Bad,
+                    Some(ToastAction::OpenUrl(url)),
+                    None,
+                );
+                changed = true;
+            }
+        }
         let sq = self.overlays.search.input.read(cx).text().to_string();
         let active_gen = self.tab().generation;
         if self.overlays.poll(active_gen, &sq) {
@@ -1779,6 +1889,32 @@ impl Viewer {
                 self.open_bench(0, window, cx);
                 password::scene_password(self, cx);
             }
+            "update" => {
+                home::scene_home(self);
+                self.updater.set_demo_available();
+            }
+            "update-dark" => {
+                self.theme_mode = ThemeMode::Dark;
+                cx.set_global(ActiveTheme(ThemeMode::Dark));
+                home::scene_home(self);
+                self.updater.set_demo_available();
+            }
+            "update-doc" => {
+                if !pdfs.is_empty() {
+                    self.open_paths(pdfs, window, cx);
+                } else {
+                    self.open_bench(1, window, cx);
+                }
+                self.updater.set_demo_available();
+            }
+            "update-downloading" => {
+                if !pdfs.is_empty() {
+                    self.open_paths(pdfs, window, cx);
+                } else {
+                    self.open_bench(1, window, cx);
+                }
+                self.updater.set_demo_downloading(5_376_000, 8_400_000);
+            }
             _ => {
                 self.open_bench(1, window, cx);
             }
@@ -2172,10 +2308,170 @@ pub fn render_titlebar_chrome(
         bar = bar.child(mac_spacer());
     }
     bar = bar.child(tab_strip).child(drag);
+    if let Some(upd) = render_update_pill(viewer, theme, cx) {
+        bar = bar.child(upd);
+    }
     if let Some(c) = controls {
         bar = bar.child(c);
     }
     bar
+}
+
+fn render_update_pill(
+    viewer: &Viewer,
+    theme: &Theme,
+    cx: &mut Context<Viewer>,
+) -> Option<gpui::AnyElement> {
+    let (label, tip, ic, fg, bg, border, hover_bg, clickable, dot, progress_frac) = match &viewer.updater.status {
+        UpdateStatus::Idle | UpdateStatus::Checking => return None,
+        UpdateStatus::Available(rel) => (
+            format!("Aggiorna {}", rel.display_version()),
+            format!(
+                "Nuova versione {} disponibile (attuale v{}) \u{2014} clicca per aggiornare",
+                rel.display_version(),
+                updater::CURRENT_VERSION
+            ),
+            icons::DOWNLOAD,
+            theme.accent,
+            theme.accent_soft,
+            theme.accent_border,
+            theme.accent_border,
+            true,
+            true,
+            None,
+        ),
+        UpdateStatus::ReadyToApply { release, .. } => (
+            format!("Installa {}", release.display_version()),
+            format!(
+                "Aggiornamento {} pronto e verificato \u{2014} clicca per installare e riavviare",
+                release.display_version()
+            ),
+            icons::CHECK,
+            theme.good,
+            theme.good_soft,
+            theme.good,
+            theme.good_soft,
+            true,
+            false,
+            None,
+        ),
+        UpdateStatus::Downloading { release, downloaded, total } => {
+            let (lbl, frac) = match *total {
+                Some(tot) if tot > 0 => {
+                    let pct = ((downloaded.saturating_mul(100)) / tot).min(100);
+                    (format!("Download {pct}%\u{2026}"), Some((*downloaded as f32 / tot as f32).clamp(0.04, 1.0)))
+                }
+                _ => (format!("Download {:.1} MB\u{2026}", *downloaded as f64 / 1_048_576.0), None),
+            };
+            (
+                lbl,
+                format!("Scaricamento di {} in corso\u{2026}", release.display_version()),
+                icons::DOWNLOAD,
+                theme.accent,
+                theme.accent_soft,
+                theme.accent_border,
+                theme.accent_soft,
+                false,
+                false,
+                frac,
+            )
+        }
+        UpdateStatus::Verifying(rel) => (
+            "Verifica\u{2026}".to_string(),
+            format!("Verifica integrit\u{00E0} SHA-256 di {} in corso\u{2026}", rel.display_version()),
+            icons::LOCK,
+            theme.accent,
+            theme.accent_soft,
+            theme.accent_border,
+            theme.accent_soft,
+            false,
+            false,
+            Some(1.0),
+        ),
+        UpdateStatus::Installing(rel) => (
+            "Installazione\u{2026}".to_string(),
+            format!("Installazione di {} e riavvio in corso\u{2026}", rel.display_version()),
+            icons::DOWNLOAD,
+            theme.accent,
+            theme.accent_soft,
+            theme.accent_border,
+            theme.accent_soft,
+            false,
+            false,
+            Some(1.0),
+        ),
+        UpdateStatus::Failed { release, error } => (
+            format!("Riprova {}", release.display_version()),
+            format!("Aggiornamento non riuscito: {error} \u{2014} clicca per riprovare"),
+            icons::ALERT,
+            theme.warning,
+            theme.warning_soft,
+            theme.warning,
+            theme.warning_soft,
+            true,
+            false,
+            None,
+        ),
+    };
+
+    let mut pill = div()
+        .id("tb-update-btn")
+        .relative()
+        .h(px(25.0))
+        .mr(px(10.0))
+        .px(px(10.0))
+        .rounded_full()
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .overflow_hidden()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .flex_shrink_0()
+        .tooltip(tooltip(tip, None))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+    if clickable {
+        pill = pill
+            .cursor(CursorStyle::PointingHand)
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.trigger_update(window, cx);
+            }));
+    }
+
+    if dot {
+        pill = pill.child(div().size(px(6.0)).rounded_full().bg(fg).flex_shrink_0());
+    }
+
+    pill = pill
+        .child(icon(ic, px(12.5), fg))
+        .child(
+            div()
+                .font_family(FONT_UI)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .whitespace_nowrap()
+                .child(label),
+        );
+
+    if let Some(frac) = progress_frac {
+        pill = pill.child(
+            div()
+                .absolute()
+                .left_0()
+                .bottom_0()
+                .h(px(2.5))
+                .w(gpui::relative(frac))
+                .bg(fg),
+        );
+    }
+
+    Some(pill.into_any_element())
 }
 
 pub(super) fn save_dialog_dir(doc_path: &str) -> PathBuf {

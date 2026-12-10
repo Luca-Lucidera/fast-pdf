@@ -44,6 +44,7 @@ pub const SUN: &str = "icons/sun.svg";
 pub const MOON: &str = "icons/moon.svg";
 pub const HELP: &str = "icons/help.svg";
 pub const UPLOAD: &str = "icons/upload.svg";
+pub const DOWNLOAD: &str = "icons/download.svg";
 pub const CHECK: &str = "icons/check.svg";
 pub const EYE: &str = "icons/eye.svg";
 pub const EYE_OFF: &str = "icons/eye-off.svg";
@@ -96,6 +97,7 @@ fn icon_body(path: &str) -> Option<&'static str> {
         MOON => r#"<path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11z"/>"#,
         HELP => r#"<circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 0 1 4.8.9c0 1.6-2.3 2.1-2.3 3.4"/><circle cx="12" cy="17.2" r="0.6" fill="currentColor"/>"#,
         UPLOAD => r#"<path d="M12 15V4"/><path d="M7 9l5-5 5 5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>"#,
+        DOWNLOAD => r#"<path d="M12 4v11"/><path d="M7 10l5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>"#,
         CHECK => r#"<path d="M5 13l4.5 4.5L19 7"/>"#,
         EYE => r#"<path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/>"#,
         EYE_OFF => r#"<path d="M3 3l18 18"/><path d="M10.6 10.6a2.8 2.8 0 0 0 3.8 3.8"/><path d="M9.9 5.3A9.6 9.6 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a15.8 15.8 0 0 1-3.1 4.1"/><path d="M6.3 6.8C3.8 8.6 2.5 12 2.5 12s3.5 6.5 9.5 6.5c1.4 0 2.7-.3 3.8-.9"/>"#,

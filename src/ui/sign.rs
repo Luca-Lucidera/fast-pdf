@@ -211,6 +211,11 @@ impl SignState {
         self.creator.is_some()
     }
 
+    pub fn creator_has_unsaved(&self, cx: &Context<Viewer>) -> bool {
+        let text = self.name_input.read(cx).text();
+        self.creator.as_ref().is_some_and(|c| c.has_any_work(text))
+    }
+
     fn fresh_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
