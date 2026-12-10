@@ -1,0 +1,147 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "ci/**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-latest
+            platform: windows-x64
+          - name: Linux x64
+            os: ubuntu-latest
+            platform: linux-x64
+          - name: macOS arm64
+            os: macos-latest
+            platform: macos-arm64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            cmake \
+            libasound2-dev \
+            libfontconfig1-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libvulkan-dev \
+            libssl-dev \
+            libzstd-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Verify Windows packaging
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
+          Copy-Item target\release\fpdf.exe stage\fpdf.exe
+          Copy-Item assets\fpdf.ico stage\fpdf.ico
+          Copy-Item README.md stage\README.md
+          Compress-Archive -Path stage\* -DestinationPath "dist\fpdf-ci-windows-x64.zip" -Force
+
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $cand = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $cand) { $iscc = $cand }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc `
+            "/DAppVersion=0.1.0" `
+            "/DSourceExe=$((Resolve-Path 'target\release\fpdf.exe').Path)" `
+            "/DSourceIcon=$((Resolve-Path 'assets\fpdf.ico').Path)" `
+            "/DOutputDir=$((Resolve-Path 'dist').Path)" `
+            "/DOutputBase=fpdf-ci-windows-x64-setup" `
+            "packaging\windows\fpdf.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify Linux packaging
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="fpdf-ci-linux-x64"
+          mkdir -p dist "$STAGE"
+          cp target/release/fpdf "$STAGE/fpdf"
+          chmod +x "$STAGE/fpdf"
+          cp packaging/linux/fpdf.desktop "$STAGE/fpdf.desktop"
+          cp packaging/linux/install.sh "$STAGE/install.sh"
+          chmod +x "$STAGE/install.sh"
+          cp assets/fpdf.png "$STAGE/fpdf.png"
+          cp README.md "$STAGE/README.md"
+          tar -czf "dist/${STAGE}.tar.gz" "$STAGE"
+
+      - name: Verify macOS app bundle packaging
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          APP="dist/FPDF.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp target/release/fpdf "$APP/Contents/MacOS/fpdf"
+          chmod +x "$APP/Contents/MacOS/fpdf"
+          sed "s/@VERSION@/0.1.0/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
+
+          ICONSET="dist/AppIcon.iconset"
+          mkdir -p "$ICONSET"
+          for sz in 16 32 128 256 512; do
+            sips -z "$sz" "$sz" assets/fpdf.png --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
+            sz2=$((sz * 2))
+            sips -z "$sz2" "$sz2" assets/fpdf.png --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
+          done
+          iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+          rm -rf "$ICONSET"
+
+          codesign --force --deep --sign - "$APP"
+          ditto -c -k --keepParent "$APP" "dist/fpdf-ci-macos-arm64.zip"
+          rm -rf "$APP"
+
+      - name: Upload CI build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fpdf-ci-${{ matrix.platform }}
+          path: dist/*
+          retention-days: 7
+          if-no-files-found: error

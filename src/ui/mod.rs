@@ -1,23 +1,25 @@
-//! Native Windows PDF viewer UI built on GPUI (Zed's GPU-accelerated framework).
+//! Native cross-platform PDF viewer UI built on GPUI (Zed's GPU-accelerated framework).
 //!
 //! Consumer-first Atelier Paper design:
-//! - Integrated Windows titlebar + tab strip with native window controls and drag-to-snap
+//! - Integrated titlebar + tab strip with native platform window controls
 //! - Quiet, intuitive Italian toolbar focused on reading, navigation, zoom, signing, protection,
-//!   and Windows-style split view
+//!   and split view
 //! - Continuous 512px GPU-tiled rendering with zero scroll-sync lag
 //! - All developer diagnostics (FPS, tile timings, cache/RAM, worker queue, benchmarks) strictly
 //!   isolated in a toggleable floating overlay (`F12` / `Ctrl+Shift+D`)
 
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Application, Bounds, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable,
-    FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, Render, SharedString, Size, TitlebarOptions, Window, WindowBounds, WindowControlArea,
-    WindowOptions, div, prelude::*, px, rgb, rgba, size,
+    App, Application, Bounds, Context, CursorStyle, Decorations, Entity, ExternalPaths,
+    FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathPromptOptions, Pixels, Render, SharedString, TitlebarOptions, Window,
+    WindowAppearance, WindowBounds, WindowControlArea, WindowOptions, div, point, prelude::*, px,
+    rgb, rgba, size,
 };
 
 use crate::cli;
@@ -140,6 +142,8 @@ impl LaunchConfig {
     }
 }
 
+type OpenUrlQueue = Arc<Mutex<(Vec<String>, Option<Waker>)>>;
+
 pub struct Viewer {
     focus_handle: FocusHandle,
     pub engine: Engine,
@@ -158,8 +162,9 @@ pub struct Viewer {
     pub drag_mode: DragMode,
     page_input: Entity<TextInput>,
     page_input_synced: String,
-    dialog: Option<mpsc::Receiver<Option<String>>>,
+    dialog: Option<mpsc::Receiver<Vec<String>>>,
     dialog_here: bool,
+    open_urls: OpenUrlQueue,
     pub bench: Vec<String>,
     window_title: String,
     started_at: Instant,
@@ -172,7 +177,7 @@ pub struct Viewer {
 }
 
 impl Viewer {
-    fn new(cfg: LaunchConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(cfg: LaunchConfig, open_urls: OpenUrlQueue, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let ephemeral = cfg.snap_out.is_some() || cfg.scene.is_some();
         let sync = false;
         let threads = Engine::default_threads();
@@ -309,7 +314,7 @@ impl Viewer {
                 Some("dark") => ThemeMode::Dark,
                 Some("light") => ThemeMode::Light,
                 _ => {
-                    if sys::system_prefers_dark().unwrap_or(false) {
+                    if matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark) {
                         ThemeMode::Dark
                     } else {
                         ThemeMode::Light
@@ -347,6 +352,7 @@ impl Viewer {
             page_input_synced: "1".into(),
             dialog: None,
             dialog_here: false,
+            open_urls: open_urls.clone(),
             bench: cli::bench_paths(),
             window_title: APP_TITLE.into(),
             started_at: Instant::now(),
@@ -362,18 +368,7 @@ impl Viewer {
         let weak_close = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_window, app| {
             let Some(entity) = weak_close.upgrade() else { return true };
-            entity.update(app, |this, cx| {
-                if this.overlays.allow_close_once {
-                    return true;
-                }
-                let (total_count, docs_count) = this.sign.total_unsaved(&this.tabs);
-                if total_count > 0 {
-                    this.overlays.confirm = Some(ConfirmKind::CloseWindowUnsaved { total_count, docs_count });
-                    cx.notify();
-                    return false;
-                }
-                true
-            })
+            entity.update(app, |this, cx| this.can_close_window(cx))
         });
 
         cx.observe_window_bounds(window, |this, window, cx| {
@@ -409,11 +404,18 @@ impl Viewer {
         })
         .detach();
 
-        // Initialize requested scene or command-line files or Home/Onboarding
+        // Connect platform open-URL queue (e.g. macOS Finder "Open With") and drain any queued at launch.
+        let mut initial_pdfs = cfg.pdfs.clone();
+        if let Ok(mut q) = open_urls.lock() {
+            q.1 = v.waker.clone();
+            initial_pdfs.append(&mut q.0);
+        }
+
+        // Initialize requested scene or command-line/OS-opened files or Home/Onboarding
         if let Some(scene) = cfg.scene.clone() {
-            v.apply_scene(&scene, &cfg.pdfs, window, cx);
-        } else if !cfg.pdfs.is_empty() {
-            v.open_paths(&cfg.pdfs, window, cx);
+            v.apply_scene(&scene, &initial_pdfs, window, cx);
+        } else if !initial_pdfs.is_empty() {
+            v.open_paths(&initial_pdfs, window, cx);
         } else {
             home::launch(&mut v);
         }
@@ -461,6 +463,19 @@ impl Viewer {
 
         window.focus(&v.focus_handle);
         v
+    }
+
+    fn can_close_window(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.overlays.allow_close_once {
+            return true;
+        }
+        let (total_count, docs_count) = self.sign.total_unsaved(&self.tabs);
+        if total_count > 0 {
+            self.overlays.confirm = Some(ConfirmKind::CloseWindowUnsaved { total_count, docs_count });
+            cx.notify();
+            return false;
+        }
+        true
     }
 
     fn now_secs(&self) -> f64 {
@@ -606,7 +621,7 @@ impl Viewer {
             );
         } else {
             self.overlays.notify_toast(
-                "Nessuna app di stampa PDF configurata su Windows per questo file.",
+                "Impossibile inviare il file alla stampante di sistema.",
                 ToastTone::Warning,
                 None,
                 None,
@@ -653,7 +668,7 @@ impl Viewer {
         self.dialog_here = true;
     }
 
-    pub fn open_dialog(&mut self, _cx: &mut Context<Self>) {
+    pub fn open_dialog(&mut self, cx: &mut Context<Self>) {
         if self.dialog.is_some() {
             return;
         }
@@ -661,18 +676,26 @@ impl Viewer {
         let (tx, rx) = mpsc::channel();
         self.dialog = Some(rx);
         let waker = self.waker.clone();
-        let dir = self
-            .tab()
-            .doc
-            .as_ref()
-            .and_then(|d| std::path::Path::new(&d.path).parent().map(|p| p.to_string_lossy().to_string()));
-        let _ = std::thread::Builder::new().name("open-dialog".into()).spawn(move || {
-            let r = sys::open_file_dialog(dir.as_deref());
-            let _ = tx.send(r);
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Apri PDF".into()),
+        });
+        cx.spawn(async move |_this, _cx| {
+            let paths = match prompt.await {
+                Ok(Ok(Some(paths))) => paths
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let _ = tx.send(paths);
             if let Some(w) = waker {
                 w();
             }
-        });
+        })
+        .detach();
     }
 
     fn finish_open(
@@ -1176,13 +1199,18 @@ impl Viewer {
 
         if let Some(rx) = &self.dialog {
             match rx.try_recv() {
-                Ok(choice) => {
+                Ok(paths) => {
                     self.dialog = None;
-                    if let Some(path) = choice {
-                        if std::mem::take(&mut self.dialog_here) {
-                            self.open_focused(&path, window, cx);
+                    let here = std::mem::take(&mut self.dialog_here);
+                    if let Some((first, rest)) = paths.split_first() {
+                        if here {
+                            self.open_focused(first, window, cx);
+                            for path in rest {
+                                let opening = self.tabs.open(path, false, self.thumbs_y);
+                                self.start_open(opening, path, None, window, cx);
+                            }
                         } else {
-                            self.open_path(&path, window, cx);
+                            self.open_paths(&paths, window, cx);
                         }
                         changed = true;
                     }
@@ -1190,6 +1218,16 @@ impl Viewer {
                 Err(mpsc::TryRecvError::Disconnected) => self.dialog = None,
                 Err(mpsc::TryRecvError::Empty) => {}
             }
+        }
+
+        let queued_urls: Vec<String> = self
+            .open_urls
+            .lock()
+            .map(|mut q| std::mem::take(&mut q.0))
+            .unwrap_or_default();
+        if !queued_urls.is_empty() {
+            self.open_paths(&queued_urls, window, cx);
+            changed = true;
         }
 
         changed |= sign::poll(self, window, cx);
@@ -1700,7 +1738,7 @@ impl Viewer {
 // Titlebar + Tabs & Consumer Toolbar
 // ============================================================================
 
-/// Integrated Windows titlebar with tabs (when `show_tabs` is true) and native window buttons.
+/// Integrated cross-platform titlebar with tabs (when `show_tabs` is true) and platform window controls.
 pub fn render_titlebar_chrome(
     viewer: &Viewer,
     theme: &Theme,
@@ -1709,9 +1747,17 @@ pub fn render_titlebar_chrome(
     cx: &mut Context<Viewer>,
 ) -> impl IntoElement {
     let maximized = window.is_maximized();
+    let is_macos = cfg!(target_os = "macos");
+    let show_win_controls = if is_macos {
+        false
+    } else if cfg!(target_os = "linux") {
+        matches!(window.window_decorations(), Decorations::Client { .. })
+    } else {
+        true
+    };
 
-    let win_btn = |id: &'static str, area: WindowControlArea, ic: &'static str, is_close: bool| {
-        div()
+    let win_btn = |id: &'static str, area: WindowControlArea, ic: &'static str, is_close: bool, cx: &mut Context<Viewer>| {
+        let mut btn = div()
             .id(id)
             .w(px(46.0))
             .h_full()
@@ -1727,26 +1773,64 @@ pub fn render_titlebar_chrome(
                     s.bg(theme.surface_hover)
                 }
             })
-            .child(icon(ic, px(13.0), theme.ink_muted))
+            .child(icon(ic, px(13.0), theme.ink_muted));
+        if cfg!(target_os = "linux") {
+            btn = btn.on_click(cx.listener(move |this, _, window, cx| match area {
+                WindowControlArea::Min => window.minimize_window(),
+                WindowControlArea::Max => window.zoom_window(),
+                WindowControlArea::Close => {
+                    if this.can_close_window(cx) {
+                        window.remove_window();
+                    }
+                }
+                WindowControlArea::Drag => {}
+            }));
+        }
+        btn
     };
 
-    let controls = div()
-        .h_full()
-        .flex()
-        .flex_row()
-        .items_center()
-        .flex_shrink_0()
-        .child(win_btn("win-min", WindowControlArea::Min, icons::WIN_MIN, false))
-        .child(win_btn(
-            "win-max",
-            WindowControlArea::Max,
-            if maximized { icons::WIN_RESTORE } else { icons::WIN_MAX },
-            false,
-        ))
-        .child(win_btn("win-close", WindowControlArea::Close, icons::WIN_CLOSE, true));
+    let controls = show_win_controls.then(|| {
+        let wc = window.window_controls();
+        let mut row = div().h_full().flex().flex_row().items_center().flex_shrink_0();
+        if !cfg!(target_os = "linux") || wc.minimize {
+            row = row.child(win_btn("win-min", WindowControlArea::Min, icons::WIN_MIN, false, cx));
+        }
+        if !cfg!(target_os = "linux") || wc.maximize {
+            row = row.child(win_btn(
+                "win-max",
+                WindowControlArea::Max,
+                if maximized { icons::WIN_RESTORE } else { icons::WIN_MAX },
+                false,
+                cx,
+            ));
+        }
+        row.child(win_btn("win-close", WindowControlArea::Close, icons::WIN_CLOSE, true, cx))
+    });
+
+    let mac_spacer = || {
+        div()
+            .w(px(74.0))
+            .h_full()
+            .flex_shrink_0()
+            .window_control_area(WindowControlArea::Drag)
+    };
 
     if !show_tabs {
-        return div()
+        let mut drag = div()
+            .flex_1()
+            .h_full()
+            .px(px(14.0))
+            .flex()
+            .items_center()
+            .window_control_area(WindowControlArea::Drag)
+            .font_family(FONT_UI)
+            .text_size(px(12.0))
+            .text_color(theme.ink_muted)
+            .child("fpdf");
+        if cfg!(target_os = "linux") {
+            drag = drag.on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move());
+        }
+        let mut bar = div()
             .w_full()
             .h(px(34.0))
             .bg(theme.chrome)
@@ -1754,21 +1838,15 @@ pub fn render_titlebar_chrome(
             .border_color(theme.hairline)
             .flex()
             .flex_row()
-            .items_center()
-            .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .px(px(14.0))
-                    .flex()
-                    .items_center()
-                    .window_control_area(WindowControlArea::Drag)
-                    .font_family(FONT_UI)
-                    .text_size(px(12.0))
-                    .text_color(theme.ink_muted)
-                    .child("fpdf"),
-            )
-            .child(controls);
+            .items_center();
+        if is_macos {
+            bar = bar.child(mac_spacer());
+        }
+        bar = bar.child(drag);
+        if let Some(c) = controls {
+            bar = bar.child(c);
+        }
+        return bar;
     }
 
     let showing_home = viewer.home.is_showing();
@@ -2018,7 +2096,16 @@ pub fn render_titlebar_chrome(
             .child(icon(icons::PLUS, px(14.0), theme.ink_muted)),
     );
 
-    div()
+    let mut drag = div()
+        .flex_1()
+        .h_full()
+        .min_w(px(40.0))
+        .window_control_area(WindowControlArea::Drag);
+    if cfg!(target_os = "linux") {
+        drag = drag.on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move());
+    }
+
+    let mut bar = div()
         .w_full()
         .h(px(TITLEBAR_H))
         .bg(theme.chrome)
@@ -2026,16 +2113,56 @@ pub fn render_titlebar_chrome(
         .border_color(theme.hairline)
         .flex()
         .flex_row()
-        .items_center()
-        .child(tab_strip)
-        .child(
-            div()
-                .flex_1()
-                .h_full()
-                .min_w(px(40.0))
-                .window_control_area(WindowControlArea::Drag),
-        )
-        .child(controls)
+        .items_center();
+    if is_macos {
+        bar = bar.child(mac_spacer());
+    }
+    bar = bar.child(tab_strip).child(drag);
+    if let Some(c) = controls {
+        bar = bar.child(c);
+    }
+    bar
+}
+
+pub(super) fn save_dialog_dir(doc_path: &str) -> PathBuf {
+    std::path::Path::new(doc_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn file_url_to_path(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("file://")?;
+    let encoded = if let Some(after_localhost) = rest.strip_prefix("localhost/") {
+        format!("/{after_localhost}")
+    } else if rest.starts_with('/') {
+        rest.to_string()
+    } else {
+        return None;
+    };
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
 }
 
 fn toolbar_icon_btn(
@@ -2713,32 +2840,39 @@ impl Render for Viewer {
 pub fn run() {
     let cfg = LaunchConfig::from_args();
     let (win_w, win_h) = cfg.size;
+    let open_urls: OpenUrlQueue = Arc::new(Mutex::new((Vec::new(), None)));
 
-    Application::new().with_assets(icons::Icons).run(move |cx: &mut App| {
+    let app = Application::new().with_assets(icons::Icons);
+    let url_queue = open_urls.clone();
+    app.on_open_urls(move |urls| {
+        let paths: Vec<String> = urls.iter().filter_map(|u| file_url_to_path(u)).collect();
+        if paths.is_empty() {
+            return;
+        }
+        let waker = if let Ok(mut q) = url_queue.lock() {
+            q.0.extend(paths);
+            q.1.clone()
+        } else {
+            None
+        };
+        if let Some(w) = waker {
+            w();
+        }
+    });
+
+    app.run(move |cx: &mut App| {
         cx.set_global(ActiveTheme(ThemeMode::Light));
 
-        let origin = if let Some((left, top, mw, mh)) = sys::display1_work_area() {
-            let x = left + ((mw - win_w as i32).max(0)) / 2;
-            let y = top + ((mh - win_h as i32).max(0)) / 2;
-            Point { x: px(x as f32), y: px(y as f32) }
-        } else {
-            Point { x: px(80.0), y: px(60.0) }
-        };
-
-        let bounds = Bounds {
-            origin,
-            size: Size {
-                width: px(win_w),
-                height: px(win_h),
-            },
-        };
-
         let opts = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(WindowBounds::centered(size(px(win_w), px(win_h)), cx)),
             titlebar: Some(TitlebarOptions {
                 title: Some(APP_TITLE.into()),
                 appears_transparent: true,
-                traffic_light_position: None,
+                traffic_light_position: if cfg!(target_os = "macos") {
+                    Some(point(px(12.0), px(12.0)))
+                } else {
+                    None
+                },
             }),
             window_min_size: Some(size(px(860.0), px(520.0))),
             focus: true,
@@ -2747,7 +2881,27 @@ pub fn run() {
         };
 
         let launch = cfg.clone();
-        cx.open_window(opts, move |window, cx| cx.new(|cx| Viewer::new(launch, window, cx)))
+        let urls = open_urls.clone();
+        cx.open_window(opts, move |window, cx| cx.new(|cx| Viewer::new(launch, urls, window, cx)))
             .expect("open GPUI window");
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_url_to_path;
+
+    #[test]
+    fn decodes_local_file_urls_for_macos_open_with() {
+        assert_eq!(
+            file_url_to_path("file:///Users/luca/Contratto%202026%20gi%C3%A0.pdf").as_deref(),
+            Some("/Users/luca/Contratto 2026 gi\u{E0}.pdf")
+        );
+        assert_eq!(
+            file_url_to_path("file://localhost/tmp/doc.pdf").as_deref(),
+            Some("/tmp/doc.pdf")
+        );
+        assert_eq!(file_url_to_path("https://example.com/a.pdf"), None);
+        assert_eq!(file_url_to_path("file://remote-host/share/a.pdf"), None);
+    }
 }

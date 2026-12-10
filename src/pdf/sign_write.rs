@@ -40,7 +40,8 @@ pub fn display_to_user(page: &PageInfo) -> Matrix {
 
 /// `<stem>_firmato.pdf` for the document at `path`.
 pub fn signed_file_name(path: &str) -> String {
-    let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "documento".to_string());
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let stem = std::path::Path::new(base).file_stem().map(|s| s.to_string_lossy().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "documento".to_string());
     if stem.ends_with("_firmato") {
         format!("{stem}.pdf")
     } else {

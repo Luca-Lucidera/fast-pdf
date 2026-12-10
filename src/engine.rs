@@ -474,6 +474,7 @@ impl Engine {
     }
 
     /// Runs a job on the calling thread (headless / deterministic rendering).
+    #[cfg(test)]
     pub fn run_inline(doc: &DocState, key: JobKey) -> Option<Msg> {
         execute(doc, key, None)
     }

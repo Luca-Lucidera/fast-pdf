@@ -26,7 +26,6 @@ use crate::app_state::RecentDoc;
 use crate::engine::DocState;
 use crate::sign::SignatureAsset;
 use crate::split::SplitLayout;
-use crate::sys;
 use crate::tab::Fit;
 
 const TOAST_TTL: Duration = Duration::from_secs(6);
@@ -298,7 +297,7 @@ pub fn run_toast_action(viewer: &mut Viewer, action: ToastAction, _window: &mut 
             sign::restore_asset(viewer, asset);
         }
         ToastAction::RevealInExplorer(path) => {
-            sys::reveal_in_explorer(&path);
+            cx.reveal_path(std::path::Path::new(&path));
         }
     }
     cx.notify();
@@ -587,7 +586,7 @@ pub fn render_confirm(viewer: &Viewer, theme: &Theme, cx: &mut Context<Viewer>) 
                     if let ConfirmKind::CloseTabUnsaved { tab_id, .. } = &kind_primary {
                         this.switch_tab_id(*tab_id, window, cx);
                         this.sign.active = true;
-                        sign::trigger_save(this);
+                        sign::trigger_save(this, cx);
                         cx.notify();
                     }
                 }))
@@ -1414,7 +1413,7 @@ pub fn render_popover(viewer: &Viewer, theme: &Theme, window: &Window, cx: &mut 
                     Some(icons::EXTERNAL),
                     false,
                     false,
-                    move |_this, _, _| sys::reveal_in_explorer(&path),
+                    move |_this, _, cx| cx.reveal_path(std::path::Path::new(&path)),
                     cx,
                 ));
             }

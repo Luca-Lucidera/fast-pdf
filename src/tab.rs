@@ -8,9 +8,7 @@
 //! A `TabSet` owns the tabs: which one is active, de-duplication by path, the empty start slot
 //! and the memory budgets that all the open documents share.
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::engine::{DocState, JobKey, TILE};
@@ -19,6 +17,7 @@ use crate::gfx::GpuImage;
 /// Plain state of the toolbar's "go to page" field for one tab.
 #[derive(Clone, Debug, Default)]
 pub struct PageEdit {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub text: String,
     pub focused: bool,
 }
@@ -105,7 +104,6 @@ pub struct OldTile {
     /// Rectangle in page points.
     pub rect: [f32; 4],
     pub pixels: GpuImage,
-    pub id: u64,
 }
 
 /// Precomputed thumbnail card placement inside the virtualized sidebar.
@@ -184,7 +182,6 @@ pub struct DocTab {
     pub expect: Option<(f32, f32, u8)>,
     pub glide_y: Option<(f32, f64)>,
     pub dragging: bool,
-    pub drag_start_scroll: (f32, f32),
     pub tiles: HashMap<JobKey, TileEntry>,
     pub tile_bytes: usize,
     pub tick: u64,
@@ -206,7 +203,6 @@ pub struct DocTab {
     pub thumb_follow: Option<f32>,
     pub dirty: bool,
     pub refit: bool,
-    pub sig: u64,
     /// Value of the tab set's clock when this tab was last made active.
     pub last_active: u64,
     /// When `Some(source_id)`, this tab is a lightweight companion view of another open tab
@@ -234,7 +230,6 @@ impl DocTab {
             expect: None,
             glide_y: None,
             dragging: false,
-            drag_start_scroll: (0.0, 0.0),
             tiles: HashMap::new(),
             tile_bytes: 0,
             tick: 0,
@@ -254,7 +249,6 @@ impl DocTab {
             thumb_follow: None,
             dirty: true,
             refit: true,
-            sig: 0,
             last_active: 0,
             clone_of: None,
         }
@@ -444,7 +438,6 @@ impl DocTab {
                         page: st.page as usize,
                         rect: [st.tx as f32 * t / os, st.ty as f32 * t / os, st.w as f32 / os, st.h as f32 / os],
                         pixels: st.pixels.clone(),
-                        id: ((st.page as u64) << 44) ^ ((self.layout.scale_q as u64) << 24) ^ ((st.tx as u64) << 12) ^ st.ty as u64,
                     })
                     .collect();
             }
@@ -497,17 +490,6 @@ impl DocTab {
             self.glide_y = None;
         }
         self.dirty = true;
-    }
-
-    pub fn scroll_by(&mut self, pane: &Pane, dy: f32) {
-        let base = match self.glide_y {
-            Some((y, until)) if pane.now < until => y,
-            _ => self.sy,
-        };
-        let (_, my) = self.max_scroll(pane);
-        let y = (base + dy).clamp(0.0, my);
-        self.glide_y = Some((y, pane.now + 0.6));
-        self.pending = Some((self.sx, y, true));
     }
 
     /// Changes the zoom keeping the content under `anchor` (viewport coordinates; the centre
@@ -578,6 +560,7 @@ impl DocTab {
     }
 
     /// Stores a rendered tile. Returns false when the tile was already there.
+    #[cfg(test)]
     pub fn accept_tile(&mut self, key: JobKey, w: u32, h: u32, data: Vec<u8>) -> bool {
         if self.tiles.contains_key(&key) {
             return false;
@@ -599,6 +582,7 @@ impl DocTab {
     }
 
     /// Stores the low-resolution render of a page.
+    #[cfg(test)]
     pub fn accept_preview(&mut self, page: u32, w: u32, h: u32, data: Vec<u8>) -> bool {
         let Some(slot) = self.previews.get_mut(page as usize) else {
             return false;
@@ -787,33 +771,6 @@ impl DocTab {
             }
         }
         self.show = show;
-    }
-
-    /// Recomputes the fingerprint of what the tab shows; true when it changed since last time.
-    pub fn signature(&mut self) -> bool {
-        let sig = if self.doc.is_none() {
-            1 + self.loading.is_some() as u64 + 2 * self.error.is_some() as u64
-        } else {
-            let mut hsh = DefaultHasher::new();
-            self.layout.scale_q.hash(&mut hsh);
-            (self.layout.w, self.layout.h).hash(&mut hsh);
-            self.vis.hash(&mut hsh);
-            self.current.hash(&mut hsh);
-            for st in &self.show {
-                (st.page, st.tx, st.ty).hash(&mut hsh);
-            }
-            for o in &self.old {
-                o.id.hash(&mut hsh);
-            }
-            for i in self.vis.0..self.vis.1 {
-                self.previews.get(i).map(|p| p.is_some()).hash(&mut hsh);
-            }
-            self.previews.iter().filter(|p| p.is_some()).count().hash(&mut hsh);
-            hsh.finish()
-        };
-        let changed = sig != self.sig;
-        self.sig = sig;
-        changed
     }
 }
 
@@ -1029,6 +986,7 @@ impl TabSet {
 
     /// The tab whose document carries `generation`: where the engine's tiles and previews go,
     /// whether or not the tab is the one on screen.
+    #[cfg(test)]
     pub fn showing_generation_mut(&mut self, generation: u64) -> Option<(usize, &mut DocTab)> {
         self.tabs.iter_mut().enumerate().find(|(_, t)| t.shows_generation(generation))
     }
@@ -1055,6 +1013,7 @@ impl TabSet {
     }
 
     /// Activates an empty tab, adding one at the end unless an empty one is already there.
+    #[cfg(test)]
     pub fn new_tab(&mut self, thumbs_y: f32) -> usize {
         let index = match self.tabs.iter().position(|t| t.is_empty()) {
             Some(i) => i,
