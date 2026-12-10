@@ -617,6 +617,22 @@ impl Viewer {
         }
     }
 
+    fn try_apply_update(&mut self, tag: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (total_count, docs_count) = self.sign.total_unsaved(&self.tabs);
+        let creator_dirty = self.sign.creator_has_unsaved(cx);
+        if total_count > 0 || creator_dirty {
+            self.overlays.confirm = Some(ConfirmKind::InstallUpdateUnsaved {
+                tag,
+                total_count,
+                docs_count,
+                creator_dirty,
+            });
+            return true;
+        }
+        self.finish_apply_update(window, cx);
+        false
+    }
+
     pub fn trigger_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match &self.updater.status {
             UpdateStatus::Available(_) | UpdateStatus::Failed { .. } => {
@@ -625,16 +641,9 @@ impl Viewer {
                 }
             }
             UpdateStatus::ReadyToApply { release, .. } => {
-                let (total_count, docs_count) = self.sign.total_unsaved(&self.tabs);
-                if total_count > 0 {
-                    self.overlays.confirm = Some(ConfirmKind::InstallUpdateUnsaved {
-                        tag: release.display_version(),
-                        total_count,
-                        docs_count,
-                    });
+                let tag = release.display_version();
+                if self.try_apply_update(tag, window, cx) {
                     cx.notify();
-                } else {
-                    self.finish_apply_update(window, cx);
                 }
             }
             UpdateStatus::Idle
@@ -1303,16 +1312,9 @@ impl Viewer {
             PollOutcome::None => {}
             PollOutcome::Changed => changed = true,
             PollOutcome::ApplyReady { release } => {
-                let (total_count, docs_count) = self.sign.total_unsaved(&self.tabs);
-                if total_count > 0 {
-                    self.overlays.confirm = Some(ConfirmKind::InstallUpdateUnsaved {
-                        tag: release.display_version(),
-                        total_count,
-                        docs_count,
-                    });
+                if self.try_apply_update(release.display_version(), window, cx) {
                     changed = true;
                 } else {
-                    self.finish_apply_update(window, cx);
                     return;
                 }
             }

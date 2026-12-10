@@ -412,6 +412,13 @@ pub fn find_checksums_asset(release: &ReleaseInfo) -> Option<&ReleaseAsset> {
         .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
 }
 
+pub fn require_checksums_asset(release: &ReleaseInfo) -> Result<&ReleaseAsset, String> {
+    find_checksums_asset(release).ok_or_else(|| {
+        "File SHA256SUMS.txt mancante nella release: impossibile verificare l\u{2019}integrit\u{00E0} dell\u{2019}aggiornamento."
+            .to_string()
+    })
+}
+
 // ============================================================================
 // SHA-256 Checksum Parsing & Verification
 // ============================================================================
@@ -1260,30 +1267,34 @@ impl Updater {
             let artifact_path = work_dir.join(&selected.asset.name);
             let agent = build_agent(DOWNLOAD_TIMEOUT);
 
-            // 1. Download expected checksum from SHA256SUMS.txt if published with the release.
-            let expected_sha256 = if let Some(sums_asset) = find_checksums_asset(&release) {
-                match fetch_text(&agent, &sums_asset.download_url, MAX_CHECKSUMS_BYTES, false) {
-                    Ok(sums_text) => match lookup_sha256(&sums_text, &selected.asset.name) {
-                        Some(digest) => Some(digest),
-                        None => {
-                            let _ = tx.send(UpdateEvent::Error(format!(
-                                "Checksum SHA-256 non trovato in SHA256SUMS.txt per {}.",
-                                selected.asset.name
-                            )));
-                            wake();
-                            return;
-                        }
-                    },
-                    Err(e) => {
+            // 1. Require and download expected checksum from SHA256SUMS.txt before downloading the binary.
+            let sums_asset = match require_checksums_asset(&release) {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = tx.send(UpdateEvent::Error(e));
+                    wake();
+                    return;
+                }
+            };
+            let expected_sha256 = match fetch_text(&agent, &sums_asset.download_url, MAX_CHECKSUMS_BYTES, false) {
+                Ok(sums_text) => match lookup_sha256(&sums_text, &selected.asset.name) {
+                    Some(digest) => digest,
+                    None => {
                         let _ = tx.send(UpdateEvent::Error(format!(
-                            "Impossibile scaricare SHA256SUMS.txt: {e}"
+                            "Checksum SHA-256 non trovato in SHA256SUMS.txt per {}.",
+                            selected.asset.name
                         )));
                         wake();
                         return;
                     }
+                },
+                Err(e) => {
+                    let _ = tx.send(UpdateEvent::Error(format!(
+                        "Impossibile scaricare SHA256SUMS.txt: {e}"
+                    )));
+                    wake();
+                    return;
                 }
-            } else {
-                None
             };
 
             // 2. Download the platform asset while streaming its SHA-256 hash.
@@ -1306,16 +1317,14 @@ impl Updater {
                 }
             };
 
-            // 3. Verify SHA-256 digest when available.
-            if let Some(expected) = expected_sha256 {
-                let _ = tx.send(UpdateEvent::Verifying);
+            // 3. Always verify SHA-256 digest before installing or exposing the archive.
+            let _ = tx.send(UpdateEvent::Verifying);
+            wake();
+            if let Err(e) = verify_sha256_digest(&computed_sha256, &expected_sha256) {
+                let _ = fs::remove_dir_all(&work_dir);
+                let _ = tx.send(UpdateEvent::Error(e));
                 wake();
-                if let Err(e) = verify_sha256_digest(&computed_sha256, &expected) {
-                    let _ = fs::remove_dir_all(&work_dir);
-                    let _ = tx.send(UpdateEvent::Error(e));
-                    wake();
-                    return;
-                }
+                return;
             }
 
             let prepared = if can_auto_install_on_this_platform(selected.kind) {
@@ -1613,7 +1622,11 @@ mod tests {
         assert_eq!(linux.asset.name, "fpdf-v0.2.0-linux-x64.tar.gz");
 
         assert!(select_asset(&rel, TargetPlatform::Other).is_none());
-        assert_eq!(find_checksums_asset(&rel).unwrap().name, "SHA256SUMS.txt");
+        assert_eq!(require_checksums_asset(&rel).unwrap().name, "SHA256SUMS.txt");
+
+        let mut without_sums = rel.clone();
+        without_sums.assets.retain(|a| !a.name.eq_ignore_ascii_case("SHA256SUMS.txt"));
+        assert!(require_checksums_asset(&without_sums).is_err());
 
         // Fallback when only portable zip is present on Windows installer mode
         let mut portable_only = rel.clone();
