@@ -17,8 +17,6 @@
 //! what makes the whole behaviour testable.
 
 use std::cmp::Reverse;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
 
 use crate::tab::{Discarded, TabSet};
 
@@ -91,29 +89,9 @@ impl SnapZone {
     }
 }
 
-/// Scroll offset of a pane's viewport, written from the scroll callback (which cannot touch the
-/// application state) and read when the application polls.
-#[derive(Default)]
-pub struct PaneBridge {
-    sx: AtomicU32,
-    sy: AtomicU32,
-}
-
-impl PaneBridge {
-    /// Stores the offset; true when it differs from the one stored before.
-    pub fn set(&self, x: f32, y: f32) -> bool {
-        let px = self.sx.swap(x.to_bits(), Ordering::Relaxed);
-        let py = self.sy.swap(y.to_bits(), Ordering::Relaxed);
-        px != x.to_bits() || py != y.to_bits()
-    }
-
-    pub fn get(&self) -> (f32, f32) {
-        (f32::from_bits(self.sx.load(Ordering::Relaxed)), f32::from_bits(self.sy.load(Ordering::Relaxed)))
-    }
-}
-
 /// Where a pane was scrolled to when the panes were last compared, and for which layout of
 /// which tab: a movement only counts as scrolling when both still match.
+#[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct ScrollMark {
     pub tab_id: u64,
@@ -128,16 +106,22 @@ pub struct ScrollMark {
 pub struct PaneSlot {
     /// Identity of the `DocTab` shown here; 0 while the pane is not on screen.
     pub tab_id: u64,
-    pub bridge: Arc<PaneBridge>,
     /// Size of the pane's viewport in logical points, as last laid out (or estimated).
     pub vw: f32,
     pub vh: f32,
+    #[cfg(test)]
     mark: Option<ScrollMark>,
 }
 
 impl PaneSlot {
     fn new(tab_id: u64, vw: f32, vh: f32) -> PaneSlot {
-        PaneSlot { tab_id, bridge: Arc::new(PaneBridge::default()), vw, vh, mark: None }
+        PaneSlot {
+            tab_id,
+            vw,
+            vh,
+            #[cfg(test)]
+            mark: None,
+        }
     }
 }
 
@@ -428,14 +412,20 @@ impl SplitView {
                     t.thumb_follow = None;
                 }
             }
+            #[cfg(test)]
             if !stays {
                 self.panes[p].mark = None;
             }
+            #[cfg(not(test))]
+            let _ = stays;
             self.panes[p].tab_id = id;
         }
         if n == 1 {
             self.panes[1].tab_id = 0;
-            self.panes[1].mark = None;
+            #[cfg(test)]
+            {
+                self.panes[1].mark = None;
+            }
         }
         self.layout = layout;
         self.focused = focused;
@@ -469,6 +459,7 @@ impl SplitView {
     }
 
     /// Enters `layout`, or leaves the split when it already is in that layout.
+    #[cfg(test)]
     pub fn toggle(&mut self, tabs: &mut TabSet, layout: SplitLayout, thumbs_y: f32) -> Option<Discarded> {
         if self.layout == layout || layout == SplitLayout::Single {
             self.exit(tabs, thumbs_y)
@@ -732,6 +723,7 @@ impl SplitView {
     /// A pane this module moved to follow the other never drives in turn, a change of tab or of
     /// zoom is not a scroll, and with both panes moving the focused one leads: one gesture is
     /// passed on exactly once and cannot bounce back.
+    #[cfg(test)]
     pub fn sync_step(&mut self, now: [ScrollMark; 2], settled: [bool; 2]) -> Option<(usize, f32, f32)> {
         if !self.is_split() {
             self.echo = None;
@@ -763,6 +755,7 @@ impl SplitView {
     }
 
     /// Pane `pane` was scrolled to (x, y) to follow the other: that movement is ours.
+    #[cfg(test)]
     pub fn sync_applied(&mut self, pane: usize, x: f32, y: f32) {
         if let Some(mark) = self.panes.get_mut(pane).and_then(|slot| slot.mark.as_mut()) {
             mark.x = x;
@@ -781,6 +774,7 @@ impl SplitView {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use super::*;
     use crate::engine::{DocState, Engine, JobKey, Msg};
     use crate::tab::{DocTab, Opening, Pane};
@@ -978,7 +972,6 @@ mod tests {
         let (mut tabs, mut split, ids) = setup(&["split-swap-a", "split-swap-b"]);
         split.enter(&mut tabs, SplitLayout::Vertical, 0.0);
         split.set_ratio(0.7);
-        let bridges = [Arc::as_ptr(&split.panes[0].bridge), Arc::as_ptr(&split.panes[1].bridge)];
         let sizes = [split.panes[0].vw, split.panes[1].vw];
         assert_eq!((split.shown(), split.focused), (vec![ids[1], ids[0]], 0));
         for id in &ids {
@@ -989,8 +982,6 @@ mod tests {
         assert!(split.swap(&mut tabs, 0.0));
         assert_eq!((split.shown(), split.focused), (vec![ids[0], ids[1]], 1));
         assert_eq!(tabs.active().id, ids[1], "the same document is still the active one");
-        // Viewports and their scroll bridges did not move: only the tabs changed side.
-        assert_eq!([Arc::as_ptr(&split.panes[0].bridge), Arc::as_ptr(&split.panes[1].bridge)], bridges);
         assert_eq!([split.panes[0].vw, split.panes[1].vw], sizes);
         assert_eq!(split.ratio, 0.7);
         for id in &ids {
