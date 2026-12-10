@@ -85,6 +85,26 @@ mod win {
         fn GetCurrentProcess() -> isize;
         fn K32GetProcessMemoryInfo(process: isize, counters: *mut ProcessMemoryCounters, cb: u32) -> i32;
         fn GetLocalTime(time: *mut SystemTime);
+        fn AttachConsole(dw_process_id: u32) -> i32;
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+    }
+
+    /// Attaches to the parent console when a `windows_subsystem = "windows"` release build is
+    /// invoked with CLI flags from a terminal, without clobbering redirected stdout/stderr pipes.
+    pub fn attach_parent_console() {
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+        const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+        const INVALID_HANDLE: isize = -1;
+        // SAFETY: pure Win32 console queries; attaching is a no-op if no parent console exists.
+        unsafe {
+            let out = GetStdHandle(STD_OUTPUT_HANDLE);
+            let err = GetStdHandle(STD_ERROR_HANDLE);
+            let has_std = (out != 0 && out != INVALID_HANDLE) || (err != 0 && err != INVALID_HANDLE);
+            if !has_std {
+                let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
     }
 
     #[link(name = "comdlg32")]
@@ -513,8 +533,8 @@ mod win {
 
 #[cfg(windows)]
 pub use win::{
-    capture_own_window_rgba, display1_work_area, local_date, memory, nfkc, open_file_dialog,
-    print_file, reveal_in_explorer, save_file_dialog, system_prefers_dark,
+    attach_parent_console, capture_own_window_rgba, display1_work_area, local_date, memory, nfkc,
+    open_file_dialog, print_file, reveal_in_explorer, save_file_dialog, system_prefers_dark,
 };
 
 #[cfg(windows)]
@@ -591,6 +611,9 @@ pub fn reveal_in_explorer(_path: &str) {}
 pub fn print_file(_path: &str) -> bool {
     false
 }
+
+#[cfg(not(windows))]
+pub fn attach_parent_console() {}
 
 /// (working set, peak working set) in megabytes.
 pub fn memory_mb() -> (f64, f64) {

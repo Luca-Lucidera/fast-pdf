@@ -5,7 +5,7 @@
 //! and raw RGBA thumbnail files. After start-up nothing here touches the disk on the UI thread:
 //! state writes go through [`Store`]'s writer thread and covers through [`ThumbLoader`].
 //!
-//! Layout on disk (`%LOCALAPPDATA%\fast-pdf`, see [`default_data_dir`]):
+//! Layout on disk (`%LOCALAPPDATA%\fpdf`, see [`default_data_dir`]):
 //!
 //! ```text
 //! state.json                 onboarding + recent documents
@@ -349,8 +349,8 @@ pub fn write_atomic(file: &Path, data: &[u8]) -> io::Result<()> {
 
 /// Folder holding the state file and the thumbnail cache.
 ///
-/// `PDFRS_STATE_DIR` overrides it; otherwise `%LOCALAPPDATA%\fast-pdf` on Windows,
-/// `$XDG_DATA_HOME/fast-pdf` or `$HOME/.local/share/fast-pdf` elsewhere, and the temp folder
+/// `PDFRS_STATE_DIR` overrides it; otherwise `%LOCALAPPDATA%\fpdf` on Windows,
+/// `$XDG_DATA_HOME/fpdf` or `$HOME/.local/share/fpdf` elsewhere, and the temp folder
 /// as a last resort.
 pub fn default_data_dir() -> PathBuf {
     let env_dir = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
@@ -359,16 +359,16 @@ pub fn default_data_dir() -> PathBuf {
     }
     if cfg!(windows) {
         if let Some(d) = env_dir("LOCALAPPDATA") {
-            return d.join("fast-pdf");
+            return d.join("fpdf");
         }
     }
     if let Some(d) = env_dir("XDG_DATA_HOME") {
-        return d.join("fast-pdf");
+        return d.join("fpdf");
     }
     if let Some(d) = env_dir("HOME") {
-        return d.join(".local").join("share").join("fast-pdf");
+        return d.join(".local").join("share").join("fpdf");
     }
-    std::env::temp_dir().join("fast-pdf")
+    std::env::temp_dir().join("fpdf")
 }
 
 // ============================================================================

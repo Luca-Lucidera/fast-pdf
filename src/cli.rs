@@ -8,7 +8,7 @@ use crate::pdf::geom::IRect;
 use crate::pdf::render::{predecode, render_page};
 use crate::pdf::writer::{export_encrypted, EncryptOptions, EncryptionAlgo, PdfPermissions};
 use crate::pdf::Pdf;
-use crate::{png, sys};
+use crate::{png, sys, win_assoc};
 
 pub const BENCH_FILES: [&str; 4] = ["IT-Iron-Planter-WEB.pdf", "Catalogo-Domino-2026-light.pdf", "IT-Informazioni-Tecniche-Complementi-dArredo-2025-WEB.pdf", "IT-OndaDomino-2025_compressed.pdf"];
 
@@ -91,28 +91,74 @@ fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
 
+fn cli_mode(args: &[String]) -> Option<&str> {
+    args.iter()
+        .find(|a| {
+            matches!(
+                a.as_str(),
+                "--info"
+                    | "--text"
+                    | "--render-png"
+                    | "--encrypt"
+                    | "--bench"
+                    | "--profile-images"
+                    | "--register-default"
+                    | "--unregister-default"
+                    | "--help"
+                    | "-h"
+            )
+        })
+        .map(String::as_str)
+}
+
+pub fn is_cli_mode(args: &[String]) -> bool {
+    cli_mode(args).is_some()
+}
+
 /// Runs a CLI mode if one was requested. Returns the process exit code, or `None` to start the UI.
 pub fn run(args: &[String]) -> Option<i32> {
-    let mode = args.iter().find(|a| matches!(a.as_str(), "--info" | "--text" | "--render-png" | "--encrypt" | "--bench" | "--profile-images" | "--help" | "-h"))?;
+    let mode = cli_mode(args)?;
     let a = Args::parse(
         args,
-        &["page", "pages", "scale", "width", "out", "out-dir", "threads", "info", "text", "render-png", "repeat", "profile-images", "password", "encrypt", "user-password", "owner-password", "algo"],
+        &[
+            "page",
+            "pages",
+            "scale",
+            "width",
+            "out",
+            "out-dir",
+            "threads",
+            "info",
+            "text",
+            "render-png",
+            "repeat",
+            "profile-images",
+            "password",
+            "encrypt",
+            "user-password",
+            "owner-password",
+            "algo",
+            "exe",
+        ],
     );
-    let code = match mode.as_str() {
+    let code = match mode {
         "--help" | "-h" => {
             println!(
-                "pdfrs - visualizzatore PDF nativo (motore PDF scritto da zero)\n\n\
-                 USO:\n  pdfrs [file.pdf ...]                     apre l'interfaccia grafica (un PDF per scheda); senza file mostra\n                                           \
+                "fpdf - visualizzatore PDF nativo (motore PDF scritto da zero)\n\n\
+                 USO:\n  fpdf [file.pdf ...]                      apre l'interfaccia grafica (un PDF per scheda); senza file mostra\n                                           \
                  la Home con gli ultimi aperti (al primo avvio, il tour di benvenuto)\n  \
-                 pdfrs --info <file.pdf>                  struttura del documento\n  \
-                 pdfrs --text <file.pdf> [--page N]       estrae il testo\n  \
-                 pdfrs --render-png <file.pdf> [--page N | --pages A-B | --pages all]\n                    \
+                 fpdf --info <file.pdf>                   struttura del documento\n  \
+                 fpdf --text <file.pdf> [--page N]        estrae il testo\n  \
+                 fpdf --render-png <file.pdf> [--page N | --pages A-B | --pages all]\n                    \
                  [--scale S | --width PX] [--out file.png | --out-dir dir]\n  \
-                 pdfrs --encrypt <in.pdf> --out <out.pdf> --user-password <pw> [--owner-password <pw>]\n                    \
+                 fpdf --encrypt <in.pdf> --out <out.pdf> --user-password <pw> [--owner-password <pw>]\n                    \
                  [--algo aes256|aes128] [--no-print] [--no-copy] [--no-modify] [--no-annotate]\n                    \
                  esporta una copia protetta da password (AES-256 se non indicato)\n  \
-                 pdfrs --bench [file.pdf ...] [--scale S] [--threads N]\n  \
-                 pdfrs --snap out.png [--scene iron|catalogo|catalogo-dark|diag|split|password|proteggi|firma|firma-crea|home|home-empty|onboarding] [--size WxH]\n                    \
+                 fpdf --bench [file.pdf ...] [--scale S] [--threads N]\n  \
+                 fpdf --register-default [--exe <path>] [--no-settings]\n                    \
+                 registra FPDF su Windows come gestore dei file .pdf e apre le Impostazioni app predefinite\n  \
+                 fpdf --unregister-default                rimuove la registrazione .pdf di FPDF da Windows\n  \
+                 fpdf --snap out.png [--scene iron|catalogo|catalogo-dark|diag|split|password|proteggi|firma|firma-crea|home|home-empty|onboarding] [--size WxH]\n                    \
                  istantanea PNG dell'interfaccia GPUI\n\n\
                  PDF PROTETTI:\n  \
                  --password <pw>  password (utente o proprietario) per --info, --text, --render-png, --encrypt;\n                   \
@@ -136,7 +182,7 @@ pub fn run(args: &[String]) -> Option<i32> {
                  trascina il divisore per ridimensionare, doppio clic per 50/50   clic o rotella in un pannello per dargli il fuoco\n\n\
                  AMBIENTE:\n  \
                  PDFRS_BENCH_DIR  cartella dei PDF di benchmark    PDFRS_DIAG=1  apri overlay diagnostica all'avvio\n  \
-                 PDFRS_STATE_DIR  cartella di stato e anteprime (predefinita: %LOCALAPPDATA%\\fast-pdf)\n  \
+                 PDFRS_STATE_DIR  cartella di stato e anteprime (predefinita: %LOCALAPPDATA%\\fpdf)\n  \
                  PDFRS_SIGNATURES  file della libreria delle firme    PDFRS_SIGN_SAVE_AS  salva il PDF firmato senza finestra di dialogo\n"
             );
             0
@@ -146,9 +192,53 @@ pub fn run(args: &[String]) -> Option<i32> {
         "--render-png" => render_png(&a),
         "--encrypt" => encrypt(&a),
         "--profile-images" => profile_images(&a),
+        "--register-default" => register_default(&a),
+        "--unregister-default" => unregister_default(),
         _ => bench(&a),
     };
     Some(code)
+}
+
+fn register_default(a: &Args) -> i32 {
+    let exe = match a.get("exe") {
+        Some(p) => std::path::PathBuf::from(p),
+        None => match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("errore: impossibile determinare il percorso dell'eseguibile: {e}");
+                return 1;
+            }
+        },
+    };
+    if let Err(e) = win_assoc::register_pdf_association(&exe) {
+        eprintln!("errore: {e}");
+        return 1;
+    }
+    println!("FPDF registrato su Windows per i file .pdf ({})", exe.display());
+    if win_assoc::is_default_pdf_app() {
+        println!("FPDF è già l'app predefinita per i file .pdf.");
+    } else {
+        if let Some(cur) = win_assoc::current_pdf_default_progid() {
+            println!("App predefinita attuale per .pdf: {cur}");
+        }
+        if !a.has("no-settings") {
+            if win_assoc::open_default_apps_settings() {
+                println!("Aperte le Impostazioni di Windows su FPDF: clicca su \"Imposta come predefinita\" per confermare.");
+            } else {
+                println!("Apri Impostazioni > App > App predefinite > FPDF e clicca su \"Imposta come predefinita\".");
+            }
+        }
+    }
+    0
+}
+
+fn unregister_default() -> i32 {
+    if let Err(e) = win_assoc::unregister_pdf_association() {
+        eprintln!("errore: {e}");
+        return 1;
+    }
+    println!("Registrazione di FPDF come gestore .pdf rimossa.");
+    0
 }
 
 fn input(a: &Args, flag: &str) -> Option<String> {
@@ -362,7 +452,7 @@ fn bench(a: &Args) -> i32 {
     }
     let scale = a.num::<f32>("scale").unwrap_or(1.5);
     let threads = a.num::<usize>("threads").unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
-    println!("pdfrs benchmark - scala {scale} ({:.0} dpi), {threads} thread, build {}", scale * 72.0, if cfg!(debug_assertions) { "debug" } else { "release" });
+    println!("fpdf benchmark - scala {scale} ({:.0} dpi), {threads} thread, build {}", scale * 72.0, if cfg!(debug_assertions) { "debug" } else { "release" });
     println!();
     let mut failed = false;
     for f in &files {

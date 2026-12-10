@@ -44,7 +44,7 @@ use overlays::{ConfirmKind, OverlayState, Popover, ToastTone};
 use text_input::{InputEvent, TextInput};
 use theme::{ActiveTheme, FONT_UI, SIDEBAR_W, TITLEBAR_H, TOOLBAR_H, Theme, ThemeMode, icon, tooltip};
 
-const APP_TITLE: &str = "fast-pdf";
+const APP_TITLE: &str = "fpdf";
 pub const BENCH_LABELS: [&str; 4] = ["Iron Planter", "Domino", "Complementi", "OndaDomino"];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1766,7 +1766,7 @@ pub fn render_titlebar_chrome(
                     .font_family(FONT_UI)
                     .text_size(px(12.0))
                     .text_color(theme.ink_muted)
-                    .child("fast-pdf"),
+                    .child("fpdf"),
             )
             .child(controls);
     }
@@ -2607,7 +2607,7 @@ impl Render for Viewer {
         // not trigger `window.prevent_default()`, allowing native Windows drag, Aero Snap,
         // double-click maximize/restore, and Windows 11 Snap Layouts to work seamlessly.
         let mut content = div()
-            .id("fast-pdf-content")
+            .id("fpdf-content")
             .track_focus(&self.focus_handle)
             .relative()
             .flex_1()
@@ -2644,7 +2644,7 @@ impl Render for Viewer {
         }
 
         let mut root = div()
-            .id("fast-pdf-root")
+            .id("fpdf-root")
             .relative()
             .size_full()
             .flex()

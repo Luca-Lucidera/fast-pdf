@@ -4,8 +4,23 @@
 //! razor-sharp at any DPI and inherit GPUI's `text_color(...)`.
 
 use std::borrow::Cow;
+use std::sync::{Arc, OnceLock};
 
-use gpui::{AssetSource, Result, SharedString};
+use gpui::{App, AssetSource, Image, ImageFormat, RenderImage, Result, SharedString};
+
+pub const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/fpdf-128.png");
+
+/// Lazily decoded FPDF application icon for immediate, synchronous GPUI rendering.
+pub fn app_icon_render_image(cx: &App) -> Option<Arc<RenderImage>> {
+    static CACHED: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            Image::from_bytes(ImageFormat::Png, APP_ICON_PNG.to_vec())
+                .to_image_data(cx.svg_renderer())
+                .ok()
+        })
+        .clone()
+}
 
 pub const HOME: &str = "icons/home.svg";
 pub const SIDEBAR: &str = "icons/sidebar.svg";
