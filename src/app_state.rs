@@ -376,7 +376,7 @@ pub fn default_data_dir() -> PathBuf {
 // ============================================================================
 
 #[derive(Clone, Debug, PartialEq)]
-enum Json {
+pub(crate) enum Json {
     Null,
     Bool(bool),
     /// Kept as written, so 64-bit integers survive untouched.
@@ -387,25 +387,25 @@ enum Json {
 }
 
 impl Json {
-    fn get(&self, key: &str) -> Option<&Json> {
+    pub(crate) fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::Obj(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
         }
     }
-    fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         match self {
             Json::Bool(b) => Some(*b),
             _ => None,
         }
     }
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Json::Str(s) => Some(s),
             _ => None,
         }
     }
-    fn as_u64(&self) -> Option<u64> {
+    pub(crate) fn as_u64(&self) -> Option<u64> {
         let Json::Num(n) = self else { return None };
         n.parse::<u64>().ok().or_else(|| n.parse::<f64>().ok().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64))
     }
@@ -434,7 +434,7 @@ struct Parser<'a> {
     pos: usize,
 }
 
-fn parse_json(src: &str) -> Result<Json, String> {
+pub(crate) fn parse_json(src: &str) -> Result<Json, String> {
     let mut p = Parser { src: src.strip_prefix('\u{FEFF}').unwrap_or(src), pos: 0 };
     let v = p.value(0)?;
     p.skip_ws();

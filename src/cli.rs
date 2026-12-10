@@ -158,7 +158,7 @@ pub fn run(args: &[String]) -> Option<i32> {
                  fpdf --register-default [--exe <path>] [--no-settings]\n                    \
                  registra FPDF su Windows come gestore dei file .pdf e apre le Impostazioni app predefinite\n  \
                  fpdf --unregister-default                rimuove la registrazione .pdf di FPDF da Windows\n  \
-                 fpdf --snap out.png [--scene iron|catalogo|catalogo-dark|diag|split|password|proteggi|firma|firma-crea|home|home-empty|onboarding] [--size WxH]\n                    \
+                 fpdf --snap out.png [--scene iron|catalogo|catalogo-dark|diag|split|password|proteggi|firma|firma-crea|home|home-empty|onboarding|update|update-doc|update-downloading|update-dark] [--size WxH]\n                    \
                  istantanea PNG dell'interfaccia GPUI\n\n\
                  PDF PROTETTI:\n  \
                  --password <pw>  password (utente o proprietario) per --info, --text, --render-png, --encrypt;\n                   \
