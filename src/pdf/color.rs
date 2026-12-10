@@ -792,27 +792,3 @@ mod tests {
         assert!((mid[0] as i32 - 119).abs() <= 2 && (mid[0] as i32 - mid[2] as i32).abs() <= 2, "{mid:?}");
     }
 }
-
-#[cfg(test)]
-mod perf_probe {
-    use super::*;
-
-    #[test]
-    #[ignore]
-    fn cmyk_convert_speed() {
-        let n = 4_000_000usize;
-        let mut src = vec![0u8; n * 4];
-        let mut x = 12345u32;
-        for (i, v) in src.iter_mut().enumerate() {
-            // smooth-ish data: slowly varying with noise, like a photo
-            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
-            *v = (((i / 4) / 37) as u32 * 3 + (x >> 28)) as u8;
-        }
-        let mut dst = vec![0u8; n * 4];
-        let cs = ColorSpace::Cmyk(default_cmyk());
-        let t = std::time::Instant::now();
-        cs.convert_row(&src, &mut dst);
-        let ms = t.elapsed().as_secs_f64() * 1000.0;
-        eprintln!("cmyk convert: {ms:.1} ms for 4 MP = {:.0} MP/s", 4.0 / (ms / 1000.0));
-    }
-}

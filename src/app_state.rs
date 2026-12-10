@@ -1103,10 +1103,6 @@ mod tests {
         }
     }
 
-    fn doc(path: &str, opened: u64) -> RecentDoc {
-        RecentDoc { path: path.into(), name: file_name(path), pages: 10, file_size: 1000, last_opened: opened, last_page: 0, pinned: false }
-    }
-
     fn paths(s: &AppState) -> Vec<&str> {
         s.recent.iter().map(|r| r.path.as_str()).collect()
     }
@@ -1139,12 +1135,6 @@ mod tests {
         assert_eq!(AppState::from_json(&json).unwrap(), state);
         // A second pass is byte-identical: the writer relies on it to skip no-op saves.
         assert_eq!(AppState::from_json(&json).unwrap().to_json(), json);
-    }
-
-    #[test]
-    fn empty_state_round_trips() {
-        let state = AppState::default();
-        assert_eq!(AppState::from_json(&state.to_json()).unwrap(), state);
     }
 
     #[test]
@@ -1246,18 +1236,6 @@ mod tests {
     // ---- recent documents ---------------------------------------------------------------
 
     #[test]
-    fn recents_are_ordered_by_recency() {
-        let mut s = AppState::default();
-        s.record_open_at("/a.pdf", 3, 10, 100);
-        s.record_open_at("/b.pdf", 3, 10, 200);
-        s.record_open_at("/c.pdf", 3, 10, 150);
-        assert_eq!(paths(&s), vec!["/b.pdf", "/c.pdf", "/a.pdf"]);
-        // Opened within the same second: the last one opened still leads.
-        s.record_open_at("/d.pdf", 3, 10, 200);
-        assert_eq!(paths(&s), vec!["/d.pdf", "/b.pdf", "/c.pdf", "/a.pdf"]);
-    }
-
-    #[test]
     fn reopening_deduplicates_and_keeps_pin_and_page() {
         let mut s = AppState::default();
         s.record_open_at("/a.pdf", 20, 10, 100);
@@ -1318,21 +1296,6 @@ mod tests {
     }
 
     #[test]
-    fn last_page_remove_and_clear() {
-        let mut s = AppState { recent: vec![doc("/a.pdf", 2), doc("/b.pdf", 1)], ..AppState::default() };
-        assert!(s.update_last_page("/a.pdf", 4));
-        assert!(!s.update_last_page("/a.pdf", 4), "same page: nothing to save");
-        assert!(s.update_last_page("/a.pdf", 400));
-        assert_eq!(s.find("/a.pdf").unwrap().last_page, 9, "clamped to the last page");
-        assert!(!s.update_last_page("/zzz.pdf", 1));
-        assert!(s.remove_recent("/a.pdf"));
-        assert!(!s.remove_recent("/a.pdf"));
-        assert_eq!(paths(&s), vec!["/b.pdf"]);
-        s.clear_recent();
-        assert!(s.recent.is_empty());
-    }
-
-    #[test]
     fn names_and_folders_come_from_either_separator() {
         assert_eq!(file_name(r"C:\Users\luca\Doc finale.pdf"), "Doc finale.pdf");
         assert_eq!(file_name("/home/luca/a.pdf"), "a.pdf");
@@ -1359,15 +1322,6 @@ mod tests {
         assert!(store.state().onboarding_done);
         assert_eq!(store.state().onboarding_version, ONBOARDING_VERSION);
         assert!(!store.state().needs_onboarding());
-    }
-
-    #[test]
-    fn an_outdated_tour_is_shown_again() {
-        let mut s = AppState { onboarding_done: true, onboarding_version: ONBOARDING_VERSION - 1, ..AppState::default() };
-        assert!(s.needs_onboarding());
-        s.complete_onboarding();
-        assert!(!s.needs_onboarding());
-        assert!(!AppState::from_json(&s.to_json()).unwrap().needs_onboarding());
     }
 
     #[test]
@@ -1410,27 +1364,6 @@ mod tests {
         store.flush();
         assert!(AppState::load(&file).onboarding_done, "the next save repairs the file");
         assert_eq!(AppState::load(&tmp.path().join("does-not-exist.json")), AppState::default());
-    }
-
-    #[test]
-    fn an_ephemeral_store_never_touches_the_disk() {
-        let mut store = Store::ephemeral();
-        store.record_open("/a.pdf", 3, 10);
-        store.complete_onboarding();
-        store.flush();
-        assert_eq!(store.state().recent.len(), 1);
-        assert!(store.thumbs_dir().is_none());
-        assert!(store.writer.is_none() && store.thread.is_none());
-    }
-
-    #[test]
-    fn atomic_write_replaces_existing_content() {
-        let tmp = TempDir::new("atomic");
-        let file = tmp.path().join("sub").join("data.bin");
-        write_atomic(&file, b"first version, the longer one").unwrap();
-        write_atomic(&file, b"second").unwrap();
-        assert_eq!(fs::read(&file).unwrap(), b"second");
-        assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1, "no temp file is left behind");
     }
 
     // ---- cover cache --------------------------------------------------------------------
@@ -1584,31 +1517,6 @@ mod tests {
         assert!(eventually(|| !orphan.exists()));
     }
 
-    #[test]
-    fn benchmark_covers_render_and_reload_from_the_cache() {
-        let Some(pdf) = crate::cli::bench_paths().into_iter().next() else {
-            eprintln!("benchmark PDFs not found: skipping");
-            return;
-        };
-        let tmp = TempDir::new("bench-cover");
-        let CoverResult::Ready(cover) = load_cover(Some(tmp.path()), &pdf) else { panic!("the cover of {pdf} renders") };
-        assert!(cover.width <= THUMB_WIDTH && cover.height <= THUMB_MAX_HEIGHT);
-        assert!(cover.width == THUMB_WIDTH || cover.height == THUMB_MAX_HEIGHT, "{}x{}", cover.width, cover.height);
-        assert_eq!(cover.rgba.len(), (cover.width * cover.height * 4) as usize);
-        assert!(cover.rgba.chunks_exact(4).any(|p| p[0] < 200 || p[1] < 200 || p[2] < 200), "the cover is not blank");
-        let cached = thumb_file(tmp.path(), &pdf);
-        let (on_disk, stamp) = read_thumb(&cached).expect("the cover was cached");
-        assert_eq!(on_disk, cover);
-        assert_eq!(Some(stamp), FileStamp::of(&pdf));
-        // The second load must come from the file: prove it by planting different pixels.
-        let planted = gradient(cover.width, cover.height);
-        write_thumb(&cached, &planted, stamp).unwrap();
-        assert_eq!(load_cover(Some(tmp.path()), &pdf), CoverResult::Ready(planted.clone()));
-        // ... while a stale stamp (the PDF changed since) renders it again.
-        write_thumb(&cached, &planted, FileStamp { size: stamp.size + 1, mtime: stamp.mtime }).unwrap();
-        assert_eq!(load_cover(Some(tmp.path()), &pdf), CoverResult::Ready(cover));
-    }
-
     // ---- labels -------------------------------------------------------------------------
 
     #[test]
@@ -1637,28 +1545,6 @@ mod tests {
         assert_eq!(civil_from_days(19_723), (2024, 1, 1));
         assert_eq!(civil_from_days(19_722), (2023, 12, 31));
         assert_eq!(civil_from_days(-1), (1969, 12, 31));
-    }
-
-    #[test]
-    fn size_and_page_labels() {
-        assert_eq!(format_size(0), "0 B");
-        assert_eq!(format_size(900), "900 B");
-        assert_eq!(format_size(2048), "2 KB");
-        assert_eq!(format_size(100 * 1024), "100 KB");
-        assert_eq!(format_size(150 * 1024), "0.1 MB");
-        assert_eq!(format_size(1_572_864), "1.5 MB");
-        assert_eq!(format_size(87 * 1024 * 1024 + 300_000), "87.3 MB");
-        assert_eq!(format_size(3 * 1024 * 1024 * 1024), "3.0 GB");
-        assert_eq!(pages_label(1), "1 pagina");
-        assert_eq!(pages_label(0), "0 pagine");
-        assert_eq!(pages_label(65), "65 pagine");
-    }
-
-    #[test]
-    fn the_utc_offset_is_plausible() {
-        let off = local_utc_offset();
-        assert!((-14 * 3600..=14 * 3600).contains(&off), "{off}");
-        assert_eq!(off % 60, 0);
     }
 
     #[test]

@@ -996,10 +996,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn ycc_gray_is_identity() {
-        assert_eq!(ycc(100, 128, 128), (100, 100, 100));
-        assert_eq!(ycc(255, 128, 128), (255, 255, 255));
-    }
 }

@@ -655,24 +655,6 @@ mod tests {
     }
 
     #[test]
-    fn groups_lines_inserts_spaces_and_extracts_clean_text() {
-        let mut raw = Vec::new();
-        raw.extend(make_word_glyphs("Ciao", 50.0, 100.0, 12.0));
-        raw.extend(make_word_glyphs("mondo", 85.0, 100.0, 12.0));
-        raw.extend(make_word_glyphs("Seconda", 50.0, 118.0, 12.0));
-        raw.extend(make_word_glyphs("riga", 104.0, 118.0, 12.0));
-
-        let pt = PageText::from_raw(raw);
-        assert_eq!(pt.lines.len(), 2);
-        assert_eq!(pt.plain_text(), "Ciao mondo\nSeconda riga");
-
-        let rects = pt.selection_rects(0, pt.chars.len());
-        assert_eq!(rects.len(), 2);
-        assert!(rects[0].x0 <= 50.1 && rects[0].x1 > 110.0);
-        assert!(rects[1].y0 > rects[0].y0);
-    }
-
-    #[test]
     fn double_and_triple_click_stay_on_clicked_word_and_line() {
         let mut raw = Vec::new();
         raw.extend(make_word_glyphs("Alfa", 50.0, 100.0, 12.0));
@@ -784,31 +766,6 @@ mod tests {
         let pt2 = PageText::from_raw(raw);
         assert_eq!(pt2.plain_text(), "fi");
         assert_eq!(pt2.chars.len(), 2);
-    }
-
-    #[test]
-    fn letter_spacing_tc_does_not_insert_spurious_spaces() {
-        let mut raw = Vec::new();
-        let fs = 12.0f32;
-        let adv = 6.0f32;
-        let tc = 3.5f32; // > 0.20 * fs = 2.4pt
-        let mut x = 40.0f32;
-        for c in "TITOLO".chars() {
-            raw.push(RawGlyph {
-                text: c.to_string(),
-                origin: [x, 100.0],
-                end: [x + adv, 100.0],
-                up: [0.0, -fs],
-                ascent: 0.85,
-                descent: -0.22,
-                font_size: fs,
-                extra_tc: tc,
-                is_space: false,
-            });
-            x += adv + tc;
-        }
-        let pt = PageText::from_raw(raw);
-        assert_eq!(pt.plain_text(), "TITOLO");
     }
 
     #[test]

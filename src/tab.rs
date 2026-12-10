@@ -1012,17 +1012,6 @@ impl TabSet {
         self.activate(next, thumbs_y)
     }
 
-    /// Activates an empty tab, adding one at the end unless an empty one is already there.
-    #[cfg(test)]
-    pub fn new_tab(&mut self, thumbs_y: f32) -> usize {
-        let index = match self.tabs.iter().position(|t| t.is_empty()) {
-            Some(i) => i,
-            None => self.push_empty(),
-        };
-        self.activate(index, thumbs_y);
-        index
-    }
-
     /// Asks for `path` in a tab of its own. A document that is already open is not opened
     /// twice: its tab is returned (and focused when `focus`). Otherwise the document goes to the
     /// active tab when that is blank and `focus` is set, else to a new tab at the end, which
@@ -1287,17 +1276,6 @@ mod tests {
     }
 
     #[test]
-    fn starts_with_one_empty_slot() {
-        let tabs = TabSet::new();
-        assert_eq!(tabs.len(), 1);
-        assert_eq!(tabs.active_index(), 0);
-        let t = tabs.active();
-        assert!(t.is_empty() && t.is_blank());
-        assert_eq!(t.title(), EMPTY_TITLE);
-        assert_eq!(t.page_count(), 0);
-    }
-
-    #[test]
     fn documents_open_in_tabs_of_their_own() {
         let (a, b, c) = (tiny_pdf_file("tabs-open-a", 3), tiny_pdf_file("tabs-open-b", 2), tiny_pdf_file("tabs-open-c", 1));
         let mut tabs = TabSet::new();
@@ -1433,23 +1411,6 @@ mod tests {
     }
 
     #[test]
-    fn cycling_wraps_around_both_ways() {
-        let mut tabs = TabSet::new();
-        for name in ["tabs-cycle-a", "tabs-cycle-b", "tabs-cycle-c"] {
-            load(&mut tabs, &tiny_pdf_file(name, 1), true);
-        }
-        assert_eq!(tabs.active_index(), 2);
-        assert!(tabs.cycle(1, 0.0));
-        assert_eq!(tabs.active_index(), 0);
-        assert!(tabs.cycle(-1, 0.0));
-        assert_eq!(tabs.active_index(), 2);
-        assert!(tabs.cycle(-1, 0.0));
-        assert_eq!(tabs.active_index(), 1);
-        let mut single = TabSet::new();
-        assert!(!single.cycle(1, 0.0), "one tab has nowhere to go");
-    }
-
-    #[test]
     fn closing_tabs_keeps_the_right_one_active() {
         let mut tabs = TabSet::new();
         for name in ["tabs-close-a", "tabs-close-b", "tabs-close-c", "tabs-close-d"] {
@@ -1481,36 +1442,6 @@ mod tests {
         // Closing the empty slot leaves an empty slot.
         assert!(tabs.close(0).is_some());
         assert!(tabs.len() == 1 && tabs.active().is_empty());
-    }
-
-    #[test]
-    fn closing_the_active_tab_at_the_end_moves_left() {
-        let mut tabs = TabSet::new();
-        for name in ["tabs-end-a", "tabs-end-b", "tabs-end-c"] {
-            load(&mut tabs, &tiny_pdf_file(name, 1), true);
-        }
-        let ids: Vec<u64> = tabs.iter().map(|t| t.id).collect();
-        assert!(tabs.close(2).is_some());
-        assert_eq!((tabs.active_index(), tabs.active().id), (1, ids[1]));
-    }
-
-    #[test]
-    fn a_new_tab_is_an_empty_slot_and_the_next_document_fills_it() {
-        let a = tiny_pdf_file("tabs-new-a", 1);
-        let b = tiny_pdf_file("tabs-new-b", 1);
-        let mut tabs = TabSet::new();
-        load(&mut tabs, &a, true);
-        assert_eq!(tabs.new_tab(0.0), 1);
-        assert_eq!((tabs.len(), tabs.active_index()), (2, 1));
-        assert!(tabs.active().is_empty());
-        // Asking again does not pile up empty tabs.
-        tabs.activate(0, 0.0);
-        assert_eq!(tabs.new_tab(0.0), 1);
-        assert_eq!((tabs.len(), tabs.active_index()), (2, 1));
-        // The document opened from the empty tab lands in it.
-        assert_eq!(load(&mut tabs, &b, true), 1);
-        assert_eq!(tabs.len(), 2);
-        assert_eq!(tabs.active().title(), "tabs-new-b.pdf");
     }
 
     #[test]

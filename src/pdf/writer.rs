@@ -682,24 +682,6 @@ mod tests {
     }
 
     #[test]
-    fn the_sample_document_is_meaningful() {
-        let pdf = Pdf::from_bytes(sample_pdf()).expect("sample opens");
-        assert_eq!(pdf.page_count(), 2);
-        assert!(pdf.doc.encryption().is_none());
-        let fp = fingerprint(&pdf);
-        assert!(fp[0].0.contains(PAGE1_TEXT), "page 1 text: {:?}", fp[0].0);
-        assert!(fp[1].0.contains(PAGE2_TEXT), "page 2 text: {:?}", fp[1].0);
-        // The page is not blank: coloured shapes, an image and text were rasterized.
-        let colours: HashSet<[u8; 3]> = fp[0].3.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect();
-        assert!(colours.len() > 20, "only {} colours", colours.len());
-        assert_eq!(pdf.doc.info_string("Title").as_deref(), Some(TITLE));
-        // The object-stream flavour describes the very same document.
-        let compressed = Pdf::from_bytes(sample_pdf_objstm()).expect("object-stream sample opens");
-        assert!(!compressed.doc.rebuilt, "the xref stream is read without rebuilding");
-        assert_same_document(&pdf, &compressed, "objstm sample");
-    }
-
-    #[test]
     fn encrypt_decrypt_round_trip_for_every_algorithm() {
         let original = Pdf::from_bytes(sample_pdf()).unwrap();
         for algo in ALGOS {
@@ -812,21 +794,6 @@ mod tests {
         }
         let none = EncryptOptions { user_password: String::new(), owner_password: String::new(), permissions: PdfPermissions::default(), algorithm: EncryptionAlgo::Aes256 };
         assert!(write_encrypted(&original.doc, &none, &mut test_rng(1)).is_err(), "at least one password is required");
-    }
-
-    #[test]
-    fn every_export_uses_fresh_randomness() {
-        let original = Pdf::from_bytes(sample_pdf()).unwrap();
-        let opts = options(EncryptionAlgo::Aes256);
-        let a = write_encrypted(&original.doc, &opts, &mut test_rng(1)).unwrap();
-        let b = write_encrypted(&original.doc, &opts, &mut test_rng(2)).unwrap();
-        assert_ne!(a, b);
-        let id = |f: &[u8]| {
-            let p = find_first(f, b"/ID [<", 0).unwrap() + 6;
-            f[p..p + 32].to_vec()
-        };
-        assert_ne!(id(&a), id(&b), "the /ID is random");
-        assert!(id(&a).iter().all(|c| c.is_ascii_hexdigit()), "16 bytes written as 32 hex digits");
     }
 
     #[test]

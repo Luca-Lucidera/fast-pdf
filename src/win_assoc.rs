@@ -11,17 +11,23 @@
 use std::path::Path;
 
 pub const PROG_ID: &str = "FPDF.Document";
+#[cfg(windows)]
 pub const APP_NAME: &str = "FPDF";
+#[cfg(windows)]
 pub const APP_DESCRIPTION: &str = "Visualizzatore PDF nativo veloce";
+#[cfg(windows)]
 pub const FILE_TYPE_NAME: &str = "Documento PDF";
+#[cfg(windows)]
 pub const CAPABILITIES_KEY: &str = r"Software\FPDF\Capabilities";
 
 /// Formats the `DefaultIcon` registry value (`<exe>,0`).
+#[cfg(any(windows, test))]
 pub fn format_icon_location(exe: &Path) -> String {
     format!("{},0", exe.to_string_lossy().replace('/', "\\"))
 }
 
 /// Formats the `shell\open\command` registry value (`"<exe>" "%1"`).
+#[cfg(any(windows, test))]
 pub fn format_open_command(exe: &Path) -> String {
     format!("\"{}\" \"%1\"", exe.to_string_lossy().replace('/', "\\"))
 }

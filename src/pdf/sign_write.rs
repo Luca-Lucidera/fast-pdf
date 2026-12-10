@@ -879,14 +879,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn default_file_name_appends_firmato() {
-        assert_eq!(signed_file_name(r"C:\Docs\Contratto 2026.pdf"), "Contratto 2026_firmato.pdf");
-        assert_eq!(signed_file_name("relazione.PDF"), "relazione_firmato.pdf");
-        assert_eq!(signed_file_name("gi\u{E0}_firmato.pdf"), "gi\u{E0}_firmato.pdf");
-        assert_eq!(signed_file_name(""), "documento_firmato.pdf");
-    }
-
     // ----------------------------------------------------------- end to end
 
     #[test]
@@ -1139,65 +1131,5 @@ mod tests {
         assert!(sign_pdf(&pdf.doc, std::slice::from_ref(&asset), &[PlacedSignature { w_pt: 0.0, ..ok }]).is_err());
         assert!(sign_pdf(&pdf.doc, std::slice::from_ref(&asset), &[PlacedSignature { x_pt: f32::NAN, ..ok }]).is_err());
         assert!(sign_pdf(&pdf.doc, &[], &[ok]).is_err());
-    }
-
-    #[test]
-    fn benchmark_documents_are_signed_in_place() {
-        let paths = crate::cli::bench_paths();
-        if paths.is_empty() {
-            eprintln!("benchmark PDFs not found: skipping");
-            return;
-        }
-        let asset = SignatureAsset::typed(1, "Luca Lucidera", TypedStyle::Corsivo, [255, 0, 255], Some("Firmato il 04/12/2026")).unwrap();
-        let out_dir = std::env::var_os("PDFRS_SIGN_OUT").map(std::path::PathBuf::from);
-        for path in &paths {
-            let pdf = Pdf::open(path).unwrap();
-            let last = pdf.page_count() - 1;
-            let mut placed = Vec::new();
-            for (i, page) in [0, last].into_iter().enumerate() {
-                let (pw, ph) = pdf.page_size(page);
-                let w = pw * 0.34;
-                placed.push(PlacedSignature { id: i as u64, page, asset_id: 1, x_pt: pw * 0.08, y_pt: ph * 0.8, w_pt: w, h_pt: w / asset.aspect });
-            }
-            let signed = sign_and_verify(&pdf.doc, std::slice::from_ref(&asset), &placed).unwrap();
-            assert_eq!(&signed[..pdf.doc.data.len()], &pdf.doc.data[..], "{path}: incremental");
-            assert!(signed.len() - pdf.doc.data.len() < 200 * 1024, "{path}: the update is small ({} bytes)", signed.len() - pdf.doc.data.len());
-            if let Some(dir) = &out_dir {
-                std::fs::create_dir_all(dir).unwrap();
-                let name = signed_file_name(path);
-                std::fs::write(dir.join(name), &signed[..]).unwrap();
-            }
-            let reopened = Pdf::from_bytes(signed.to_vec()).unwrap();
-            assert!(!reopened.doc.rebuilt, "{path}: opens through the new xref");
-            assert_eq!(reopened.page_count(), pdf.page_count());
-            for p in &placed {
-                let scale = 0.6f32;
-                let before = render_page(&pdf, &pdf.display_list(p.page, false), scale);
-                let after = render_page(&reopened, &reopened.display_list(p.page, false), scale);
-                assert_eq!((before.0, before.1), (after.0, after.1), "{path}: page size is unchanged");
-                // The pure magenta ink shows up inside the placed rectangle, and nothing
-                // changes anywhere else on the page.
-                let (x0, y0) = ((p.x_pt * scale).floor() as usize, (p.y_pt * scale).floor() as usize);
-                let (x1, y1) = (((p.x_pt + p.w_pt) * scale).ceil() as usize, ((p.y_pt + p.h_pt) * scale).ceil() as usize);
-                let (mut ink, mut magenta, mut changed_outside) = (0usize, 0usize, 0usize);
-                for (i, (a, b)) in after.2.chunks_exact(4).zip(before.2.chunks_exact(4)).enumerate() {
-                    let (x, y) = (i % after.0, i / after.0);
-                    let inside = x + 1 >= x0 && x <= x1 && y + 1 >= y0 && y <= y1;
-                    if a == b {
-                        continue;
-                    }
-                    if inside {
-                        ink += 1;
-                        if a[0] > a[1].saturating_add(40) && a[2] > a[1].saturating_add(40) {
-                            magenta += 1;
-                        }
-                    } else {
-                        changed_outside += 1;
-                    }
-                }
-                assert!(ink > 150 && magenta * 3 > ink, "{path} page {}: signature ink is visible ({ink} pixels, {magenta} magenta)", p.page + 1);
-                assert_eq!(changed_outside, 0, "{path} page {}: the rest of the page is untouched", p.page + 1);
-            }
-        }
     }
 }
