@@ -8,3 +8,4 @@ Terminal=false
 Categories=Office;Viewer;Graphics;
 MimeType=application/pdf;
 StartupWMClass=fpdf
+SingleMainWindow=true
