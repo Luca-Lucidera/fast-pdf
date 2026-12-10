@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! pdfrs — a native PDF viewer whose whole PDF stack is written from scratch on `std`.
 
 mod app_state;
@@ -14,11 +16,15 @@ mod tab;
 #[cfg(test)]
 mod tests;
 mod ui;
+mod win_assoc;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(code) = cli::run(&args) {
-        std::process::exit(code);
+    if cli::is_cli_mode(&args) {
+        sys::attach_parent_console();
+        if let Some(code) = cli::run(&args) {
+            std::process::exit(code);
+        }
     }
     ui::run();
 }

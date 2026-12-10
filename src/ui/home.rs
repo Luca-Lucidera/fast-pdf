@@ -674,16 +674,22 @@ fn render_home(viewer: &Viewer, theme: &Theme, window: &mut Window, cx: &mut Con
                         .flex_row()
                         .items_center()
                         .gap(px(12.0))
-                        .child(
-                            div()
-                                .size(px(36.0))
-                                .rounded(px(10.0))
-                                .bg(theme.accent)
+                        .child({
+                            let brand = div()
+                                .size(px(38.0))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(icon(icons::BOOK_OPEN, px(18.0), rgb(0xFFFFFF))),
-                        )
+                                .flex_shrink_0();
+                            if let Some(app_icon) = icons::app_icon_render_image(cx) {
+                                brand.child(img(app_icon).size(px(38.0)).object_fit(ObjectFit::Contain))
+                            } else {
+                                brand
+                                    .rounded(px(10.0))
+                                    .bg(theme.accent)
+                                    .child(icon(icons::BOOK_OPEN, px(18.0), rgb(0xFFFFFF)))
+                            }
+                        })
                         .child(
                             div()
                                 .flex()
@@ -694,7 +700,7 @@ fn render_home(viewer: &Viewer, theme: &Theme, window: &mut Window, cx: &mut Con
                                         .text_size(px(19.0))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(theme.ink)
-                                        .child("fast-pdf"),
+                                        .child("fpdf"),
                                 )
                                 .child(
                                     div()

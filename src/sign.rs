@@ -611,7 +611,7 @@ pub fn rasterize_signature(asset: &SignatureAsset, width: u32, height: u32) -> V
 }
 
 // ============================================================================
-// Persistence (`%LOCALAPPDATA%\fast-pdf\signatures.dat`)
+// Persistence (`%LOCALAPPDATA%\fpdf\signatures.dat`)
 // ============================================================================
 //
 // Little-endian binary file:
@@ -730,7 +730,7 @@ pub fn decode_signatures(data: &[u8]) -> Result<Vec<SignatureAsset>, String> {
     Ok(out)
 }
 
-/// Location of the signature library: `%LOCALAPPDATA%\fast-pdf\signatures.dat`
+/// Location of the signature library: `%LOCALAPPDATA%\fpdf\signatures.dat`
 /// (`PDFRS_SIGNATURES` overrides it, e.g. for tests).
 pub fn store_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("PDFRS_SIGNATURES").filter(|p| !p.is_empty()) {
@@ -742,7 +742,7 @@ pub fn store_path() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("USERPROFILE").filter(|p| !p.is_empty()).map(|h| PathBuf::from(h).join("AppData").join("Local")))
         .or_else(|| std::env::var_os("XDG_DATA_HOME").filter(|p| !p.is_empty()).map(PathBuf::from))
         .or_else(|| std::env::var_os("HOME").filter(|p| !p.is_empty()).map(|h| PathBuf::from(h).join(".local").join("share")))?;
-    Some(base.join("fast-pdf").join("signatures.dat"))
+    Some(base.join("fpdf").join("signatures.dat"))
 }
 
 /// Loads the saved signatures. A missing file is an empty library, not an error.
@@ -1150,7 +1150,7 @@ mod tests {
             return;
         }
         let p = store_path().expect("a per-user data folder exists");
-        assert!(p.ends_with(Path::new("fast-pdf").join("signatures.dat")), "{}", p.display());
+        assert!(p.ends_with(Path::new("fpdf").join("signatures.dat")), "{}", p.display());
         if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
             assert!(p.starts_with(local));
         }
