@@ -26,6 +26,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
   resolve-version:
@@ -38,7 +39,7 @@ jobs:
       prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Determine tag and version
         id: meta
@@ -79,25 +80,30 @@ jobs:
           - name: Windows x64
             os: windows-latest
             platform: windows-x64
+            rustflags: ""
           - name: Linux x64
             os: ubuntu-latest
             platform: linux-x64
+            rustflags: "-C link-arg=-fuse-ld=lld"
           - name: macOS arm64
             os: macos-latest
             platform: macos-arm64
+            rustflags: ""
+
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            lld \
             pkg-config \
-            cmake \
-            libasound2-dev \
             libfontconfig1-dev \
             libwayland-dev \
             libxkbcommon-dev \
@@ -106,21 +112,22 @@ jobs:
             libxcb-render0-dev \
             libxcb-shape0-dev \
             libxcb-xfixes0-dev \
-            libvulkan-dev \
-            libssl-dev \
-            libzstd-dev
+            libvulkan-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
-
-      - name: Run tests
-        run: cargo test --locked
+        with:
+          shared-key: "release"
+          cache-on-failure: true
 
       - name: Build release binary
         run: cargo build --release --locked
+
+      - name: Run tests (release profile)
+        run: cargo test --profile release --locked --no-fail-fast
 
       - name: Package Windows portable zip and Inno Setup installer
         if: runner.os == 'Windows'
@@ -204,7 +211,7 @@ jobs:
           rm -rf "$APP"
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.platform }}
           path: dist/*
@@ -216,7 +223,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download all release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true

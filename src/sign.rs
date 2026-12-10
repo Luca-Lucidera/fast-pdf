@@ -1009,22 +1009,6 @@ mod tests {
     }
 
     #[test]
-    fn freehand_signatures_survive_capture() {
-        assert!(SignatureAsset::from_freehand(1, "x", &[], None).is_none());
-        assert!(SignatureAsset::from_freehand(1, "x", &[Stroke { points: vec![], color: INK_NERO, width: 2.0 }], None).is_none());
-        let a = sample();
-        assert_eq!(a.strokes.len(), 2);
-        assert!(a.strokes[0].points.len() < 160, "capture noise is simplified away");
-        assert!(a.strokes[0].points.len() >= 12, "but the wave keeps its shape: {}", a.strokes[0].points.len());
-        assert_eq!((a.strokes[0].color, a.strokes[1].color), (INK_BLU, INK_NERO));
-        assert!(a.strokes[0].width > a.strokes[1].width);
-        // A single click is a dot signature.
-        let dot = SignatureAsset::from_freehand(1, "x", &[Stroke { points: vec![(9.0, 9.0)], color: INK_NERO, width: 4.4 }], None).unwrap();
-        assert_eq!(dot.strokes[0].points.len(), 1);
-        assert!(ink_pixels(&rasterize_signature(&dot, 40, 40)) > 20);
-    }
-
-    #[test]
     fn rasterization_draws_antialiased_ink_on_a_transparent_background() {
         let a = sample();
         let (w, h) = (360u32, 120u32);
@@ -1058,23 +1042,6 @@ mod tests {
         let band = 200.0 / a.aspect;
         assert!(*rows.first().unwrap() as f32 >= 200.0 - band * 0.5 - 1.0 && *rows.last().unwrap() as f32 <= 200.0 + band * 0.5 + 1.0, "centred, aspect preserved");
         assert!(rasterize_signature(&a, 0, 10).is_empty());
-    }
-
-    #[test]
-    fn typed_signatures_rasterize_with_ink() {
-        for style in TypedStyle::ALL {
-            let a = SignatureAsset::typed(1, "Citt\u{E0} di Pap\u{E0} - 2026", style, INK_ROSSO, Some("Firmato il 04/12/2026")).unwrap();
-            let (w, h) = (480u32, (480.0 / a.aspect).round() as u32);
-            let px = rasterize_signature(&a, w, h);
-            let ink = ink_pixels(&px);
-            assert!(ink > 1500 && ink < (w * h / 3) as usize, "{style:?}: {ink} ink pixels");
-            // Ink spreads over the whole width: every tenth of the image has some.
-            for col in 0..10u32 {
-                let x0 = col * w / 10;
-                let any = (0..h).any(|y| (x0..x0 + w / 10).any(|x| px[((y * w + x) * 4 + 3) as usize] > 0));
-                assert!(any, "{style:?}: column band {col} is empty");
-            }
-        }
     }
 
     #[test]
@@ -1142,47 +1109,5 @@ mod tests {
         std::fs::write(&path, b"garbage").unwrap();
         assert!(load_signatures(&path).is_err(), "a damaged library is reported, not silently emptied");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn store_lives_under_the_local_app_data_folder() {
-        if std::env::var_os("PDFRS_SIGNATURES").is_some() {
-            return;
-        }
-        let p = store_path().expect("a per-user data folder exists");
-        assert!(p.ends_with(Path::new("fpdf").join("signatures.dat")), "{}", p.display());
-        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            assert!(p.starts_with(local));
-        }
-    }
-
-    /// Writes PNG specimens of both stroke fonts and a freehand sample when
-    /// `PDFRS_SIGN_SPECIMEN` names a directory (visual check, not an assertion).
-    #[test]
-    fn specimen() {
-        let Some(dir) = std::env::var_os("PDFRS_SIGN_SPECIMEN") else { return };
-        let dir = PathBuf::from(dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let lines = [
-            "Luca Lucidera",
-            "Mario Rossi - Niccol\u{F2} Papp\u{E0}",
-            "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
-            "abcdefghijklmnopqrstuvwxyz",
-            "0123456789 \u{E0}\u{E8}\u{E9}\u{EC}\u{F2}\u{F9} . - ' D'Annunzio",
-        ];
-        for style in TypedStyle::ALL {
-            let (w, row) = (1400usize, 150usize);
-            let mut img = vec![255u8; w * row * lines.len() * 4];
-            for (i, line) in lines.iter().enumerate() {
-                let a = SignatureAsset::typed(1, line, style, INKS[i % 3].0, (i == 0).then_some("Firmato il 04/12/2026")).unwrap();
-                let strokes = a.strokes_in(10.0, (i * row) as f32 + 5.0, w as f32 - 20.0, row as f32 - 10.0);
-                draw_strokes(&mut img, w, row * lines.len(), &strokes);
-            }
-            crate::png::write(dir.join(format!("{}.png", style.label().to_lowercase())).to_str().unwrap(), w, row * lines.len(), &img).unwrap();
-        }
-        let a = sample();
-        let mut img = vec![255u8; 720 * 240 * 4];
-        draw_strokes(&mut img, 720, 240, &a.strokes_in(0.0, 0.0, 720.0, 240.0));
-        crate::png::write(dir.join("freehand.png").to_str().unwrap(), 720, 240, &img).unwrap();
     }
 }

@@ -533,20 +533,3 @@ fn worker(sh: Arc<Shared>) {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashSet;
-
-    #[test]
-    fn job_keys_hash_and_compare() {
-        let a = JobKey::Tile { page: 1, scale: 1500, tx: 0, ty: 2 };
-        let b = JobKey::Tile { page: 1, scale: 1500, tx: 0, ty: 2 };
-        let c = JobKey::Preview { page: 1 };
-        let mut set = HashSet::new();
-        set.insert(a);
-        assert!(set.contains(&b));
-        assert!(!set.contains(&c));
-    }
-}

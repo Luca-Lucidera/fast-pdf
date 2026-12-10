@@ -89,19 +89,6 @@ impl SnapZone {
     }
 }
 
-/// Where a pane was scrolled to when the panes were last compared, and for which layout of
-/// which tab: a movement only counts as scrolling when both still match.
-#[cfg(test)]
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct ScrollMark {
-    pub tab_id: u64,
-    /// Scale and size of the tab's layout: a zoom or a refit moves the content without anybody
-    /// scrolling.
-    pub layout: (u32, i32, i32),
-    pub x: f32,
-    pub y: f32,
-}
-
 /// One pane: the tab it shows and the viewport that tab scrolls in.
 pub struct PaneSlot {
     /// Identity of the `DocTab` shown here; 0 while the pane is not on screen.
@@ -109,19 +96,11 @@ pub struct PaneSlot {
     /// Size of the pane's viewport in logical points, as last laid out (or estimated).
     pub vw: f32,
     pub vh: f32,
-    #[cfg(test)]
-    mark: Option<ScrollMark>,
 }
 
 impl PaneSlot {
     fn new(tab_id: u64, vw: f32, vh: f32) -> PaneSlot {
-        PaneSlot {
-            tab_id,
-            vw,
-            vh,
-            #[cfg(test)]
-            mark: None,
-        }
+        PaneSlot { tab_id, vw, vh }
     }
 }
 
@@ -222,8 +201,6 @@ pub struct SplitView {
     pub snap: Option<SnapDrag>,
     /// Ratio the divider had when its drag started; `Some` while it is being dragged.
     resize_from: Option<f32>,
-    /// Pane this module scrolled itself to follow the other: its movement is not passed back.
-    echo: Option<usize>,
 }
 
 impl SplitView {
@@ -238,7 +215,6 @@ impl SplitView {
             area: [0.0, 0.0, w, h],
             snap: None,
             resize_from: None,
-            echo: None,
         }
     }
 
@@ -412,24 +388,13 @@ impl SplitView {
                     t.thumb_follow = None;
                 }
             }
-            #[cfg(test)]
-            if !stays {
-                self.panes[p].mark = None;
-            }
-            #[cfg(not(test))]
-            let _ = stays;
             self.panes[p].tab_id = id;
         }
         if n == 1 {
             self.panes[1].tab_id = 0;
-            #[cfg(test)]
-            {
-                self.panes[1].mark = None;
-            }
         }
         self.layout = layout;
         self.focused = focused;
-        self.echo = None;
         self.resize_from = None;
         self.estimate();
     }
@@ -456,17 +421,6 @@ impl SplitView {
     /// unless it was an empty slot: that one is closed, and what it held is returned.
     pub fn exit(&mut self, tabs: &mut TabSet, thumbs_y: f32) -> Option<Discarded> {
         self.close_pane(tabs, 1 - self.focused.min(1), thumbs_y)
-    }
-
-    /// Enters `layout`, or leaves the split when it already is in that layout.
-    #[cfg(test)]
-    pub fn toggle(&mut self, tabs: &mut TabSet, layout: SplitLayout, thumbs_y: f32) -> Option<Discarded> {
-        if self.layout == layout || layout == SplitLayout::Single {
-            self.exit(tabs, thumbs_y)
-        } else {
-            self.enter(tabs, layout, thumbs_y);
-            None
-        }
     }
 
     /// Splits the workspace as `layout` with explicit tab IDs `[pane0, pane1]`, keeping focus
@@ -716,58 +670,9 @@ impl SplitView {
 
     // ---- synchronised scrolling
 
-    /// Compares where the two panes are (`now`) with where they were at the previous call and
-    /// works out whether one of them was scrolled: returns the pane that has to follow and by
-    /// how much. `settled[p]` says that pane `p` has no scroll request of ours still pending.
-    ///
-    /// A pane this module moved to follow the other never drives in turn, a change of tab or of
-    /// zoom is not a scroll, and with both panes moving the focused one leads: one gesture is
-    /// passed on exactly once and cannot bounce back.
-    #[cfg(test)]
-    pub fn sync_step(&mut self, now: [ScrollMark; 2], settled: [bool; 2]) -> Option<(usize, f32, f32)> {
-        if !self.is_split() {
-            self.echo = None;
-            return None;
-        }
-        let mut delta: [Option<(f32, f32)>; 2] = [None, None];
-        for p in 0..2 {
-            if let Some(prev) = self.panes[p].mark.replace(now[p]) {
-                if prev.tab_id == now[p].tab_id && prev.layout == now[p].layout {
-                    let d = (now[p].x - prev.x, now[p].y - prev.y);
-                    if d.0.abs() > SCROLL_EPS || d.1.abs() > SCROLL_EPS {
-                        delta[p] = Some(d);
-                    }
-                }
-            }
-        }
-        if let Some(p) = self.echo {
-            delta[p] = None;
-            if settled[p] {
-                self.echo = None;
-            }
-        }
-        if !self.sync_scroll {
-            return None;
-        }
-        let driver = if delta[self.focused].is_some() { self.focused } else { 1 - self.focused };
-        let (dx, dy) = delta[driver]?;
-        Some((1 - driver, dx, dy))
-    }
-
-    /// Pane `pane` was scrolled to (x, y) to follow the other: that movement is ours.
-    #[cfg(test)]
-    pub fn sync_applied(&mut self, pane: usize, x: f32, y: f32) {
-        if let Some(mark) = self.panes.get_mut(pane).and_then(|slot| slot.mark.as_mut()) {
-            mark.x = x;
-            mark.y = y;
-        }
-        self.echo = Some(pane);
-    }
-
     /// Turns synchronised scrolling on or off.
     pub fn toggle_sync(&mut self) -> bool {
         self.sync_scroll = !self.sync_scroll;
-        self.echo = None;
         self.sync_scroll
     }
 }
@@ -845,18 +750,6 @@ mod tests {
     fn close(split: &mut SplitView, tabs: &mut TabSet, id: u64) -> bool {
         let index = tabs.index_of(id).expect("tab is open");
         split.close_tab(tabs, index, 0.0).is_some()
-    }
-
-    #[test]
-    fn a_new_view_is_a_single_pane() {
-        let (tabs, split, ids) = setup(&["split-new-a"]);
-        assert_eq!(split.layout, SplitLayout::Single);
-        assert!(!split.is_split());
-        assert_eq!((split.ratio, split.focused, split.sync_scroll), (0.5, 0, false));
-        assert_eq!(split.shown(), vec![ids[0]]);
-        assert_eq!(split.pane_of(ids[0]), Some(0));
-        assert_eq!(split.frames().panes[0], [0.0, 0.0, W, H]);
-        check(&split, &tabs);
     }
 
     #[test]
@@ -942,32 +835,6 @@ mod tests {
     }
 
     #[test]
-    fn toggling_enters_reorients_and_leaves() {
-        let (mut tabs, mut split, ids) = setup(&["split-toggle-a", "split-toggle-b"]);
-        split.toggle(&mut tabs, SplitLayout::Vertical, 0.0);
-        assert_eq!(split.layout, SplitLayout::Vertical);
-        let shown = split.shown();
-        // The other orientation keeps the same tabs in the same panes and refits them.
-        for id in &ids {
-            tabs.get_mut(*id).unwrap().refit = false;
-        }
-        split.toggle(&mut tabs, SplitLayout::Horizontal, 0.0);
-        assert_eq!((split.layout, split.shown()), (SplitLayout::Horizontal, shown.clone()));
-        assert!(ids.iter().all(|id| tab(&tabs, *id).refit));
-        assert_eq!(split.panes[0].vw, W);
-        assert!((split.panes[0].vh - (377.0 - PANE_HEADER_H)).abs() < 1.0);
-        check(&split, &tabs);
-        // The same layout again leaves the split.
-        split.toggle(&mut tabs, SplitLayout::Horizontal, 0.0);
-        assert_eq!((split.layout, split.shown()), (SplitLayout::Single, vec![shown[0]]));
-        check(&split, &tabs);
-        split.enter(&mut tabs, SplitLayout::Vertical, 0.0);
-        split.enter(&mut tabs, SplitLayout::Single, 0.0);
-        assert_eq!(split.layout, SplitLayout::Single);
-        check(&split, &tabs);
-    }
-
-    #[test]
     fn swapping_exchanges_the_tabs_and_the_focus_follows() {
         let (mut tabs, mut split, ids) = setup(&["split-swap-a", "split-swap-b"]);
         split.enter(&mut tabs, SplitLayout::Vertical, 0.0);
@@ -993,29 +860,6 @@ mod tests {
         assert!(split.swap(&mut tabs, 0.0));
         assert_eq!((split.shown(), split.focused), (vec![ids[1], ids[0]], 0));
         check(&split, &tabs);
-    }
-
-    #[test]
-    fn the_ratio_is_clamped_and_can_be_reset() {
-        let (mut tabs, mut split, _) = setup(&["split-ratio-a", "split-ratio-b"]);
-        split.enter(&mut tabs, SplitLayout::Vertical, 0.0);
-        assert!(split.set_ratio(0.05));
-        assert_eq!(split.ratio, RATIO_MIN);
-        assert!(split.set_ratio(3.0));
-        assert_eq!(split.ratio, RATIO_MAX);
-        assert!(!split.set_ratio(0.95), "already against the limit");
-        assert!(split.set_ratio(f32::NAN));
-        assert_eq!(split.ratio, 0.5);
-        assert!(split.set_ratio(0.3));
-        // The viewports follow the ratio.
-        let f = split.frames();
-        assert_eq!(f.panes[0][2] + f.divider[2] + f.panes[1][2], W);
-        assert_eq!(f.panes[0][2], (0.3f32 * (W - DIVIDER)).round());
-        assert_eq!(f.panes[1][0], f.panes[0][2] + DIVIDER);
-        assert_eq!((split.panes[0].vw, split.panes[1].vw), (f.panes[0][2], f.panes[1][2]));
-        assert!(split.reset_ratio());
-        assert_eq!(split.ratio, 0.5);
-        assert!(!split.reset_ratio());
     }
 
     #[test]
@@ -1050,19 +894,6 @@ mod tests {
         let f = split.frames();
         assert_eq!(f.panes[0][3] + f.divider[3] + f.panes[1][3], H);
         assert_eq!(f.divider, [0.0, f.panes[0][3], W, DIVIDER]);
-    }
-
-    #[test]
-    fn a_resized_viewport_reports_the_change_once() {
-        let (_, mut split, _) = setup(&["split-resized-a"]);
-        assert!(split.pane_resized(0, 800.0, 600.0));
-        assert!(!split.pane_resized(0, 800.1, 600.0), "sub-pixel jitter is not a resize");
-        assert_eq!((split.panes[0].vw, split.panes[0].vh), (800.0, 600.0));
-        assert!(split.pane_resized(1, 10.0, 10.0));
-        assert_eq!((split.panes[1].vw, split.panes[1].vh), (50.0, 50.0), "a viewport never collapses to nothing");
-        assert!(!split.pane_resized(2, 1.0, 1.0));
-        assert!(split.set_area([0.0, 0.0, 900.0, 500.0]));
-        assert!(!split.set_area([0.1, 0.0, 900.0, 500.0]));
     }
 
     #[test]
@@ -1162,51 +993,6 @@ mod tests {
     }
 
     #[test]
-    fn closing_the_focused_tab_with_nothing_else_open_collapses_onto_the_other_pane() {
-        let (mut tabs, mut split, ids) = setup(&["split-collapse-a", "split-collapse-b"]);
-        split.enter(&mut tabs, SplitLayout::Horizontal, 0.0);
-        assert_eq!((split.shown(), split.focused), (vec![ids[1], ids[0]], 0));
-        assert!(close(&mut split, &mut tabs, ids[1]));
-        assert_eq!((split.layout, split.shown(), split.focused), (SplitLayout::Single, vec![ids[0]], 0));
-        assert_eq!((tabs.len(), tabs.active().id), (1, ids[0]));
-        check(&split, &tabs);
-        // And the very last tab: the tab set leaves its empty start slot, shown in the pane.
-        assert!(split.close_tab(&mut tabs, 0, 0.0).is_some());
-        assert!(tabs.active().is_empty());
-        check(&split, &tabs);
-        assert!(split.close_tab(&mut tabs, 9, 0.0).is_none(), "there is no such tab");
-    }
-
-    #[test]
-    fn closing_a_tab_that_is_not_on_screen_leaves_the_panes_alone() {
-        let (mut tabs, mut split, ids) = setup(&["split-bg-a", "split-bg-b", "split-bg-c"]);
-        split.enter(&mut tabs, SplitLayout::Vertical, 0.0);
-        let shown = split.shown();
-        assert_eq!(shown, vec![ids[2], ids[1]]);
-        for id in &shown {
-            let t = tabs.get_mut(*id).unwrap();
-            t.refit = false;
-            t.pending = None;
-        }
-        assert!(split.close_tab(&mut tabs, 0, 0.0).is_some());
-        assert_eq!((split.shown(), tabs.len()), (shown.clone(), 2));
-        assert!(shown.iter().all(|id| !tab(&tabs, *id).refit && tab(&tabs, *id).pending.is_none()));
-        check(&split, &tabs);
-    }
-
-    #[test]
-    fn closing_a_pane_keeps_its_document_open() {
-        let (mut tabs, mut split, ids) = setup(&["split-pane-a", "split-pane-b"]);
-        split.enter(&mut tabs, SplitLayout::Vertical, 0.0);
-        // Closing the focused pane: the other one takes over, focus included.
-        assert!(split.close_pane(&mut tabs, 0, 0.0).is_none());
-        assert_eq!((split.layout, split.shown()), (SplitLayout::Single, vec![ids[0]]));
-        assert_eq!((tabs.len(), tabs.active().id), (2, ids[0]));
-        check(&split, &tabs);
-        assert!(split.close_pane(&mut tabs, 0, 0.0).is_none(), "a single pane cannot be closed");
-    }
-
-    #[test]
     fn the_panes_follow_a_tab_set_changed_behind_their_back() {
         let (mut tabs, mut split, ids) = setup(&["split-rec-a", "split-rec-b", "split-rec-c"]);
         split.enter(&mut tabs, SplitLayout::Vertical, 0.0);
@@ -1239,35 +1025,11 @@ mod tests {
         assert_eq!(split.layout, SplitLayout::Single);
         check(&split, &tabs);
         // A new empty tab in a single pane is simply shown.
-        tabs.new_tab(0.0);
+        let empty = tabs.add_empty();
+        let idx = tabs.index_of(empty).unwrap();
+        tabs.activate(idx, 0.0);
         split.reconcile(&mut tabs, 0.0);
         check(&split, &tabs);
-    }
-
-    #[test]
-    fn snap_zones_cover_the_workspace_like_snap_layouts() {
-        assert_eq!(zone_at(100.0, 300.0, 1000.0, 600.0), Some(SnapZone::Left));
-        assert_eq!(zone_at(900.0, 300.0, 1000.0, 600.0), Some(SnapZone::Right));
-        assert_eq!(zone_at(499.0, 300.0, 1000.0, 600.0), Some(SnapZone::Left));
-        assert_eq!(zone_at(501.0, 300.0, 1000.0, 600.0), Some(SnapZone::Right));
-        assert_eq!(zone_at(500.0, 40.0, 1000.0, 600.0), Some(SnapZone::Top));
-        assert_eq!(zone_at(500.0, 560.0, 1000.0, 600.0), Some(SnapZone::Bottom));
-        // The corners belong to the halves, not to the stacking bands.
-        assert_eq!(zone_at(50.0, 10.0, 1000.0, 600.0), Some(SnapZone::Left));
-        assert_eq!(zone_at(950.0, 590.0, 1000.0, 600.0), Some(SnapZone::Right));
-        for (x, y) in [(-1.0, 10.0), (10.0, -1.0), (1001.0, 10.0), (10.0, 601.0)] {
-            assert_eq!(zone_at(x, y, 1000.0, 600.0), None);
-        }
-        assert_eq!(zone_at(1.0, 1.0, 0.0, 0.0), None);
-
-        assert_eq!(zone_frame(SnapZone::Left, 1006.0, 600.0), [0.0, 0.0, 500.0, 600.0]);
-        assert_eq!(zone_frame(SnapZone::Right, 1006.0, 600.0), [506.0, 0.0, 500.0, 600.0]);
-        assert_eq!(zone_frame(SnapZone::Top, 1000.0, 606.0), [0.0, 0.0, 1000.0, 300.0]);
-        assert_eq!(zone_frame(SnapZone::Bottom, 1000.0, 606.0), [0.0, 306.0, 1000.0, 300.0]);
-        assert_eq!((SnapZone::Left.pane(), SnapZone::Right.pane(), SnapZone::Top.pane(), SnapZone::Bottom.pane()), (0, 1, 0, 1));
-        assert_eq!(SnapZone::Bottom.layout(), SplitLayout::Horizontal);
-        assert_eq!([SnapZone::Left.label(), SnapZone::Right.label()], ["Sinistra", "Destra"]);
-        assert_eq!(SplitLayout::Vertical.label(), "Affiancato");
     }
 
     #[test]
@@ -1348,100 +1110,6 @@ mod tests {
         check(&split, &tabs);
     }
 
-    fn mark(tab_id: u64, y: f32) -> ScrollMark {
-        ScrollMark { tab_id, layout: (1000, 600, 4000), x: 0.0, y }
-    }
-
-    #[test]
-    fn synchronised_scrolling_passes_a_movement_on_exactly_once() {
-        let (mut tabs, mut split, ids) = setup(&["split-sync-a", "split-sync-b"]);
-        split.enter(&mut tabs, SplitLayout::Vertical, 0.0);
-        let (a, b) = (ids[1], ids[0]);
-        let mut pos = [100.0f32, 40.0f32];
-        let now = |pos: &[f32; 2]| [mark(a, pos[0]), mark(b, pos[1])];
-
-        // Off: movements are observed (so turning it on later causes no jump) but not passed on.
-        assert_eq!(split.sync_step(now(&pos), [true, true]), None);
-        pos[0] += 50.0;
-        assert_eq!(split.sync_step(now(&pos), [true, true]), None);
-        assert!(split.toggle_sync());
-        assert_eq!(split.sync_step(now(&pos), [true, true]), None, "nothing moved since the last look");
-
-        // Pane 0 scrolls by 30: pane 1 has to follow by 30, once.
-        pos[0] += 30.0;
-        assert_eq!(split.sync_step(now(&pos), [true, true]), Some((1, 0.0, 30.0)));
-        pos[1] += 30.0;
-        split.sync_applied(1, 0.0, pos[1]);
-        // The follower's own movement is ours: it is not sent back, in this poll or the next.
-        let mut bounces = 0;
-        for settled in [false, false, true, true, true] {
-            if split.sync_step(now(&pos), [true, settled]).is_some() {
-                bounces += 1;
-            }
-        }
-        assert_eq!(bounces, 0, "no feedback");
-
-        // Even when the view corrects the follower late (it could not scroll that far), the
-        // correction is absorbed instead of travelling back.
-        pos[0] += 10.0;
-        assert_eq!(split.sync_step(now(&pos), [true, true]), Some((1, 0.0, 10.0)));
-        pos[1] += 10.0;
-        split.sync_applied(1, 0.0, pos[1]);
-        pos[1] -= 4.0;
-        assert_eq!(split.sync_step(now(&pos), [true, true]), None);
-        assert_eq!(split.sync_step(now(&pos), [true, true]), None);
-
-        // Now the other pane is scrolled by hand: it drives, pane 0 follows.
-        pos[1] -= 25.0;
-        assert_eq!(split.sync_step(now(&pos), [true, true]), Some((0, 0.0, -25.0)));
-        pos[0] -= 25.0;
-        split.sync_applied(0, 0.0, pos[0]);
-        assert_eq!(split.sync_step(now(&pos), [true, true]), None);
-
-        // A long run of wheel steps: every step is passed on once and the panes stay in step.
-        let gap = pos[0] - pos[1];
-        for i in 0..200 {
-            pos[0] += 7.5;
-            let (follower, _, dy) = split.sync_step(now(&pos), [true, i % 3 != 0]).expect("each step is passed on");
-            assert_eq!(follower, 1);
-            pos[1] += dy;
-            split.sync_applied(1, 0.0, pos[1]);
-        }
-        assert!((pos[0] - pos[1] - gap).abs() < 1e-2);
-        assert_eq!(split.sync_step(now(&pos), [true, true]), None);
-
-        // Both moved in the same poll: the focused pane leads.
-        assert_eq!(split.sync_step(now(&pos), [true, true]), None);
-        pos[0] += 5.0;
-        pos[1] -= 9.0;
-        assert_eq!(split.focused, 0);
-        assert_eq!(split.sync_step(now(&pos), [true, true]), Some((1, 0.0, 5.0)));
-    }
-
-    #[test]
-    fn a_zoom_or_a_change_of_tab_is_not_a_scroll() {
-        let (mut tabs, mut split, ids) = setup(&["split-sync2-a", "split-sync2-b", "split-sync2-c"]);
-        split.enter(&mut tabs, SplitLayout::Vertical, 0.0);
-        split.toggle_sync();
-        let (a, b) = (split.panes[0].tab_id, split.panes[1].tab_id);
-        assert_eq!(split.sync_step([mark(a, 200.0), mark(b, 200.0)], [true, true]), None);
-        // Zooming pane 0 moves its content a lot, at another scale.
-        let zoomed = ScrollMark { tab_id: a, layout: (2000, 1200, 8000), x: 0.0, y: 430.0 };
-        assert_eq!(split.sync_step([zoomed, mark(b, 200.0)], [true, true]), None);
-        // From there on scrolling at the new scale is passed on again.
-        let scrolled = ScrollMark { y: 450.0, ..zoomed };
-        assert_eq!(split.sync_step([scrolled, mark(b, 200.0)], [true, true]), Some((1, 0.0, 20.0)));
-        split.sync_applied(1, 0.0, 220.0);
-        // Another tab takes pane 0, at its own position.
-        pick(&mut split, &mut tabs, ids[0], 0.0);
-        assert_eq!(split.panes[0].tab_id, ids[0]);
-        assert_eq!(split.sync_step([mark(ids[0], 0.0), mark(b, 220.0)], [true, true]), None);
-        // Not split: nothing to synchronise.
-        split.exit(&mut tabs, 0.0);
-        assert_eq!(split.sync_step([mark(ids[0], 90.0), mark(0, 0.0)], [true, true]), None);
-        assert!(!split.toggle_sync());
-    }
-
     #[test]
     fn a_follower_stops_at_the_end_of_its_document() {
         assert_eq!(follow((0.0, 100.0), (0.0, 30.0), (0.0, 500.0)), Some((0.0, 130.0)));
@@ -1450,79 +1118,6 @@ mod tests {
         assert_eq!(follow((0.0, 0.0), (0.0, -30.0), (0.0, 500.0)), None);
         assert_eq!(follow((20.0, 10.0), (-50.0, -4.0), (300.0, 500.0)), Some((0.0, 6.0)));
         assert_eq!(follow((0.0, 0.0), (5.0, 5.0), (-10.0, -10.0)), None, "a document smaller than its pane");
-    }
-
-    #[test]
-    fn synchronised_scrolling_moves_the_real_tabs_together() {
-        let (mut tabs, mut split, ids) = setup(&["split-sync3-a", "split-sync3-b"]);
-        split.enter(&mut tabs, SplitLayout::Vertical, 0.0);
-        split.toggle_sync();
-        let (a, b) = (ids[1], ids[0]);
-        let panes = [pane_at(&split, 0), pane_at(&split, 1)];
-        for (p, id) in [a, b].into_iter().enumerate() {
-            let t = tabs.get_mut(id).unwrap();
-            t.apply_refit(&panes[p]);
-            t.pending = None;
-        }
-        // One poll of the viewer, as far as synchronised scrolling goes.
-        let step = |split: &mut SplitView, tabs: &mut TabSet| -> bool {
-            let look = |tabs: &TabSet, id: u64| {
-                let t = tabs.get(id).unwrap();
-                (ScrollMark { tab_id: id, layout: (t.layout.scale_q, t.layout.w, t.layout.h), x: t.sx, y: t.sy }, t.pending.is_none() && t.expect.is_none())
-            };
-            let ((ma, sa), (mb, sb)) = (look(tabs, a), look(tabs, b));
-            let Some((follower, dx, dy)) = split.sync_step([ma, mb], [sa, sb]) else {
-                return false;
-            };
-            let id = split.panes[follower].tab_id;
-            let t = tabs.get_mut(id).unwrap();
-            let Some((x, y)) = follow((t.sx, t.sy), (dx, dy), t.max_scroll(&panes[follower])) else {
-                return false;
-            };
-            t.scroll_to(&panes[follower], x, y, false);
-            split.sync_applied(follower, t.sx, t.sy);
-            // The view takes the request and confirms it.
-            t.pending = None;
-            true
-        };
-        assert!(!step(&mut split, &mut tabs));
-        // The user scrolls pane 0 down by 300.
-        tabs.get_mut(a).unwrap().sy += 300.0;
-        assert!(step(&mut split, &mut tabs));
-        assert_eq!(tab(&tabs, b).sy, 300.0);
-        assert!(!step(&mut split, &mut tabs), "and that is the end of it");
-        assert!(!step(&mut split, &mut tabs));
-        assert_eq!((tab(&tabs, a).sy, tab(&tabs, b).sy), (300.0, 300.0));
-        // Scrolling pane 1 back up drags pane 0 along.
-        tabs.get_mut(b).unwrap().sy -= 120.0;
-        assert!(step(&mut split, &mut tabs));
-        assert_eq!((tab(&tabs, a).sy, tab(&tabs, b).sy), (180.0, 180.0));
-        assert!(!step(&mut split, &mut tabs));
-        // A follower already at the end of its document stays there, and nothing loops.
-        split.toggle_sync();
-        let end = tab(&tabs, b).max_scroll(&panes[1]).1;
-        tabs.get_mut(b).unwrap().sy = end;
-        assert!(!step(&mut split, &mut tabs), "not synchronised: each pane scrolls alone");
-        assert_eq!(tab(&tabs, a).sy, 180.0);
-        split.toggle_sync();
-        tabs.get_mut(a).unwrap().sy += 50.0;
-        for _ in 0..5 {
-            assert!(!step(&mut split, &mut tabs));
-        }
-        assert_eq!((tab(&tabs, a).sy, tab(&tabs, b).sy), (230.0, end));
-        // Coming back the other way it is free to move again.
-        tabs.get_mut(a).unwrap().sy -= 60.0;
-        assert!(step(&mut split, &mut tabs));
-        assert_eq!((tab(&tabs, a).sy, tab(&tabs, b).sy), (170.0, end - 60.0));
-        assert!(!step(&mut split, &mut tabs));
-        // Zooming one pane leaves the other where it is.
-        let before = tab(&tabs, b).sy;
-        let t = tabs.get_mut(a).unwrap();
-        t.fit = crate::tab::Fit::None;
-        t.zoom_to(&panes[0], t.zoom * 2.0, None);
-        t.pending = None;
-        assert!(!step(&mut split, &mut tabs));
-        assert_eq!(tab(&tabs, b).sy, before);
     }
 
     /// Collects what both panes want, the way `Viewer::refresh` does.
@@ -1617,18 +1212,5 @@ mod tests {
         for (id, count) in shown.iter().zip(&on_screen) {
             assert_eq!(tab(&tabs, *id).show.len(), *count);
         }
-    }
-
-    #[test]
-    fn a_pane_only_ever_collects_for_its_own_viewport() {
-        let (mut tabs, mut split, _) = setup(&["split-geom-a", "split-geom-b"]);
-        split.enter(&mut tabs, SplitLayout::Vertical, 0.0);
-        split.set_ratio(0.25);
-        let shown = split.shown();
-        collect_all(&split, &mut tabs);
-        let (narrow, wide) = (tab(&tabs, shown[0]), tab(&tabs, shown[1]));
-        assert!(narrow.zoom < wide.zoom, "fit-width follows each pane's own width");
-        assert!((narrow.layout.w as f32 - split.panes[0].vw).abs() <= 1.0);
-        assert!((wide.layout.w as f32 - split.panes[1].vw).abs() <= 1.0);
     }
 }

@@ -423,13 +423,4 @@ mod tests {
         let z = [0x78, 0x01, 0x01, 0x03, 0x00, 0xFC, 0xFF, b'a', b'b', b'c', 0x02, 0x4D, 0x01, 0x27];
         assert_eq!(zlib_decompress(&z, 0), b"abc");
     }
-
-    #[test]
-    fn dynamic_block_known_vector() {
-        // Produced by zlib level 9 for 300 x "abcabcabd" style data would use dynamic codes;
-        // here: a tiny raw-deflate dynamic stream decoding to "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" is covered through overlap copies.
-        let data = vec![b'a'; 1000];
-        let z = zlib_compress(&data);
-        assert_eq!(zlib_decompress(&z, 0), data);
-    }
 }

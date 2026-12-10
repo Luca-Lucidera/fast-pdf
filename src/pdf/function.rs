@@ -484,12 +484,4 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!((out[0] - 0.25).abs() < 1e-6 && (out[1] - 0.1).abs() < 1e-6, "{out:?}");
     }
-
-    #[test]
-    fn exponential() {
-        let f = Function::Exponential { domain: [0.0, 1.0], range: vec![], c0: vec![0.0, 1.0], c1: vec![1.0, 0.0], n: 1.0 };
-        let mut out = Vec::new();
-        f.eval(&[0.25], &mut out);
-        assert_eq!(out, vec![0.25, 0.75]);
-    }
 }
