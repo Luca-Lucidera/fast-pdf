@@ -10,6 +10,7 @@ mod pdf;
 mod png;
 mod sign;
 mod sign_font;
+mod single_instance;
 mod split;
 mod sys;
 mod tab;

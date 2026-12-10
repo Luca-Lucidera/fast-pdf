@@ -26,6 +26,7 @@ use crate::cli;
 use crate::engine::{DocState, Engine, JobKey, Msg, Waker};
 use crate::gfx;
 use crate::pdf::document::OpenError;
+use crate::single_instance::{self, AcquireOutcome};
 use crate::split::{self, DIVIDER, PANE_HEADER_H, SplitLayout, SplitView};
 use crate::sys;
 use crate::tab::{Discarded, DocTab, Fit, Opening, Pane, TabSet};
@@ -99,8 +100,7 @@ struct LaunchConfig {
 }
 
 impl LaunchConfig {
-    fn from_args() -> Self {
-        let args: Vec<String> = std::env::args().skip(1).collect();
+    fn from_args_slice(args: &[String]) -> Self {
         let mut cfg = LaunchConfig {
             pdfs: Vec::new(),
             snap_out: None,
@@ -109,40 +109,88 @@ impl LaunchConfig {
         };
         let mut i = 0;
         while i < args.len() {
-            match args[i].as_str() {
-                "--snap" if i + 1 < args.len() => {
-                    cfg.snap_out = Some(args[i + 1].clone());
-                    i += 2;
-                }
-                "--scene" if i + 1 < args.len() => {
-                    cfg.scene = Some(args[i + 1].clone());
-                    i += 2;
-                }
-                "--size" if i + 1 < args.len() => {
-                    if let Some((w, h)) = args[i + 1].split_once('x') {
-                        if let (Ok(w), Ok(h)) = (w.parse::<f32>(), h.parse::<f32>()) {
-                            cfg.size = (w.clamp(860.0, 3840.0), h.clamp(520.0, 2160.0));
-                        }
+            let a = args[i].as_str();
+            if a == "--snap" && i + 1 < args.len() {
+                cfg.snap_out = Some(args[i + 1].clone());
+                i += 2;
+            } else if let Some(v) = a.strip_prefix("--snap=") {
+                cfg.snap_out = Some(v.to_string());
+                i += 1;
+            } else if a == "--scene" && i + 1 < args.len() {
+                cfg.scene = Some(args[i + 1].clone());
+                i += 2;
+            } else if let Some(v) = a.strip_prefix("--scene=") {
+                cfg.scene = Some(v.to_string());
+                i += 1;
+            } else if a == "--size" && i + 1 < args.len() {
+                if let Some((w, h)) = args[i + 1].split_once('x') {
+                    if let (Ok(w), Ok(h)) = (w.parse::<f32>(), h.parse::<f32>()) {
+                        cfg.size = (w.clamp(860.0, 3840.0), h.clamp(520.0, 2160.0));
                     }
-                    i += 2;
                 }
-                "--settle" => {
-                    i += 1;
+                i += 2;
+            } else if a == "--settle" {
+                i += 1;
+            } else if !a.starts_with("--") {
+                let candidate = single_instance::decode_file_url(a).unwrap_or_else(|| a.to_string());
+                if candidate.to_ascii_lowercase().ends_with(".pdf") {
+                    cfg.pdfs.push(candidate);
                 }
-                a if !a.starts_with("--") && a.to_ascii_lowercase().ends_with(".pdf") => {
-                    cfg.pdfs.push(a.to_string());
-                    i += 1;
-                }
-                _ => {
-                    i += 1;
-                }
+                i += 1;
+            } else {
+                i += 1;
             }
         }
         cfg
     }
 }
 
-type OpenUrlQueue = Arc<Mutex<(Vec<String>, Option<Waker>)>>;
+#[derive(Default)]
+struct ExternalOpenState {
+    paths: Vec<String>,
+    activate: bool,
+    waker: Option<Waker>,
+}
+
+#[derive(Clone, Default)]
+struct ExternalOpenQueue(Arc<Mutex<ExternalOpenState>>);
+
+impl ExternalOpenQueue {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn push(&self, paths: Vec<String>, activate: bool) {
+        let waker = if let Ok(mut q) = self.0.lock() {
+            q.paths.extend(paths);
+            q.activate |= activate;
+            q.waker.clone()
+        } else {
+            None
+        };
+        if let Some(w) = waker {
+            w();
+        }
+    }
+
+    fn attach_waker_and_take_initial(&self, waker: Option<Waker>) -> Vec<String> {
+        if let Ok(mut q) = self.0.lock() {
+            q.waker = waker;
+            q.activate = false;
+            std::mem::take(&mut q.paths)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn take(&self) -> (Vec<String>, bool) {
+        if let Ok(mut q) = self.0.lock() {
+            (std::mem::take(&mut q.paths), std::mem::take(&mut q.activate))
+        } else {
+            (Vec::new(), false)
+        }
+    }
+}
 
 pub struct Viewer {
     focus_handle: FocusHandle,
@@ -164,7 +212,7 @@ pub struct Viewer {
     page_input_synced: String,
     dialog: Option<mpsc::Receiver<Vec<String>>>,
     dialog_here: bool,
-    open_urls: OpenUrlQueue,
+    open_urls: ExternalOpenQueue,
     pub bench: Vec<String>,
     window_title: String,
     started_at: Instant,
@@ -177,7 +225,7 @@ pub struct Viewer {
 }
 
 impl Viewer {
-    fn new(cfg: LaunchConfig, open_urls: OpenUrlQueue, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(cfg: LaunchConfig, open_urls: ExternalOpenQueue, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let ephemeral = cfg.snap_out.is_some() || cfg.scene.is_some();
         let sync = false;
         let threads = Engine::default_threads();
@@ -404,12 +452,9 @@ impl Viewer {
         })
         .detach();
 
-        // Connect platform open-URL queue (e.g. macOS Finder "Open With") and drain any queued at launch.
+        // Connect platform open-URL / single-instance IPC queue and drain any files queued at launch.
         let mut initial_pdfs = cfg.pdfs.clone();
-        if let Ok(mut q) = open_urls.lock() {
-            q.1 = v.waker.clone();
-            initial_pdfs.append(&mut q.0);
-        }
+        initial_pdfs.extend(open_urls.attach_waker_and_take_initial(v.waker.clone()));
 
         // Initialize requested scene or command-line/OS-opened files or Home/Onboarding
         if let Some(scene) = cfg.scene.clone() {
@@ -640,11 +685,16 @@ impl Viewer {
     pub fn open_focused(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         let opening = self.tabs.open(path, true, self.thumbs_y);
         self.split.reconcile(&mut self.tabs, self.thumbs_y);
+        self.thumbs_y = self.tab().thumbs_y;
         self.start_open(opening, path, None, window, cx);
         cx.notify();
     }
 
     pub fn open_paths(&mut self, paths: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        if !paths.is_empty() {
+            home::show_document(self);
+            self.overlays.popover = None;
+        }
         for (i, path) in paths.iter().enumerate() {
             if i == 0 {
                 self.open_path(path, window, cx);
@@ -1220,13 +1270,17 @@ impl Viewer {
             }
         }
 
-        let queued_urls: Vec<String> = self
-            .open_urls
-            .lock()
-            .map(|mut q| std::mem::take(&mut q.0))
-            .unwrap_or_default();
+        let (queued_urls, should_activate) = self.open_urls.take();
         if !queued_urls.is_empty() {
             self.open_paths(&queued_urls, window, cx);
+            changed = true;
+        }
+        if should_activate {
+            cx.activate(true);
+            window.activate_window();
+            if !queued_urls.is_empty() && !self.pw.is_open() {
+                self.focus_root(window);
+            }
             changed = true;
         }
 
@@ -2134,35 +2188,7 @@ pub(super) fn save_dialog_dir(doc_path: &str) -> PathBuf {
 }
 
 fn file_url_to_path(url: &str) -> Option<String> {
-    let rest = url.strip_prefix("file://")?;
-    let encoded = if let Some(after_localhost) = rest.strip_prefix("localhost/") {
-        format!("/{after_localhost}")
-    } else if rest.starts_with('/') {
-        rest.to_string()
-    } else {
-        return None;
-    };
-    let bytes = encoded.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = |b: u8| match b {
-                b'0'..=b'9' => Some(b - b'0'),
-                b'a'..=b'f' => Some(b - b'a' + 10),
-                b'A'..=b'F' => Some(b - b'A' + 10),
-                _ => None,
-            };
-            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).ok()
+    single_instance::decode_file_url(url)
 }
 
 fn toolbar_icon_btn(
@@ -2838,9 +2864,31 @@ impl Render for Viewer {
 }
 
 pub fn run() {
-    let cfg = LaunchConfig::from_args();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut cfg = LaunchConfig::from_args_slice(&args);
     let (win_w, win_h) = cfg.size;
-    let open_urls: OpenUrlQueue = Arc::new(Mutex::new((Vec::new(), None)));
+    let open_urls = ExternalOpenQueue::new();
+
+    // Normal GUI launches participate in single-instance forwarding so opening another PDF
+    // adds a tab in the existing window instead of spawning a second window. Headless
+    // snapshot/scene runs (`--snap`, `--scene`) stay isolated and can run in parallel.
+    let _instance_guard = if single_instance::should_use_single_instance(&args) {
+        let resolved_pdfs = single_instance::resolve_launch_paths(&cfg.pdfs);
+        cfg.pdfs = resolved_pdfs.clone();
+        let queue_for_ipc = open_urls.clone();
+        match single_instance::acquire_default(&resolved_pdfs, move |req| {
+            queue_for_ipc.push(req.paths, req.activate);
+        }) {
+            Ok(AcquireOutcome::Forwarded) => return,
+            Ok(AcquireOutcome::Primary(guard)) => Some(guard),
+            Err(err) => {
+                eprintln!("fpdf: single-instance IPC unavailable ({err}); continuing standalone");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let app = Application::new().with_assets(icons::Icons);
     let url_queue = open_urls.clone();
@@ -2849,19 +2897,17 @@ pub fn run() {
         if paths.is_empty() {
             return;
         }
-        let waker = if let Ok(mut q) = url_queue.lock() {
-            q.0.extend(paths);
-            q.1.clone()
-        } else {
-            None
-        };
-        if let Some(w) = waker {
-            w();
-        }
+        url_queue.push(paths, true);
     });
 
     app.run(move |cx: &mut App| {
         cx.set_global(ActiveTheme(ThemeMode::Light));
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
 
         let opts = WindowOptions {
             window_bounds: Some(WindowBounds::centered(size(px(win_w), px(win_h)), cx)),
@@ -2889,7 +2935,10 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::file_url_to_path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{ExternalOpenQueue, LaunchConfig, file_url_to_path};
 
     #[test]
     fn decodes_local_file_urls_for_macos_open_with() {
@@ -2903,5 +2952,53 @@ mod tests {
         );
         assert_eq!(file_url_to_path("https://example.com/a.pdf"), None);
         assert_eq!(file_url_to_path("file://remote-host/share/a.pdf"), None);
+    }
+
+    #[test]
+    fn external_open_queue_buffers_before_waker_and_wakes_after_attach() {
+        let queue = ExternalOpenQueue::new();
+        queue.push(vec!["early.pdf".into()], true);
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = wakes.clone();
+        let initial = queue.attach_waker_and_take_initial(Some(Arc::new(move || {
+            wakes_clone.fetch_add(1, Ordering::SeqCst);
+        })));
+        assert_eq!(initial, vec!["early.pdf".to_string()]);
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+        // Subsequent IPC push wakes Viewer immediately and sets activate flag.
+        queue.push(vec!["second.pdf".into(), "third.pdf".into()], true);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        let (paths, activate) = queue.take();
+        assert_eq!(paths, vec!["second.pdf".to_string(), "third.pdf".to_string()]);
+        assert!(activate);
+
+        // Empty-path activation still wakes Viewer and requests focus.
+        queue.push(Vec::new(), true);
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        let (paths, activate) = queue.take();
+        assert!(paths.is_empty());
+        assert!(activate);
+    }
+
+    #[test]
+    fn launch_config_parses_pdfs_urls_and_snap_scene_flags() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let cfg = LaunchConfig::from_args_slice(&s(&[
+            "one.pdf",
+            "TWO.PDF",
+            "file:///tmp/three%20doc.pdf",
+            "--size",
+            "1280x720",
+        ]));
+        assert_eq!(cfg.pdfs, vec!["one.pdf", "TWO.PDF", "/tmp/three doc.pdf"]);
+        assert_eq!(cfg.size, (1280.0, 720.0));
+        assert!(cfg.snap_out.is_none());
+        assert!(cfg.scene.is_none());
+
+        let snap = LaunchConfig::from_args_slice(&s(&["--snap=out.png", "--scene=home"]));
+        assert_eq!(snap.snap_out.as_deref(), Some("out.png"));
+        assert_eq!(snap.scene.as_deref(), Some("home"));
     }
 }
