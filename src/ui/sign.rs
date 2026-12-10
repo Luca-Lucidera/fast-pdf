@@ -17,13 +17,12 @@ use super::icons;
 use super::overlays::{ConfirmKind, ToastAction, ToastTone};
 use super::text_input::TextInput;
 use super::theme::{FONT_UI, Theme, icon, tooltip};
-use super::{DragMode, Viewer};
+use super::{DragMode, Viewer, ensure_pdf_extension, save_dialog_dir};
 use crate::engine::DocState;
 use crate::gfx::GpuImage;
 use crate::pdf::sign_write;
 use crate::sign::{self, INKS, PlacedSignature, SignatureAsset, Stroke, Thickness};
 use crate::sign_font::TypedStyle;
-use crate::sys;
 use crate::tab::DocTab;
 
 const BAR_H: f32 = 54.0;
@@ -555,8 +554,8 @@ pub fn restore_asset(s: &mut Viewer, asset: SignatureAsset) {
     }
 }
 
-pub fn trigger_save(s: &mut Viewer) {
-    start_save(s);
+pub fn trigger_save(s: &mut Viewer, cx: &mut Context<Viewer>) {
+    start_save(s, cx);
 }
 
 pub fn on_viewport_hover(s: &mut Viewer, pane_idx: usize, lx: f32, ly: f32) -> bool {
@@ -823,7 +822,7 @@ fn save_job(doc: &DocState, assets: &[SignatureAsset], placed: &[PlacedSignature
     }
 }
 
-fn start_save(s: &mut Viewer) {
+fn start_save(s: &mut Viewer, cx: &mut Context<Viewer>) {
     let tab_id = s.tab().id;
     let doc_generation = s.tab().generation;
     if s.sign.saving.is_some() || s.sign.placed_count(tab_id, doc_generation) == 0 {
@@ -849,33 +848,48 @@ fn start_save(s: &mut Viewer) {
     s.sign.status = Some(("Scegli dove salvare il PDF firmato\u{2026}".into(), Tone::Info));
     let waker = s.waker.clone();
     let override_path = std::env::var("PDFRS_SIGN_SAVE_AS").ok().filter(|p| !p.is_empty());
-    let spawned = std::thread::Builder::new().name("sign-save".into()).spawn(move || {
+
+    let dir = save_dialog_dir(&doc.path);
+    let suggested = sign_write::signed_file_name(&doc.path);
+    let tx_cancel = tx.clone();
+    let waker_cancel = s.waker.clone();
+
+    let run_write = move |path: String| {
         let wake = || {
             if let Some(w) = &waker {
                 w();
             }
         };
-        let dir = std::path::Path::new(&doc.path)
-            .parent()
-            .map(|p| p.to_string_lossy().to_string())
-            .filter(|d| !d.is_empty());
-        let choice = override_path
-            .or_else(|| sys::save_file_dialog(dir.as_deref(), Some(&sign_write::signed_file_name(&doc.path)), "Salva PDF firmato"));
-        let msg = match choice {
-            None => SaveMsg::Cancelled,
-            Some(path) => {
-                let _ = tx.send(SaveMsg::Writing(path.clone()));
-                wake();
-                save_job(&doc, &assets, &placed, path)
-            }
-        };
-        let _ = tx.send(msg);
+        let _ = tx.send(SaveMsg::Writing(path.clone()));
         wake();
-    });
-    if spawned.is_err() {
-        s.sign.saving = None;
-        s.sign.status = Some(("Impossibile avviare il salvataggio".into(), Tone::Bad));
+        let spawned = std::thread::Builder::new().name("sign-save".into()).spawn(move || {
+            let msg = save_job(&doc, &assets, &placed, path);
+            let _ = tx.send(msg);
+            if let Some(w) = &waker {
+                w();
+            }
+        });
+        if spawned.is_err() {
+            // Channel will be dropped on error; caller sees disconnected.
+        }
+    };
+
+    if let Some(path) = override_path {
+        run_write(path);
+        return;
     }
+
+    let prompt = cx.prompt_for_new_path(&dir, Some(&suggested));
+    cx.spawn(async move |_this, _cx| match prompt.await {
+        Ok(Ok(Some(path))) => run_write(ensure_pdf_extension(path)),
+        _ => {
+            let _ = tx_cancel.send(SaveMsg::Cancelled);
+            if let Some(w) = &waker_cancel {
+                w();
+            }
+        }
+    })
+    .detach();
 }
 
 fn file_name(path: &str) -> String {
@@ -1336,7 +1350,7 @@ pub fn render_bar(viewer: &Viewer, theme: &Theme, cx: &mut Context<Viewer>) -> O
                             .tooltip(tooltip("Salva una copia firmata senza sovrascrivere l\u{2019}originale", None))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
-                                start_save(this);
+                                start_save(this, cx);
                                 cx.notify();
                             }))
                     })

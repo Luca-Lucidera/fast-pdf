@@ -1,23 +1,25 @@
-//! Native Windows PDF viewer UI built on GPUI (Zed's GPU-accelerated framework).
+//! Native cross-platform PDF viewer UI built on GPUI (Zed's GPU-accelerated framework).
 //!
 //! Consumer-first Atelier Paper design:
-//! - Integrated Windows titlebar + tab strip with native window controls and drag-to-snap
+//! - Integrated titlebar + tab strip with native platform window controls
 //! - Quiet, intuitive Italian toolbar focused on reading, navigation, zoom, signing, protection,
-//!   and Windows-style split view
+//!   and split view
 //! - Continuous 512px GPU-tiled rendering with zero scroll-sync lag
 //! - All developer diagnostics (FPS, tile timings, cache/RAM, worker queue, benchmarks) strictly
 //!   isolated in a toggleable floating overlay (`F12` / `Ctrl+Shift+D`)
 
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Application, Bounds, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable,
-    FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, Render, SharedString, Size, TitlebarOptions, Window, WindowBounds, WindowControlArea,
-    WindowOptions, div, prelude::*, px, rgb, rgba, size,
+    App, Application, Bounds, Context, CursorStyle, Decorations, Entity, ExternalPaths,
+    FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathPromptOptions, Pixels, Render, SharedString, TitlebarOptions, Window,
+    WindowAppearance, WindowBounds, WindowControlArea, WindowOptions, div, point, prelude::*, px,
+    rgb, rgba, size,
 };
 
 use crate::cli;
@@ -158,7 +160,7 @@ pub struct Viewer {
     pub drag_mode: DragMode,
     page_input: Entity<TextInput>,
     page_input_synced: String,
-    dialog: Option<mpsc::Receiver<Option<String>>>,
+    dialog: Option<mpsc::Receiver<Vec<String>>>,
     dialog_here: bool,
     pub bench: Vec<String>,
     window_title: String,
@@ -309,7 +311,7 @@ impl Viewer {
                 Some("dark") => ThemeMode::Dark,
                 Some("light") => ThemeMode::Light,
                 _ => {
-                    if sys::system_prefers_dark().unwrap_or(false) {
+                    if matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark) {
                         ThemeMode::Dark
                     } else {
                         ThemeMode::Light
@@ -606,7 +608,7 @@ impl Viewer {
             );
         } else {
             self.overlays.notify_toast(
-                "Nessuna app di stampa PDF configurata su Windows per questo file.",
+                "Impossibile inviare il file alla stampante di sistema.",
                 ToastTone::Warning,
                 None,
                 None,
@@ -653,7 +655,7 @@ impl Viewer {
         self.dialog_here = true;
     }
 
-    pub fn open_dialog(&mut self, _cx: &mut Context<Self>) {
+    pub fn open_dialog(&mut self, cx: &mut Context<Self>) {
         if self.dialog.is_some() {
             return;
         }
@@ -661,18 +663,26 @@ impl Viewer {
         let (tx, rx) = mpsc::channel();
         self.dialog = Some(rx);
         let waker = self.waker.clone();
-        let dir = self
-            .tab()
-            .doc
-            .as_ref()
-            .and_then(|d| std::path::Path::new(&d.path).parent().map(|p| p.to_string_lossy().to_string()));
-        let _ = std::thread::Builder::new().name("open-dialog".into()).spawn(move || {
-            let r = sys::open_file_dialog(dir.as_deref());
-            let _ = tx.send(r);
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Apri PDF".into()),
+        });
+        cx.spawn(async move |_this, _cx| {
+            let paths = match prompt.await {
+                Ok(Ok(Some(paths))) => paths
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let _ = tx.send(paths);
             if let Some(w) = waker {
                 w();
             }
-        });
+        })
+        .detach();
     }
 
     fn finish_open(
@@ -1176,13 +1186,18 @@ impl Viewer {
 
         if let Some(rx) = &self.dialog {
             match rx.try_recv() {
-                Ok(choice) => {
+                Ok(paths) => {
                     self.dialog = None;
-                    if let Some(path) = choice {
-                        if std::mem::take(&mut self.dialog_here) {
-                            self.open_focused(&path, window, cx);
+                    let here = std::mem::take(&mut self.dialog_here);
+                    if let Some((first, rest)) = paths.split_first() {
+                        if here {
+                            self.open_focused(first, window, cx);
+                            for path in rest {
+                                let opening = self.tabs.open(path, false, self.thumbs_y);
+                                self.start_open(opening, path, None, window, cx);
+                            }
                         } else {
-                            self.open_path(&path, window, cx);
+                            self.open_paths(&paths, window, cx);
                         }
                         changed = true;
                     }
@@ -1700,7 +1715,7 @@ impl Viewer {
 // Titlebar + Tabs & Consumer Toolbar
 // ============================================================================
 
-/// Integrated Windows titlebar with tabs (when `show_tabs` is true) and native window buttons.
+/// Integrated cross-platform titlebar with tabs (when `show_tabs` is true) and platform window controls.
 pub fn render_titlebar_chrome(
     viewer: &Viewer,
     theme: &Theme,
@@ -1709,9 +1724,17 @@ pub fn render_titlebar_chrome(
     cx: &mut Context<Viewer>,
 ) -> impl IntoElement {
     let maximized = window.is_maximized();
+    let is_macos = cfg!(target_os = "macos");
+    let show_win_controls = if is_macos {
+        false
+    } else if cfg!(target_os = "linux") {
+        matches!(window.window_decorations(), Decorations::Client { .. })
+    } else {
+        true
+    };
 
     let win_btn = |id: &'static str, area: WindowControlArea, ic: &'static str, is_close: bool| {
-        div()
+        let mut btn = div()
             .id(id)
             .w(px(46.0))
             .h_full()
@@ -1727,26 +1750,59 @@ pub fn render_titlebar_chrome(
                     s.bg(theme.surface_hover)
                 }
             })
-            .child(icon(ic, px(13.0), theme.ink_muted))
+            .child(icon(ic, px(13.0), theme.ink_muted));
+        if cfg!(target_os = "linux") {
+            btn = btn.on_click(move |_, window, _| match area {
+                WindowControlArea::Min => window.minimize_window(),
+                WindowControlArea::Max => window.zoom_window(),
+                WindowControlArea::Close => window.remove_window(),
+                WindowControlArea::Drag => {}
+            });
+        }
+        btn
     };
 
-    let controls = div()
-        .h_full()
-        .flex()
-        .flex_row()
-        .items_center()
-        .flex_shrink_0()
-        .child(win_btn("win-min", WindowControlArea::Min, icons::WIN_MIN, false))
-        .child(win_btn(
-            "win-max",
-            WindowControlArea::Max,
-            if maximized { icons::WIN_RESTORE } else { icons::WIN_MAX },
-            false,
-        ))
-        .child(win_btn("win-close", WindowControlArea::Close, icons::WIN_CLOSE, true));
+    let controls = show_win_controls.then(|| {
+        let wc = window.window_controls();
+        let mut row = div().h_full().flex().flex_row().items_center().flex_shrink_0();
+        if !cfg!(target_os = "linux") || wc.minimize {
+            row = row.child(win_btn("win-min", WindowControlArea::Min, icons::WIN_MIN, false));
+        }
+        if !cfg!(target_os = "linux") || wc.maximize {
+            row = row.child(win_btn(
+                "win-max",
+                WindowControlArea::Max,
+                if maximized { icons::WIN_RESTORE } else { icons::WIN_MAX },
+                false,
+            ));
+        }
+        row.child(win_btn("win-close", WindowControlArea::Close, icons::WIN_CLOSE, true))
+    });
+
+    let mac_spacer = || {
+        div()
+            .w(px(74.0))
+            .h_full()
+            .flex_shrink_0()
+            .window_control_area(WindowControlArea::Drag)
+    };
 
     if !show_tabs {
-        return div()
+        let mut drag = div()
+            .flex_1()
+            .h_full()
+            .px(px(14.0))
+            .flex()
+            .items_center()
+            .window_control_area(WindowControlArea::Drag)
+            .font_family(FONT_UI)
+            .text_size(px(12.0))
+            .text_color(theme.ink_muted)
+            .child("fpdf");
+        if cfg!(target_os = "linux") {
+            drag = drag.on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move());
+        }
+        let mut bar = div()
             .w_full()
             .h(px(34.0))
             .bg(theme.chrome)
@@ -1754,21 +1810,15 @@ pub fn render_titlebar_chrome(
             .border_color(theme.hairline)
             .flex()
             .flex_row()
-            .items_center()
-            .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .px(px(14.0))
-                    .flex()
-                    .items_center()
-                    .window_control_area(WindowControlArea::Drag)
-                    .font_family(FONT_UI)
-                    .text_size(px(12.0))
-                    .text_color(theme.ink_muted)
-                    .child("fpdf"),
-            )
-            .child(controls);
+            .items_center();
+        if is_macos {
+            bar = bar.child(mac_spacer());
+        }
+        bar = bar.child(drag);
+        if let Some(c) = controls {
+            bar = bar.child(c);
+        }
+        return bar;
     }
 
     let showing_home = viewer.home.is_showing();
@@ -2018,7 +2068,16 @@ pub fn render_titlebar_chrome(
             .child(icon(icons::PLUS, px(14.0), theme.ink_muted)),
     );
 
-    div()
+    let mut drag = div()
+        .flex_1()
+        .h_full()
+        .min_w(px(40.0))
+        .window_control_area(WindowControlArea::Drag);
+    if cfg!(target_os = "linux") {
+        drag = drag.on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move());
+    }
+
+    let mut bar = div()
         .w_full()
         .h(px(TITLEBAR_H))
         .bg(theme.chrome)
@@ -2026,16 +2085,31 @@ pub fn render_titlebar_chrome(
         .border_color(theme.hairline)
         .flex()
         .flex_row()
-        .items_center()
-        .child(tab_strip)
-        .child(
-            div()
-                .flex_1()
-                .h_full()
-                .min_w(px(40.0))
-                .window_control_area(WindowControlArea::Drag),
-        )
-        .child(controls)
+        .items_center();
+    if is_macos {
+        bar = bar.child(mac_spacer());
+    }
+    bar = bar.child(tab_strip).child(drag);
+    if let Some(c) = controls {
+        bar = bar.child(c);
+    }
+    bar
+}
+
+pub(super) fn save_dialog_dir(doc_path: &str) -> PathBuf {
+    std::path::Path::new(doc_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub(super) fn ensure_pdf_extension(mut path: PathBuf) -> String {
+    if path.extension().is_none() {
+        path.set_extension("pdf");
+    }
+    path.to_string_lossy().into_owned()
 }
 
 fn toolbar_icon_btn(
@@ -2717,28 +2791,16 @@ pub fn run() {
     Application::new().with_assets(icons::Icons).run(move |cx: &mut App| {
         cx.set_global(ActiveTheme(ThemeMode::Light));
 
-        let origin = if let Some((left, top, mw, mh)) = sys::display1_work_area() {
-            let x = left + ((mw - win_w as i32).max(0)) / 2;
-            let y = top + ((mh - win_h as i32).max(0)) / 2;
-            Point { x: px(x as f32), y: px(y as f32) }
-        } else {
-            Point { x: px(80.0), y: px(60.0) }
-        };
-
-        let bounds = Bounds {
-            origin,
-            size: Size {
-                width: px(win_w),
-                height: px(win_h),
-            },
-        };
-
         let opts = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(WindowBounds::centered(size(px(win_w), px(win_h)), cx)),
             titlebar: Some(TitlebarOptions {
                 title: Some(APP_TITLE.into()),
                 appears_transparent: true,
-                traffic_light_position: None,
+                traffic_light_position: if cfg!(target_os = "macos") {
+                    Some(point(px(12.0), px(12.0)))
+                } else {
+                    None
+                },
             }),
             window_min_size: Some(size(px(860.0), px(520.0))),
             focus: true,

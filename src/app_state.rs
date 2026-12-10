@@ -1008,44 +1008,9 @@ pub fn local_utc_offset() -> i64 {
     tz::offset_seconds()
 }
 
-#[cfg(windows)]
-mod tz {
-    #[repr(C)]
-    #[allow(non_snake_case)]
-    struct TimeZoneInformation {
-        Bias: i32,
-        StandardName: [u16; 32],
-        StandardDate: [u16; 8],
-        StandardBias: i32,
-        DaylightName: [u16; 32],
-        DaylightDate: [u16; 8],
-        DaylightBias: i32,
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetTimeZoneInformation(info: *mut TimeZoneInformation) -> u32;
-    }
-
-    pub fn offset_seconds() -> i64 {
-        // SAFETY: plain out-parameter call; the struct is fully written or left zeroed.
-        unsafe {
-            let mut info: TimeZoneInformation = std::mem::zeroed();
-            let minutes = match GetTimeZoneInformation(&mut info) {
-                1 => info.Bias + info.StandardBias,
-                2 => info.Bias + info.DaylightBias,
-                0 => info.Bias,
-                _ => 0,
-            };
-            -(minutes as i64) * 60
-        }
-    }
-}
-
-#[cfg(not(windows))]
 mod tz {
     pub fn offset_seconds() -> i64 {
-        0
+        crate::sys::local_utc_offset_seconds()
     }
 }
 

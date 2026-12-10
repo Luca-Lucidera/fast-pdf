@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=FPDF
+Comment=Fast native PDF viewer
+Exec=fpdf %F
+Icon=fpdf
+Terminal=false
+Categories=Office;Viewer;Graphics;
+MimeType=application/pdf;
+StartupWMClass=fpdf

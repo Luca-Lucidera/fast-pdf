@@ -12,12 +12,11 @@ use gpui::{
 use super::icons;
 use super::text_input::TextInput;
 use super::theme::{FONT_UI, Theme, icon, tooltip};
-use super::Viewer;
+use super::{Viewer, ensure_pdf_extension, save_dialog_dir};
 use crate::engine::DocState;
 use crate::pdf::crypto::prepare_export_password;
 use crate::pdf::document::OpenError;
 use crate::pdf::writer::{EncryptOptions, EncryptionAlgo, PdfPermissions, export_encrypted};
-use crate::sys;
 
 fn file_name(path: &str) -> String {
     std::path::Path::new(path)
@@ -314,35 +313,41 @@ pub fn start_export(s: &mut Viewer, cx: &mut Context<Viewer>) {
     form.rx = Some(rx);
     form.status = ExportStatus::Choosing;
     let waker = s.waker.clone();
-    let dir = std::path::Path::new(&doc.path)
-        .parent()
-        .map(|p| p.to_string_lossy().to_string())
-        .filter(|d| !d.is_empty());
+    let dir = save_dialog_dir(&doc.path);
     let stem = std::path::Path::new(&doc.name)
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "documento".into());
     let default_name = format!("{stem}_protetto.pdf");
 
-    let spawned = std::thread::Builder::new().name("pdf-export".into()).stack_size(8 << 20).spawn(move || {
-        let notify = |event: ExportEvent| {
+    let prompt = cx.prompt_for_new_path(&dir, Some(&default_name));
+    cx.spawn(async move |_this, _cx| {
+        let notify = |tx: &mpsc::Sender<ExportEvent>, waker: &Option<crate::engine::Waker>, event: ExportEvent| {
             let _ = tx.send(event);
-            if let Some(w) = &waker {
+            if let Some(w) = waker {
                 w();
             }
         };
-        let Some(path) = sys::save_file_dialog(dir.as_deref(), Some(&default_name), "Esporta PDF protetto") else {
-            notify(ExportEvent::Cancelled);
-            return;
+        let path = match prompt.await {
+            Ok(Ok(Some(path))) => ensure_pdf_extension(path),
+            _ => {
+                notify(&tx, &waker, ExportEvent::Cancelled);
+                return;
+            }
         };
-        notify(ExportEvent::Started(path.clone()));
-        let result = export_encrypted(&doc.pdf.doc, &path, &opts).map(|bytes| (path, bytes));
-        notify(ExportEvent::Finished(result));
-    });
-    if spawned.is_err() {
-        form.rx = None;
-        form.status = ExportStatus::Failed("Impossibile avviare l\u{2019}esportazione.".into());
-    }
+        notify(&tx, &waker, ExportEvent::Started(path.clone()));
+        let spawned = std::thread::Builder::new().name("pdf-export".into()).stack_size(8 << 20).spawn(move || {
+            let result = export_encrypted(&doc.pdf.doc, &path, &opts).map(|bytes| (path, bytes));
+            let _ = tx.send(ExportEvent::Finished(result));
+            if let Some(w) = &waker {
+                w();
+            }
+        });
+        if spawned.is_err() {
+            // Channel closes if thread creation fails.
+        }
+    })
+    .detach();
     cx.notify();
 }
 
@@ -1118,7 +1123,7 @@ fn render_export(
                     .text_color(theme.ink)
                     .on_click(cx.listener(move |_this, _, _, cx| {
                         cx.stop_propagation();
-                        sys::reveal_in_explorer(&p_reveal);
+                        cx.reveal_path(std::path::Path::new(&p_reveal));
                     }))
                     .child(icon(icons::EXTERNAL, px(13.5), theme.ink_muted))
                     .child("Mostra nella cartella"),
