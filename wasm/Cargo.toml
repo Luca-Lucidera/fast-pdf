@@ -1,0 +1,18 @@
+[package]
+name = "fpdf-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "Headless WebAssembly build of the pure-Rust fpdf PDF engine"
+
+[lib]
+name = "fpdf_wasm"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["bundled-fallback-font"]
+# Embeds SIL OFL 1.1 LiberationSans-Regular (~139 KB) as the default fallback
+# font for non-embedded PDF fonts (e.g. Standard 14 Helvetica).
+bundled-fallback-font = []
+
+[dependencies]
+fpdf_core = { package = "fpdf", path = "..", default-features = false }

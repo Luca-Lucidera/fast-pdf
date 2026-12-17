@@ -2,17 +2,14 @@
 
 //! pdfrs — a native PDF viewer whose whole PDF stack is written from scratch on `std`.
 
+use fpdf_core::{pdf, png, sign, sign_font, sys};
+
 mod app_state;
 mod cli;
 mod engine;
 mod gfx;
-mod pdf;
-mod png;
-mod sign;
-mod sign_font;
 mod single_instance;
 mod split;
-mod sys;
 mod tab;
 #[cfg(test)]
 mod tests;

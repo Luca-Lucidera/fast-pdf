@@ -17,6 +17,7 @@ pub mod jpx;
 pub mod object;
 pub mod raster;
 pub mod render;
+#[cfg(feature = "desktop")]
 pub mod sign_write;
 pub mod text;
 pub mod writer;

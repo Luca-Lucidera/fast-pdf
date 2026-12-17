@@ -465,6 +465,7 @@ pub fn write_encrypted(doc: &Document, opts: &EncryptOptions, rng: &mut dyn FnMu
 /// Exports `doc` to `path` as a password-protected PDF, using the operating system's CSPRNG.
 /// The result is re-opened with the new password before anything is written to disk, and the
 /// destination is replaced atomically. Returns the size of the written file.
+#[cfg(feature = "desktop")]
 pub fn export_encrypted(doc: &Document, path: &str, opts: &EncryptOptions) -> Result<u64, String> {
     let bytes = write_encrypted(doc, opts, &mut |b: &mut [u8]| crate::sys::random_bytes(b))?;
     // Self-check: never leave the user with a protected file that cannot be opened again.
@@ -481,8 +482,9 @@ pub fn export_encrypted(doc: &Document, path: &str, opts: &EncryptOptions) -> Re
     Ok(check.data.len() as u64)
 }
 
-#[cfg(test)]
-pub(crate) mod fixtures {
+#[doc(hidden)]
+#[cfg(any(test, feature = "desktop"))]
+pub mod fixtures {
     //! Hand-built sample documents for the encryption tests.
 
     /// zlib stream made of stored (uncompressed) deflate blocks.
@@ -926,6 +928,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn export_to_disk_verifies_and_replaces_the_destination() {
         let original = Pdf::from_bytes(sample_pdf()).unwrap();

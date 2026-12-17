@@ -1,0 +1,28 @@
+{
+  "name": "@fpdf/wasm",
+  "version": "0.1.0",
+  "description": "Headless WebAssembly build of the pure-Rust fpdf PDF engine",
+  "type": "module",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.js"
+    },
+    "./worker": {
+      "types": "./index.d.ts",
+      "import": "./worker-client.js"
+    },
+    "./worker-entry": "./worker.js",
+    "./fpdf_wasm.wasm": "./fpdf_wasm.wasm"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "worker.js",
+    "worker-client.js",
+    "fpdf_wasm.wasm"
+  ],
+  "sideEffects": false
+}
