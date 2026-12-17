@@ -28,7 +28,9 @@ export default function DocumentPage() {
     <PdfViewer
       src="/annual-report-300.pdf"
       fitWidth
-      style={{ height: "100vh" }}
+      className="h-screen bg-slate-200"
+      pageClassName="bg-white shadow-md"
+      highlightClassName="bg-yellow-300/45 border border-yellow-600/75 rounded-xs"
     />
   );
 }
@@ -52,7 +54,8 @@ export default async function DocumentPage() {
       src="/annual-report-300.pdf"
       initialPageSizes={initialPageSizes}
       fitWidth
-      style={{ height: "100vh" }}
+      className="h-screen bg-slate-200"
+      pageClassName="bg-white shadow-md"
     />
   );
 }

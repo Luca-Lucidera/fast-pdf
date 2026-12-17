@@ -1,4 +1,4 @@
-import type { CSSProperties, ForwardRefExoticComponent, ReactElement, RefAttributes } from "react";
+import type { ForwardRefExoticComponent, ReactElement, RefAttributes } from "react";
 import type {
   CacheLimits,
   DocumentInfo,
@@ -85,7 +85,8 @@ export interface PdfPageProps {
   maxDevicePixelRatio?: number;
   highlights?: Array<[number, number, number, number]>;
   className?: string;
-  style?: CSSProperties;
+  canvasClassName?: string;
+  highlightClassName?: string;
   onRendered?: (info: { page: number; width: number; height: number; ms: number }) => void;
 }
 
@@ -96,7 +97,7 @@ export interface PdfThumbnailProps {
   page: number;
   maxDim?: number;
   className?: string;
-  style?: CSSProperties;
+  canvasClassName?: string;
   onClick?: () => void;
 }
 
@@ -121,9 +122,9 @@ export interface PdfViewerProps extends UseFpdfDocumentOptions {
   initialPage?: number;
   highlights?: SearchMatch[];
   className?: string;
-  style?: CSSProperties;
   pageClassName?: string;
-  pageStyle?: CSSProperties;
+  canvasClassName?: string;
+  highlightClassName?: string;
   onDocumentLoad?: (info: {
     doc: AsyncFpdfDocument;
     pageCount: number;

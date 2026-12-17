@@ -262,6 +262,8 @@ function putRgbaOnCanvas(canvas, width, height, rgba) {
 
 /**
  * Renders a single PDF page onto a HiDPI `<canvas>`.
+ * Visual styling is controlled via `className`, `canvasClassName`, and `highlightClassName`
+ * (Tailwind-friendly: inline styles are limited to computed pixel dimensions and positioning).
  */
 export function PdfPage({
   doc,
@@ -270,7 +272,8 @@ export function PdfPage({
   maxDevicePixelRatio = 2,
   highlights,
   className,
-  style,
+  canvasClassName,
+  highlightClassName,
   onRendered,
 }) {
   const canvasRef = useRef(null);
@@ -318,30 +321,39 @@ export function PdfPage({
         position: "relative",
         width: cssW,
         height: cssH,
-        background: "#ffffff",
         overflow: "hidden",
-        ...style,
       },
     },
     h("canvas", {
       ref: canvasRef,
+      className: canvasClassName,
       style: { display: "block", width: "100%", height: "100%" },
     }),
     highlights && highlights.length > 0
       ? highlights.map((r, i) =>
           h("div", {
             key: i,
-            style: {
-              position: "absolute",
-              left: r[0] * scale,
-              top: r[1] * scale,
-              width: Math.max(4, (r[2] - r[0]) * scale),
-              height: Math.max(6, (r[3] - r[1]) * scale),
-              background: "rgba(250, 204, 21, 0.42)",
-              border: "1px solid rgba(202, 138, 4, 0.75)",
-              borderRadius: 2,
-              pointerEvents: "none",
-            },
+            className: highlightClassName,
+            style: highlightClassName
+              ? {
+                  position: "absolute",
+                  left: r[0] * scale,
+                  top: r[1] * scale,
+                  width: Math.max(4, (r[2] - r[0]) * scale),
+                  height: Math.max(6, (r[3] - r[1]) * scale),
+                  pointerEvents: "none",
+                }
+              : {
+                  position: "absolute",
+                  left: r[0] * scale,
+                  top: r[1] * scale,
+                  width: Math.max(4, (r[2] - r[0]) * scale),
+                  height: Math.max(6, (r[3] - r[1]) * scale),
+                  background: "rgba(250, 204, 21, 0.42)",
+                  border: "1px solid rgba(202, 138, 4, 0.75)",
+                  borderRadius: 2,
+                  pointerEvents: "none",
+                },
           })
         )
       : null
@@ -351,7 +363,7 @@ export function PdfPage({
 /**
  * Lazy-rendered thumbnail canvas using IntersectionObserver and `renderPreview()`.
  */
-export function PdfThumbnail({ doc, page, maxDim = 180, className, style, onClick }) {
+export function PdfThumbnail({ doc, page, maxDim = 180, className, canvasClassName, onClick }) {
   const wrapRef = useRef(null);
   const canvasRef = useRef(null);
   const [visible, setVisible] = useState(false);
@@ -392,9 +404,10 @@ export function PdfThumbnail({ doc, page, maxDim = 180, className, style, onClic
 
   return h(
     "div",
-    { ref: wrapRef, className, style, onClick },
+    { ref: wrapRef, className, onClick },
     h("canvas", {
       ref: canvasRef,
+      className: canvasClassName,
       style: { display: "block", maxWidth: "100%", height: "auto" },
     })
   );
@@ -403,6 +416,7 @@ export function PdfThumbnail({ doc, page, maxDim = 180, className, style, onClic
 /**
  * Virtualized continuous-scroll PDF viewer designed for 300+ page documents in React & Next.js.
  * Renders only pages inside the viewport + overscan, keeping memory and CPU minimal.
+ * Style freely with Tailwind via `className`, `pageClassName`, `canvasClassName`, and `highlightClassName`.
  */
 export const PdfViewer = forwardRef(function PdfViewer(
   {
@@ -422,9 +436,9 @@ export const PdfViewer = forwardRef(function PdfViewer(
     initialPage = 1,
     highlights,
     className,
-    style,
     pageClassName,
-    pageStyle,
+    canvasClassName,
+    highlightClassName,
     onDocumentLoad,
     onPageChange,
     onError,
@@ -615,8 +629,6 @@ export const PdfViewer = forwardRef(function PdfViewer(
       style: {
         position: "relative",
         overflow: "auto",
-        background: "#e6e9ef",
-        ...style,
       },
     },
     sizes.length > 0
@@ -630,42 +642,38 @@ export const PdfViewer = forwardRef(function PdfViewer(
             },
           },
           visiblePages.map((pageIdx) =>
-            doc
-              ? h(PdfPage, {
-                  key: pageIdx,
-                  doc,
-                  page: pageIdx,
-                  scale: effectiveScale,
-                  maxDevicePixelRatio,
-                  highlights: highlightsByPage?.get(pageIdx),
-                  className: pageClassName,
-                  style: {
-                    position: "absolute",
-                    left: "50%",
-                    transform: "translateX(-50%)",
-                    top: layout.offsets[pageIdx],
-                    width: layout.widths[pageIdx],
-                    height: layout.heights[pageIdx],
-                    boxShadow: "0 2px 12px rgba(20, 24, 31, 0.11)",
-                    ...pageStyle,
-                  },
-                })
-              : h("div", {
-                  key: pageIdx,
-                  className: pageClassName,
-                  "data-fpdf-page": pageIdx + 1,
-                  style: {
-                    position: "absolute",
-                    left: "50%",
-                    transform: "translateX(-50%)",
-                    top: layout.offsets[pageIdx],
-                    width: layout.widths[pageIdx],
-                    height: layout.heights[pageIdx],
-                    background: "#ffffff",
-                    boxShadow: "0 2px 12px rgba(20, 24, 31, 0.11)",
-                    ...pageStyle,
-                  },
-                })
+            h(
+              "div",
+              {
+                key: pageIdx,
+                style: {
+                  position: "absolute",
+                  left: "50%",
+                  transform: "translateX(-50%)",
+                  top: layout.offsets[pageIdx],
+                  width: layout.widths[pageIdx],
+                  height: layout.heights[pageIdx],
+                },
+              },
+              doc
+                ? h(PdfPage, {
+                    doc,
+                    page: pageIdx,
+                    scale: effectiveScale,
+                    maxDevicePixelRatio,
+                    highlights: highlightsByPage?.get(pageIdx),
+                    className: pageClassName,
+                    canvasClassName,
+                    highlightClassName,
+                  })
+                : h("div", {
+                    className: pageClassName,
+                    "data-fpdf-page": pageIdx + 1,
+                    style: pageClassName
+                      ? { width: "100%", height: "100%" }
+                      : { width: "100%", height: "100%", background: "#ffffff" },
+                  })
+            )
           )
         )
       : null
