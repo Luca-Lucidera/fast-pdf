@@ -13,6 +13,10 @@
       "node": "./node.js",
       "default": "./index.js"
     },
+    "./react": {
+      "types": "./react.d.ts",
+      "import": "./react.js"
+    },
     "./worker": {
       "types": "./worker.d.ts",
       "import": "./worker-client.js"
@@ -25,6 +29,8 @@
     "index.js",
     "index.d.ts",
     "node.js",
+    "react.js",
+    "react.d.ts",
     "worker.js",
     "worker-client.js",
     "worker.d.ts",
@@ -32,6 +38,14 @@
     "README.md",
     "LICENSE_LIBERATION"
   ],
+  "peerDependencies": {
+    "react": ">=18"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  },
   "keywords": [
     "pdf",
     "wasm",

@@ -15,7 +15,64 @@ Or install directly from a GitHub Release tarball before publishing to npm:
 npm install https://github.com/Luca-Lucidera/fast-pdf/releases/download/v0.1.0/fpdf-wasm-v0.1.0.tgz
 ```
 
-## Quick Start (Browser Web Worker - recommended for 300+ page previews)
+## Quick Start (Next.js App Router & React - SSR-safe)
+
+`fpdf-wasm/react` ships with `"use client"` and zero SSR-unsafe globals, so you can render `<PdfViewer />` directly from a Next.js Server Component or Client Component:
+
+```tsx
+// app/documents/[id]/page.tsx (Next.js Server Component)
+import { PdfViewer } from "fpdf-wasm/react";
+
+export default function DocumentPage() {
+  return (
+    <PdfViewer
+      src="/annual-report-300.pdf"
+      fitWidth
+      style={{ height: "100vh" }}
+    />
+  );
+}
+```
+
+For **zero-CLS SSR** (pre-computing all 300 page sizes on the server in ~6 ms so the initial HTML already has the exact layout height, with zero `next.config` changes required), pass `initialPageSizes`:
+
+```tsx
+import { readFile } from "node:fs/promises";
+import { initFpdf } from "fpdf-wasm";
+import { PdfViewer } from "fpdf-wasm/react";
+
+export default async function DocumentPage() {
+  const fpdf = await initFpdf();
+  const doc = fpdf.open(await readFile("public/annual-report-300.pdf"));
+  const initialPageSizes = doc.pageSizes();
+  doc.close();
+
+  return (
+    <PdfViewer
+      src="/annual-report-300.pdf"
+      initialPageSizes={initialPageSizes}
+      fitWidth
+      style={{ height: "100vh" }}
+    />
+  );
+}
+```
+
+Custom UI with hooks (`useFpdfDocument`, `PdfPage`, `PdfThumbnail`):
+
+```tsx
+"use client";
+import { useFpdfDocument, PdfPage } from "fpdf-wasm/react";
+
+export function CustomPreview({ url }: { url: string }) {
+  const { doc, pageCount, loading, error } = useFpdfDocument(url);
+  if (loading) return <p>Loading...</p>;
+  if (error) return <p>{error.message}</p>;
+  return <PdfPage doc={doc} page={0} scale={1.5} />;
+}
+```
+
+## Quick Start (Browser Web Worker - framework-agnostic)
 
 ```ts
 import { createFpdfWorker } from "fpdf-wasm/worker";
