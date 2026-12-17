@@ -262,11 +262,16 @@ jobs:
           mv "wasm/dist/${TGZ}" "dist/fpdf-wasm-${TAG}.tgz"
 
       - name: Publish to npm (when NPM_TOKEN secret is set)
-        if: ${{ secrets.NPM_TOKEN != '' && needs.resolve-version.outputs.draft == 'false' }}
+        if: ${{ needs.resolve-version.outputs.draft == 'false' }}
         working-directory: wasm/dist
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --access public
+        run: |
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            npm publish --access public
+          else
+            echo "NPM_TOKEN not set; skipping npm publish."
+          fi
 
       - name: Upload WASM npm tarball
         uses: actions/upload-artifact@v7
