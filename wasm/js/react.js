@@ -39,27 +39,26 @@ function wrapDirectDoc(rawDoc) {
     sizes,
     info,
     pageSize: (page) => sizes[page],
-    renderPage: (page, scale = 1.0) => Promise.resolve(rawDoc.renderPage(page, scale)),
-    renderTile: (page, scale, x0, y0, x1, y1) =>
-      Promise.resolve(rawDoc.renderTile(page, scale, x0, y0, x1, y1)),
-    renderPreview: (page, maxDim = 320) => Promise.resolve(rawDoc.renderPreview(page, maxDim)),
-    renderToCanvas: (canvas, page, scale = 1.0) =>
-      Promise.resolve(rawDoc.renderToCanvas(canvas, page, scale)),
-    renderPagePng: (page, scale = 1.0) => Promise.resolve(rawDoc.renderPagePng(page, scale)),
-    pageText: (page) => Promise.resolve(rawDoc.pageText(page)),
-    pageTextLayout: (page) => Promise.resolve(rawDoc.pageTextLayout(page)),
-    search: (query, opts) => Promise.resolve(rawDoc.search(query, opts)),
-    setCacheLimits: (limits) => {
+    renderPage: async (page, scale = 1.0) => rawDoc.renderPage(page, scale),
+    renderTile: async (page, scale, x0, y0, x1, y1) =>
+      rawDoc.renderTile(page, scale, x0, y0, x1, y1),
+    renderPreview: async (page, maxDim = 320) => rawDoc.renderPreview(page, maxDim),
+    renderToCanvas: async (canvas, page, scale = 1.0) =>
+      rawDoc.renderToCanvas(canvas, page, scale),
+    renderPagePng: async (page, scale = 1.0) => rawDoc.renderPagePng(page, scale),
+    pageText: async (page) => rawDoc.pageText(page),
+    pageTextLayout: async (page) => rawDoc.pageTextLayout(page),
+    search: async (query, opts) => rawDoc.search(query, opts),
+    setCacheLimits: async (limits) => {
       rawDoc.setCacheLimits(limits);
-      return Promise.resolve(true);
+      return true;
     },
-    trimCaches: () => {
+    trimCaches: async () => {
       rawDoc.trimCaches();
-      return Promise.resolve(true);
+      return true;
     },
-    close: () => {
+    close: async () => {
       rawDoc.close();
-      return Promise.resolve();
     },
   };
 }
@@ -149,7 +148,16 @@ export function useFpdfDocument(source, options = {}) {
     let openedDoc = null;
     const ac = new AbortController();
 
-    setState((prev) => ({ ...prev, loading: true, error: null }));
+    setState({
+      doc: null,
+      pageCount: 0,
+      sizes: [],
+      info: null,
+      loading: true,
+      error: null,
+      openMs: null,
+      mode: null,
+    });
 
     (async () => {
       try {
@@ -517,13 +525,14 @@ export const PdfViewer = forwardRef(function PdfViewer(
     [layout.offsets, padding]
   );
 
-  // Jump to initialPage once when layout becomes ready.
+  // Jump to initialPage once when layout (and container width for fitWidth) is ready.
   useEffect(() => {
+    if (fitWidth && viewport.width <= 0) return;
     if (!initialScrolledRef.current && initialPage > 1 && layout.offsets.length >= initialPage) {
       initialScrolledRef.current = true;
       scrollToPage(initialPage);
     }
-  }, [initialPage, layout.offsets.length, scrollToPage]);
+  }, [fitWidth, viewport.width, initialPage, layout.offsets.length, scrollToPage]);
 
   useImperativeHandle(
     ref,
