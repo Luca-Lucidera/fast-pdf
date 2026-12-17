@@ -79,3 +79,29 @@ jobs:
 
       - name: Build binary target (0 warnings)
         run: cargo build --bins --locked
+
+  wasm:
+    name: Headless WASM
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-wasm"
+          cache-on-failure: true
+
+      - name: Run fpdf-wasm unit tests (0 warnings)
+        run: cargo test -p fpdf-wasm --locked
+
+      - name: Build headless WASM package (0 warnings)
+        run: bash wasm/build.sh

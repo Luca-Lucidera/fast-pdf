@@ -1,32 +1,24 @@
-# `@fpdf/wasm` (Headless WebAssembly PDF Engine)
+# `fpdf-wasm` (Headless WebAssembly PDF Engine)
 
 Pure-Rust, zero-dependency headless WebAssembly build of the `fpdf` PDF engine.
-Works in browsers, Web Workers, Vite/Next.js, Node.js, Bun, and Deno.
+Works in browsers, Web Workers, Next.js, Vite, Webpack, Node.js, Bun, and Deno.
 
-## Build
+## Install
 
-Prerequisites: Rust toolchain with the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`). No `wasm-pack` or `wasm-bindgen` required.
-
-```powershell
-# Windows
-.\wasm\build.ps1
-
-# Linux / macOS
-./wasm/build.sh
+```bash
+npm install fpdf-wasm
 ```
 
-Outputs a self-contained ESM package in `wasm/dist/`:
-- `fpdf_wasm.wasm` (compiled engine, optionally with bundled SIL OFL `LiberationSans-Regular.ttf` fallback font)
-- `index.js`, `index.d.ts` (main-thread / Node / Bun API)
-- `worker.js`, `worker-client.js` (off-main-thread Web Worker runner & client)
-- `package.json`
+Or install directly from a GitHub Release tarball before publishing to npm:
 
-Pass `-NoBundledFont` (`--no-bundled-font` on Unix) to omit the 139 KB bundled fallback font if your host app registers its own fonts via `registerFallbackFont()`.
+```bash
+npm install https://github.com/Luca-Lucidera/fast-pdf/releases/download/v0.1.0/fpdf-wasm-v0.1.0.tgz
+```
 
 ## Quick Start (Browser Web Worker - recommended for 300+ page previews)
 
 ```ts
-import { createFpdfWorker } from "@fpdf/wasm/worker";
+import { createFpdfWorker } from "fpdf-wasm/worker";
 
 const worker = await createFpdfWorker();
 const pdfBytes = new Uint8Array(await fetch("/annual-report-300.pdf").then((r) => r.arrayBuffer()));
@@ -52,7 +44,7 @@ worker.terminate();
 
 ```ts
 import { readFile, writeFile } from "node:fs/promises";
-import { initFpdf } from "@fpdf/wasm";
+import { initFpdf } from "fpdf-wasm";
 
 const fpdf = await initFpdf();
 const doc = fpdf.open(await readFile("annual-report-300.pdf"));
@@ -65,6 +57,34 @@ await writeFile("page-1.png", png);
 
 doc.close();
 ```
+
+## Build & Pack / Publish from Source
+
+Prerequisites: Rust toolchain with the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`). No `wasm-pack` or `wasm-bindgen` required.
+
+```powershell
+# Windows
+.\wasm\build.ps1
+
+# Linux / macOS
+./wasm/build.sh
+```
+
+This produces a publish-ready npm package in `wasm/dist/`:
+- `fpdf_wasm.wasm` (compiled engine, with optional bundled SIL OFL `LiberationSans-Regular.ttf`)
+- `index.js`, `node.js`, `core.js`, `index.d.ts` (conditional browser/Node ESM exports)
+- `worker.js`, `worker-client.js`, `worker.d.ts` (bundler-friendly Web Worker client)
+- `package.json`, `README.md`, `LICENSE_LIBERATION`
+
+To pack a tarball or publish to npm:
+
+```bash
+cd wasm/dist
+npm pack              # creates fpdf-wasm-0.1.0.tgz
+npm publish --access public
+```
+
+Pass `-NoBundledFont` (`--no-bundled-font` on Unix) to omit the 139 KB bundled fallback font if your host app registers its own fonts via `registerFallbackFont()`.
 
 ## Fallback Fonts for Non-Embedded PDFs
 

@@ -1,7 +1,8 @@
 // Main-thread async client for the fpdf Web Worker.
-// Keeps the browser UI at 60 FPS even while rendering complex pages or searching 300+ page PDFs.
+// Uses static `new Worker(new URL("./worker.js", import.meta.url), { type: "module" })` so
+// Vite, Webpack 5, and Next.js Turbopack automatically bundle the worker from node_modules.
 
-import { FpdfError } from "./index.js";
+import { FpdfError } from "./core.js";
 
 /**
  * Starts a dedicated Web Worker running `fpdf_wasm.wasm`.
@@ -10,8 +11,9 @@ import { FpdfError } from "./index.js";
  * @returns {Promise<FpdfWorkerClient>}
  */
 export async function createFpdfWorker(options = {}) {
-  const workerUrl = options.workerUrl ?? new URL("./worker.js", import.meta.url);
-  const worker = new Worker(workerUrl, { type: "module" });
+  const worker = options.workerUrl
+    ? new Worker(options.workerUrl, { type: "module" })
+    : new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
   const client = new FpdfWorkerClient(worker);
   await client._call("init", { wasmSource: options.wasmSource });
   return client;
@@ -122,7 +124,11 @@ export class FpdfWorkerDocument {
     if (canvas.height !== height) canvas.height = height;
     const ctx = canvas.getContext("2d");
     if (!ctx) throw new Error("Failed to acquire 2D canvas context");
-    ctx.putImageData(new ImageData(rgba, width, height), 0, 0);
+    const data =
+      rgba.buffer instanceof ArrayBuffer
+        ? new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength)
+        : new Uint8ClampedArray(rgba);
+    ctx.putImageData(new ImageData(data, width, height), 0, 0);
     return { width, height };
   }
 
