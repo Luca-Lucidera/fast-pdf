@@ -25,6 +25,23 @@ self.onmessage = async (event) => {
         result = true;
         break;
       }
+      case "setImageCacheLimit": {
+        ensureMod();
+        mod.setImageCacheLimit(payload.budgetMb);
+        result = true;
+        break;
+      }
+      case "clearImageCache": {
+        ensureMod();
+        mod.clearImageCache();
+        result = true;
+        break;
+      }
+      case "imageCacheBytes": {
+        ensureMod();
+        result = mod.imageCacheBytes();
+        break;
+      }
       case "registerFallbackFont": {
         ensureMod();
         mod.registerFallbackFont(payload.slot, payload.bytes);

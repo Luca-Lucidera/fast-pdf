@@ -44,6 +44,10 @@ export declare class FpdfWorkerClient {
   ): Promise<FpdfWorkerDocument>;
   attachCanvas(canvas: OffscreenCanvas): Promise<number>;
   detachCanvas(canvasId: number): Promise<boolean>;
+  /** Budget of the decoded-image cache shared by every document in the worker (default 256 MB). */
+  setImageCacheLimit(budgetMb: number): Promise<boolean>;
+  clearImageCache(): Promise<boolean>;
+  imageCacheBytes(): Promise<number>;
   terminate(): void;
 }
 

@@ -36,6 +36,7 @@ Conditional package `exports` automatically select the browser entrypoint (`./in
    - WASM linear memory is not garbage-collected. Call `doc.close()` (sync on `FpdfDocument`, async on `FpdfWorkerDocument`) when done.
    - `useFpdfDocument` and `<PdfViewer>` automatically close documents and manage a shared warm Web Worker pool (and terminate dedicated workers created for binary `wasmSource`).
    - If you call `createFpdfWorker()` directly, call `worker.terminate()` when tearing down.
+   - All documents of a module or worker share one decoded-image cache, an LRU with a 256 MB default. A closed document's images stay in it, so reopening the same file is instant. Lower the budget with `setImageCacheLimit(mb)`. Free the cache with `clearImageCache()`.
 5. **Scale & HiDPI (`devicePixelRatio`).**
    - `scale = 1.0` equals 72 DPI (1 PDF point = 1 px).
    - `<PdfPage>` and `<PdfViewer>` automatically scale the backing canvas by `Math.min(window.devicePixelRatio || 1, maxDevicePixelRatio)` (default `maxDevicePixelRatio = 2`) while keeping CSS display size at `pageWidth * scale`.
@@ -257,6 +258,7 @@ try {
   - `open(pdfBytes: Uint8Array | ArrayBuffer, options?: { password?: string }): FpdfDocument`
   - `registerFallbackFont(slot: FallbackFontSlotName | number, fontBytes: Uint8Array | ArrayBuffer): void`
   - `releaseResultBuffer(): void`
+  - `setImageCacheLimit(budgetMb: number): void`, `imageCacheBytes(): number`, `clearImageCache(): void`. These act on the decoded-image cache that all documents share (default 256 MB, LRU).
 - `FpdfDocument`:
   - `pageCount: number`, `closed: boolean`
   - `info(): DocumentInfo` (`pageCount`, `version`, `encrypted`, `rebuilt`, `fileSize`, `title`, `author`, `subject`, `creator`, `producer`)
@@ -271,11 +273,12 @@ try {
   - `pageText(page: number): string`
   - `pageTextLayout(page: number): { lines: Array<{ text, rect: [number, number, number, number], fontSize, origin: [number, number], dir: [number, number] }> }`
   - `search(query: string, options?: { startPage?: number, endPage?: number, caseSensitive?: boolean, maxMatches?: number }): SearchMatch[]`
-  - `setCacheLimits(limits?: { maxPages?: number, budgetMb?: number }): void`, `trimCaches(): void`, `close(): void`
+  - `setCacheLimits(limits?: { maxPages?: number, budgetMb?: number, imageBudgetMb?: number }): void`. `maxPages` and `budgetMb` limit this document's display lists. `imageBudgetMb` sets the shared image cache's budget.
+  - `trimCaches(): void` frees this document's display lists, text and decoded images. `close(): void`
 
 ### `"fpdf-wasm/worker"`
 - `createFpdfWorker(options?: { workerUrl?: string | URL, wasmSource?: string | URL | ArrayBuffer | WebAssembly.Module }): Promise<FpdfWorkerClient>`
-- `FpdfWorkerClient`: `open(bytes, { password?, transfer? }): Promise<FpdfWorkerDocument>`, `registerFallbackFont(slot, bytes): Promise<boolean>`, `attachCanvas(canvas: OffscreenCanvas): Promise<number>`, `detachCanvas(canvasId: number): Promise<boolean>`, `terminate(): void`
+- `FpdfWorkerClient`: `open(bytes, { password?, transfer? }): Promise<FpdfWorkerDocument>`, `registerFallbackFont(slot, bytes): Promise<boolean>`, `attachCanvas(canvas: OffscreenCanvas): Promise<number>`, `detachCanvas(canvasId: number): Promise<boolean>`, `setImageCacheLimit(budgetMb): Promise<boolean>`, `clearImageCache(): Promise<boolean>`, `imageCacheBytes(): Promise<number>`, `terminate(): void`
 - `FpdfWorkerDocument`: `pageCount`, `sizes`, `info`, `pageSize(page)`, plus async Promise equivalents of all `FpdfDocument` methods (`renderPage`, `renderTile`, `renderPreview`, `renderToCanvas`, `renderPagePng`, `setRenderAnnotations`, `extractPages`, `pageText`, `pageTextLayout`, `search`, `setCacheLimits`, `trimCaches`, `close`). `renderToCanvas` accepts an `HTMLCanvasElement`/`OffscreenCanvas` (rendered via 2D context on the caller thread) or a persistent `canvasId` returned by `attachCanvas()` (drawn directly inside the worker with zero pixel copy).
 
 ### `"fpdf-wasm/react"` (`"use client"`)

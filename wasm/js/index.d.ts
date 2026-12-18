@@ -97,8 +97,12 @@ export interface RenderOptions {
 }
 
 export interface CacheLimits {
+  /** Display lists kept for this document (default 16). */
   maxPages?: number;
+  /** Display-list budget of this document in MB (default 32). */
   budgetMb?: number;
+  /** Budget in MB of the decoded-image cache shared by all documents of the module (default 256). */
+  imageBudgetMb?: number;
 }
 
 export type WasmSource =
@@ -115,6 +119,12 @@ export declare class FpdfModule {
   registerFallbackFont(slot: FallbackFontSlotName | number, fontBytes: Uint8Array | ArrayBuffer): void;
   open(pdfBytes: Uint8Array | ArrayBuffer, options?: OpenOptions): FpdfDocument;
   releaseResultBuffer(): void;
+  /** Budget of the decoded-image cache shared by every document of this module (default 256 MB). */
+  setImageCacheLimit(budgetMb: number): void;
+  /** Bytes held by the shared decoded-image cache. */
+  imageCacheBytes(): number;
+  /** Drops every decoded image, including those kept from closed documents. */
+  clearImageCache(): void;
 }
 
 export declare class FpdfDocument {

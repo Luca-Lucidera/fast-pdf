@@ -175,6 +175,26 @@ export class FpdfModule {
   releaseResultBuffer() {
     this._exports.fpdf_release_result();
   }
+
+  /**
+   * Sets the budget of the decoded-image cache shared by every document of this module
+   * (default 256 MB). Least recently used images are evicted right away when over budget.
+   *
+   * @param {number} budgetMb
+   */
+  setImageCacheLimit(budgetMb) {
+    this._exports.fpdf_set_image_cache_limit(Math.max(0, budgetMb | 0));
+  }
+
+  /** Bytes held by the shared decoded-image cache. */
+  imageCacheBytes() {
+    return this._exports.fpdf_image_cache_bytes() >>> 0;
+  }
+
+  /** Drops every decoded image of every document (also those kept from closed documents). */
+  clearImageCache() {
+    this._exports.fpdf_clear_image_cache();
+  }
 }
 
 export class FpdfDocument {
@@ -490,16 +510,20 @@ export class FpdfDocument {
   }
 
   /**
-   * Configures the per-document display-list LRU cache limits.
+   * Configures the per-document display-list LRU cache limits and, with `imageBudgetMb`, the
+   * budget of the decoded-image cache that all documents of the module share (default 256 MB).
    *
-   * @param {{ maxPages?: number, budgetMb?: number }} limits
+   * @param {{ maxPages?: number, budgetMb?: number, imageBudgetMb?: number }} limits
    */
-  setCacheLimits({ maxPages = 16, budgetMb = 32 } = {}) {
+  setCacheLimits({ maxPages = 16, budgetMb = 32, imageBudgetMb } = {}) {
     this._assertOpen();
     this._exports.fpdf_set_cache_limits(this._handle, maxPages | 0, budgetMb | 0);
+    if (imageBudgetMb !== undefined) {
+      this._mod.setImageCacheLimit(imageBudgetMb);
+    }
   }
 
-  /** Frees cached display lists, text layouts, and decoded images while keeping the document open. */
+  /** Frees this document's cached display lists, text layouts, and decoded images while keeping it open. */
   trimCaches() {
     this._assertOpen();
     this._exports.fpdf_trim_caches(this._handle);

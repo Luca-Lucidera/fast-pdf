@@ -1,5 +1,8 @@
 param(
-    [switch]$NoBundledFont
+    [switch]$NoBundledFont,
+    # WebAssembly SIMD (128-bit) speeds up JPEG decoding and image drawing; every current
+    # browser, Node.js, Bun and Deno support it. -NoSimd builds for older runtimes.
+    [switch]$NoSimd
 )
 
 $ErrorActionPreference = 'Stop'
@@ -10,7 +13,7 @@ try {
     if ($NoBundledFont) {
         $args += '--no-default-features'
     }
-    $env:RUSTFLAGS = '-D warnings'
+    $env:RUSTFLAGS = if ($NoSimd) { '-D warnings' } else { '-D warnings -C target-feature=+simd128' }
     & cargo @args
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -25,7 +28,9 @@ try {
     Copy-Item $wasmSrc $wasmDst -Force
 
     if (Get-Command wasm-opt -ErrorAction SilentlyContinue) {
-        & wasm-opt -O3 --enable-bulk-memory --enable-sign-ext -o $wasmDst $wasmDst
+        $features = @('--enable-bulk-memory', '--enable-sign-ext')
+        if (-not $NoSimd) { $features += '--enable-simd' }
+        & wasm-opt -O3 @features -o $wasmDst $wasmDst
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 
