@@ -86,7 +86,7 @@ jobs:
             platform: linux-x64
             rustflags: "-C link-arg=-fuse-ld=lld"
           - name: macOS arm64
-            os: macos-latest
+            os: macos-15
             platform: macos-arm64
             rustflags: ""
 
