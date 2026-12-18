@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::content::{DisplayList, Item, NO_CLIP};
 use super::geom::{IRect, Rect};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
 use super::image::{ImageSource, Pixmap};
@@ -303,6 +304,7 @@ fn image_level(img: &ImageSource, m: &[f32; 6], scale: f32) -> u8 {
 /// Decodes, on up to `max_threads` helper threads, the images `area` needs that are not in the
 /// cache yet. Rendering afterwards finds them ready, so a page with many large images shows up
 /// after the slowest single decode instead of the sum of all of them.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn predecode(pdf: &Pdf, dl: &DisplayList, scale: f32, area: IRect, max_threads: usize, cancel: Option<&AtomicBool>) {
     let s = scale;
     let area_f = Rect::new(area.x0 as f32 / s, area.y0 as f32 / s, area.x1 as f32 / s, area.y1 as f32 / s);
@@ -338,6 +340,9 @@ pub fn predecode(pdf: &Pdf, dl: &DisplayList, scale: f32, area: IRect, max_threa
         }
     });
 }
+
+#[cfg(target_arch = "wasm32")]
+pub fn predecode(_pdf: &Pdf, _dl: &DisplayList, _scale: f32, _area: IRect, _max_threads: usize, _cancel: Option<&AtomicBool>) {}
 
 /// Renders `area` (device pixels at `scale` px/pt) of a display list to straight RGBA8.
 /// Returns `None` when cancelled.

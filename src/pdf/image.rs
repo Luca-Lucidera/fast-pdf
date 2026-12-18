@@ -183,6 +183,7 @@ impl ImageSource {
     }
 
     /// Timing breakdown for diagnostics: (description, stream/entropy decode ms, total decode ms).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn profile(&self, doc: &Document) -> (String, f64, f64) {
         let t = std::time::Instant::now();
         let s = self.samples(doc, 0);
@@ -559,8 +560,10 @@ impl ImageCache {
         let pm = slot
             .get_or_init(|| {
                 decoded = true;
+                #[cfg(not(target_arch = "wasm32"))]
                 let t = std::time::Instant::now();
                 let p = Arc::new(img.decode(doc, level));
+                #[cfg(not(target_arch = "wasm32"))]
                 self.decode_nanos.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 p
             })

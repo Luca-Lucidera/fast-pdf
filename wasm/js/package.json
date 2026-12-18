@@ -1,0 +1,71 @@
+{
+  "name": "fpdf-wasm",
+  "version": "0.1.0",
+  "description": "Headless WebAssembly build of the pure-Rust fpdf PDF engine",
+  "type": "module",
+  "main": "./node.js",
+  "module": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "browser": "./index.js",
+      "node": "./node.js",
+      "default": "./index.js"
+    },
+    "./react": {
+      "types": "./react.d.ts",
+      "import": "./react.js"
+    },
+    "./worker": {
+      "types": "./worker.d.ts",
+      "import": "./worker-client.js"
+    },
+    "./worker-entry": "./worker.js",
+    "./fpdf_wasm.wasm": "./fpdf_wasm.wasm"
+  },
+  "files": [
+    "core.js",
+    "index.js",
+    "index.d.ts",
+    "node.js",
+    "react.js",
+    "react.d.ts",
+    "worker.js",
+    "worker-client.js",
+    "worker.d.ts",
+    "fpdf_wasm.wasm",
+    "README.md",
+    "LICENSE_LIBERATION"
+  ],
+  "peerDependencies": {
+    "react": ">=18"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  },
+  "keywords": [
+    "pdf",
+    "wasm",
+    "webassembly",
+    "rust",
+    "renderer",
+    "viewer",
+    "headless"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Luca-Lucidera/fast-pdf.git",
+    "directory": "wasm"
+  },
+  "homepage": "https://github.com/Luca-Lucidera/fast-pdf#readme",
+  "bugs": {
+    "url": "https://github.com/Luca-Lucidera/fast-pdf/issues"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "sideEffects": false
+}

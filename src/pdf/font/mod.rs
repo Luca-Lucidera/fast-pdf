@@ -55,6 +55,94 @@ pub struct Font {
     pub kind: &'static str,
 }
 
+/// Slots for in-memory fallback TrueType fonts used when a PDF references a non-embedded font
+/// (e.g. Standard 14 Helvetica, Times, Courier). Essential on WASM where no OS font directory exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum FallbackFont {
+    Sans = 0,
+    SansBold = 1,
+    SansItalic = 2,
+    SansBoldItalic = 3,
+    Serif = 4,
+    SerifBold = 5,
+    SerifItalic = 6,
+    SerifBoldItalic = 7,
+    Mono = 8,
+    MonoBold = 9,
+    MonoItalic = 10,
+    MonoBoldItalic = 11,
+    Symbol = 12,
+    Dingbats = 13,
+}
+
+impl FallbackFont {
+    pub fn from_u32(v: u32) -> Option<FallbackFont> {
+        match v {
+            0 => Some(FallbackFont::Sans),
+            1 => Some(FallbackFont::SansBold),
+            2 => Some(FallbackFont::SansItalic),
+            3 => Some(FallbackFont::SansBoldItalic),
+            4 => Some(FallbackFont::Serif),
+            5 => Some(FallbackFont::SerifBold),
+            6 => Some(FallbackFont::SerifItalic),
+            7 => Some(FallbackFont::SerifBoldItalic),
+            8 => Some(FallbackFont::Mono),
+            9 => Some(FallbackFont::MonoBold),
+            10 => Some(FallbackFont::MonoItalic),
+            11 => Some(FallbackFont::MonoBoldItalic),
+            12 => Some(FallbackFont::Symbol),
+            13 => Some(FallbackFont::Dingbats),
+            _ => None,
+        }
+    }
+}
+
+fn registered_fonts() -> &'static Mutex<HashMap<FallbackFont, Arc<TrueType>>> {
+    static REG: OnceLock<Mutex<HashMap<FallbackFont, Arc<TrueType>>>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Registers an in-memory TrueType font (`glyf` outlines) for a fallback slot.
+/// Returns `true` if the bytes parsed as a valid TrueType font with glyph outlines.
+pub fn register_fallback_font(slot: FallbackFont, bytes: Vec<u8>) -> bool {
+    let Some(tt) = TrueType::parse(bytes).filter(|t| t.has_glyf()) else {
+        return false;
+    };
+    registered_fonts().lock().unwrap().insert(slot, Arc::new(tt));
+    true
+}
+
+/// Returns `true` if a fallback font is registered for `slot`.
+pub fn has_fallback_font(slot: FallbackFont) -> bool {
+    registered_fonts().lock().unwrap().contains_key(&slot)
+}
+
+fn registered_substitute(slot: FallbackFont) -> Option<Arc<TrueType>> {
+    let g = registered_fonts().lock().unwrap();
+    if g.is_empty() {
+        return None;
+    }
+    let chain: &[FallbackFont] = match slot {
+        FallbackFont::Symbol => &[FallbackFont::Symbol],
+        FallbackFont::Dingbats => &[FallbackFont::Dingbats],
+        FallbackFont::Sans => &[FallbackFont::Sans],
+        FallbackFont::SansBold => &[FallbackFont::SansBold, FallbackFont::Sans],
+        FallbackFont::SansItalic => &[FallbackFont::SansItalic, FallbackFont::Sans],
+        FallbackFont::SansBoldItalic => &[FallbackFont::SansBoldItalic, FallbackFont::SansBold, FallbackFont::SansItalic, FallbackFont::Sans],
+        FallbackFont::Serif => &[FallbackFont::Serif, FallbackFont::Sans],
+        FallbackFont::SerifBold => &[FallbackFont::SerifBold, FallbackFont::Serif, FallbackFont::SansBold, FallbackFont::Sans],
+        FallbackFont::SerifItalic => &[FallbackFont::SerifItalic, FallbackFont::Serif, FallbackFont::SansItalic, FallbackFont::Sans],
+        FallbackFont::SerifBoldItalic => &[FallbackFont::SerifBoldItalic, FallbackFont::SerifBold, FallbackFont::Serif, FallbackFont::SansBold, FallbackFont::Sans],
+        FallbackFont::Mono => &[FallbackFont::Mono, FallbackFont::Sans],
+        FallbackFont::MonoBold => &[FallbackFont::MonoBold, FallbackFont::Mono, FallbackFont::SansBold, FallbackFont::Sans],
+        FallbackFont::MonoItalic => &[FallbackFont::MonoItalic, FallbackFont::Mono, FallbackFont::SansItalic, FallbackFont::Sans],
+        FallbackFont::MonoBoldItalic => &[FallbackFont::MonoBoldItalic, FallbackFont::MonoBold, FallbackFont::Mono, FallbackFont::SansBold, FallbackFont::Sans],
+    };
+    chain.iter().find_map(|s| g.get(s).cloned())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn system_font(file: &str) -> Option<Arc<TrueType>> {
     static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<TrueType>>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -71,43 +159,82 @@ fn system_font(file: &str) -> Option<Arc<TrueType>> {
     font
 }
 
-/// Picks a substitute system font for a non-embedded font.
+/// Picks a substitute font (in-memory registered fallback first, then OS fonts on native targets)
+/// for a non-embedded PDF font.
 fn substitute(name: &str, flags: i64) -> Option<(Arc<TrueType>, bool)> {
     let n = name.to_ascii_lowercase();
     let bold = n.contains("bold") || n.contains("black") || n.contains("heavy") || n.contains("semibold") || flags & (1 << 18) != 0;
     let italic = n.contains("italic") || n.contains("oblique") || flags & (1 << 6) != 0;
-    let pick = |r: &str, b: &str, i: &str, bi: &str| -> String {
-        match (bold, italic) {
-            (false, false) => r,
-            (true, false) => b,
-            (false, true) => i,
-            (true, true) => bi,
-        }
-        .to_string()
-    };
     if n.contains("symbol") {
+        if let Some(f) = registered_substitute(FallbackFont::Symbol) {
+            return Some((f, true));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(f) = system_font("symbol.ttf") {
             return Some((f, true));
         }
     }
     if n.contains("dingbat") || n.contains("wingding") {
+        if let Some(f) = registered_substitute(FallbackFont::Dingbats) {
+            return Some((f, true));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(f) = system_font("wingding.ttf") {
             return Some((f, true));
         }
     }
-    let file = if n.contains("courier") || n.contains("mono") || n.contains("consol") || flags & 1 != 0 {
-        pick("cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf")
-    } else if n.contains("times") || n.contains("georgia") || n.contains("garamond") || n.contains("minion") || n.contains("serif") && !n.contains("sans") || (flags & 2 != 0 && !n.contains("arial") && !n.contains("helvetica")) {
-        pick("times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf")
-    } else {
-        pick("arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf")
+    let is_mono = n.contains("courier") || n.contains("mono") || n.contains("consol") || flags & 1 != 0;
+    let is_serif = !is_mono
+        && (n.contains("times")
+            || n.contains("georgia")
+            || n.contains("garamond")
+            || n.contains("minion")
+            || (n.contains("serif") && !n.contains("sans"))
+            || (flags & 2 != 0 && !n.contains("arial") && !n.contains("helvetica")));
+    let slot = match (is_mono, is_serif, bold, italic) {
+        (true, _, false, false) => FallbackFont::Mono,
+        (true, _, true, false) => FallbackFont::MonoBold,
+        (true, _, false, true) => FallbackFont::MonoItalic,
+        (true, _, true, true) => FallbackFont::MonoBoldItalic,
+        (false, true, false, false) => FallbackFont::Serif,
+        (false, true, true, false) => FallbackFont::SerifBold,
+        (false, true, false, true) => FallbackFont::SerifItalic,
+        (false, true, true, true) => FallbackFont::SerifBoldItalic,
+        (false, false, false, false) => FallbackFont::Sans,
+        (false, false, true, false) => FallbackFont::SansBold,
+        (false, false, false, true) => FallbackFont::SansItalic,
+        (false, false, true, true) => FallbackFont::SansBoldItalic,
     };
-    system_font(&file)
-        .or_else(|| system_font("arial.ttf"))
-        .or_else(|| system_font("LiberationSans-Regular.ttf"))
-        .or_else(|| system_font("DejaVuSans.ttf"))
-        .or_else(|| system_font("Arial.ttf"))
-        .map(|f| (f, false))
+    if let Some(f) = registered_substitute(slot) {
+        return Some((f, false));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let pick = |r: &str, b: &str, i: &str, bi: &str| -> String {
+            match (bold, italic) {
+                (false, false) => r,
+                (true, false) => b,
+                (false, true) => i,
+                (true, true) => bi,
+            }
+            .to_string()
+        };
+        let file = if is_mono {
+            pick("cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf")
+        } else if is_serif {
+            pick("times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf")
+        } else {
+            pick("arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf")
+        };
+        return system_font(&file)
+            .or_else(|| system_font("arial.ttf"))
+            .or_else(|| system_font("LiberationSans-Regular.ttf"))
+            .or_else(|| system_font("DejaVuSans.ttf"))
+            .or_else(|| system_font("Arial.ttf"))
+            .map(|f| (f, false));
+    }
+    #[cfg(target_arch = "wasm32")]
+    None
 }
 
 impl Font {

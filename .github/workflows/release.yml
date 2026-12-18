@@ -217,9 +217,78 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  build-wasm:
+    name: Build Headless WASM (npm package)
+    needs: resolve-version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "release-wasm"
+          cache-on-failure: true
+
+      - name: Run fpdf-wasm tests and build npm package
+        env:
+          TAG: ${{ needs.resolve-version.outputs.tag }}
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo test -p fpdf-wasm --locked
+          bash wasm/build.sh
+          node -e '
+            const fs = require("fs");
+            const p = "wasm/dist/package.json";
+            const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
+            pkg.version = process.env.VERSION;
+            fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
+          '
+          mkdir -p dist
+          TGZ=$(cd wasm/dist && npm pack --silent)
+          mv "wasm/dist/${TGZ}" "dist/fpdf-wasm-${TAG}.tgz"
+
+      - name: Publish to npm (when NPM_TOKEN secret is set)
+        if: ${{ needs.resolve-version.outputs.draft == 'false' }}
+        working-directory: wasm/dist
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          PRERELEASE: ${{ needs.resolve-version.outputs.prerelease }}
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            if [ "${PRERELEASE}" = "true" ] || [[ "${VERSION}" == *-* ]]; then
+              npm publish --access public --tag next
+            else
+              npm publish --access public
+            fi
+          else
+            echo "NPM_TOKEN not set; skipping npm publish."
+          fi
+
+      - name: Upload WASM npm tarball
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-wasm
+          path: dist/*
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
-    needs: [resolve-version, build]
+    needs: [resolve-version, build, build-wasm]
     runs-on: ubuntu-latest
     steps:
       - name: Download all release artifacts
@@ -250,6 +319,7 @@ jobs:
           - **Windows (x64)**: \`fpdf-${TAG}-windows-x64-setup.exe\` (installer) or \`fpdf-${TAG}-windows-x64.zip\` (portable)
           - **macOS (Apple Silicon)**: \`fpdf-${TAG}-macos-arm64.zip\` (\`FPDF.app\`)
           - **Linux (x64)**: \`fpdf-${TAG}-linux-x64.tar.gz\` (includes \`install.sh\` and \`.desktop\` entry)
+          - **WebAssembly (npm)**: \`fpdf-wasm-${TAG}.tgz\` (install via \`npm install fpdf-wasm\` or directly from this tarball)
 
           > **Unsigned binaries note**: Releases are not yet code-signed.
           > - On **Windows**, SmartScreen may prompt: click *More info → Run anyway*.

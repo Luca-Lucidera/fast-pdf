@@ -103,6 +103,17 @@ In the viewer, an encrypted document opens a password prompt automatically, and 
 - Drag a tab onto the workspace to snap it left/right (top/bottom near the edges) · drag the divider to resize, double click it for 50/50 · click or scroll inside a pane to focus it
 - Sign Mode: `Delete` / `Backspace` Remove the selected signature · `Esc` Cancel placement / deselect
 
+## Headless WebAssembly Build (`fpdf-wasm`)
+
+The pure-Rust PDF engine (`src/pdf/`, `src/png.rs`) also compiles headlessly to `wasm32-unknown-unknown` with zero GPUI or OS dependencies (`wasm/`):
+
+```powershell
+rustup target add wasm32-unknown-unknown
+.\wasm\build.ps1       # or ./wasm/build.sh on Linux / macOS
+```
+
+This produces an npm-ready ESM package in `wasm/dist/` (`fpdf-wasm`, with browser/Node conditional exports and a Web Worker client at `fpdf-wasm/worker`). See [`wasm/README.md`](wasm/README.md) for npm installation, usage, and fallback font registration.
+
 ## Acknowledgements
 
 The typed-signature styles use the Hershey Script Simplex and Roman Simplex stroke fonts. The Hershey Fonts were originally created by Dr. A. V. Hershey while working at the U. S. National Bureau of Standards; the format of the font data was originally created by James Hurt, Cognition, Inc., 900 Technology Park Drive, Billerica, MA 01821.

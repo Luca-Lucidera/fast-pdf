@@ -1,13 +1,6 @@
 //! Minimal OS helpers where GPUI does not expose an equivalent API:
-//! process memory counters, system CSPRNG, Unicode NFKC normalization, local date/timezone,
+//! process memory counters, system CSPRNG, local date/timezone,
 //! system printing, parent console attachment on Windows, and window capture for `--snap`.
-
-use unicode_normalization::UnicodeNormalization;
-
-/// Full Unicode NFKC normalization (used for PDF AES-256 R6 SASLprep password preparation).
-pub fn nfkc(s: &str) -> Option<String> {
-    Some(s.nfkc().collect())
-}
 
 #[cfg(windows)]
 mod win {

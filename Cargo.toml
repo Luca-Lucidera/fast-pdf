@@ -1,15 +1,33 @@
+[workspace]
+members = [".", "wasm"]
+default-members = ["."]
+resolver = "2"
+
 [package]
 name = "fpdf"
 version = "0.1.0"
 edition = "2021"
 
+[lib]
+name = "fpdf_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fpdf"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[features]
+default = ["desktop"]
+desktop = ["dep:gpui", "dep:image", "dep:rustls", "dep:smallvec", "dep:ureq"]
+
 [dependencies]
-gpui = "0.2.2"
-image = { version = "0.25", default-features = false }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
-smallvec = "1"
+gpui = { version = "0.2.2", optional = true }
+image = { version = "0.25", default-features = false, optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring"], optional = true }
+smallvec = { version = "1", optional = true }
 unicode-normalization = "0.1"
-ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
 
 [profile.release]
 opt-level = 3
@@ -17,6 +35,14 @@ lto = "thin"
 codegen-units = 4
 panic = "unwind"
 debug = false
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
 
 [profile.dev]
 opt-level = 1

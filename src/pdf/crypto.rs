@@ -854,7 +854,8 @@ pub fn saslprep(pw: &str, allow_unassigned: bool) -> Result<String, String> {
     let mut run = String::new();
     let flush = |run: &mut String, out: &mut String| -> Result<(), String> {
         if !run.is_empty() {
-            let norm = crate::sys::nfkc(run).ok_or_else(|| "impossibile normalizzare la password (NFKC)".to_string())?;
+            use unicode_normalization::UnicodeNormalization;
+            let norm: String = run.nfkc().collect();
             out.push_str(&norm);
             run.clear();
         }
@@ -975,7 +976,9 @@ fn modern_passwords(pw: &str) -> Vec<Vec<u8>> {
             _ => Some(c),
         })
         .collect();
-    if let Some(modern_nfkc) = crate::sys::nfkc(&mapped) {
+    {
+        use unicode_normalization::UnicodeNormalization;
+        let modern_nfkc: String = mapped.nfkc().collect();
         push_trunc(&mut out, modern_nfkc.into_bytes());
     }
     push_trunc(&mut out, pw.as_bytes().to_vec());
