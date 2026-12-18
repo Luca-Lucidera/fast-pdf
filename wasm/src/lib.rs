@@ -8,6 +8,7 @@
 //! - Extracts UTF-8 text, positioned line/char layout JSON, and full-document search with highlight rects
 //! - Supports registering custom TrueType fallback fonts at runtime (and optionally bundles
 //!   SIL OFL LiberationSans-Regular so non-embedded Helvetica/Arial PDFs render out of the box)
+//! - Shares one bounded decoded-image cache across all documents (a reopened file reuses it)
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -16,10 +17,11 @@ use fpdf_core::pdf::content::DisplayList;
 use fpdf_core::pdf::document::OpenError;
 use fpdf_core::pdf::font::{self, FallbackFont};
 use fpdf_core::pdf::geom::IRect;
+use fpdf_core::pdf::image::ImageCache;
 use fpdf_core::pdf::render;
 use fpdf_core::pdf::text::PageText;
 use fpdf_core::pdf::writer;
-use fpdf_core::pdf::Pdf;
+use fpdf_core::pdf::{Pdf, IMAGE_CACHE_BYTES};
 use fpdf_core::png;
 
 #[cfg(feature = "bundled-fallback-font")]
@@ -61,7 +63,8 @@ struct WasmDoc {
 }
 
 impl WasmDoc {
-    fn new(pdf: Pdf) -> Self {
+    fn new(mut pdf: Pdf, image_cache: Arc<ImageCache>) -> Self {
+        pdf.share_image_cache(image_cache);
         let sizes = (0..pdf.page_count()).map(|i| pdf.page_size(i)).collect();
         Self {
             pdf,
@@ -142,7 +145,7 @@ impl WasmDoc {
         self.dl_cache.clear();
         self.dl_bytes = 0;
         self.text_cache.clear();
-        self.pdf.image_cache.clear();
+        self.pdf.trim_image_cache();
     }
 
     fn page_px(&self, page: usize, scale: f32) -> (i32, i32) {
@@ -160,6 +163,8 @@ struct State {
     error_code: u32,
     error_msg: String,
     default_fonts_inited: bool,
+    /// Decoded images of all documents (bounded, LRU; see [`fpdf_set_image_cache_limit`]).
+    image_cache: Arc<ImageCache>,
 }
 
 impl State {
@@ -173,6 +178,7 @@ impl State {
             error_code: ERR_OK,
             error_msg: String::new(),
             default_fonts_inited: false,
+            image_cache: Arc::new(ImageCache::new(IMAGE_CACHE_BYTES)),
         }
     }
 
@@ -399,7 +405,8 @@ pub unsafe extern "C" fn fpdf_open_with_password(
             }
             let handle = st.next_handle;
             st.next_handle = st.next_handle.wrapping_add(1).max(1);
-            st.docs.insert(handle, WasmDoc::new(pdf));
+            let cache = st.image_cache.clone();
+            st.docs.insert(handle, WasmDoc::new(pdf, cache));
             handle
         }
         Err(err) => {
@@ -418,11 +425,15 @@ pub unsafe extern "C" fn fpdf_open(ptr: *mut u8, len: usize) -> u32 {
     fpdf_open_with_password(ptr, len, std::ptr::null(), 0)
 }
 
-/// Closes a document and frees all its caches and PDF bytes.
+/// Closes a document and frees its caches and PDF bytes. Its decoded images stay in the shared
+/// image cache (bounded by [`fpdf_set_image_cache_limit`]) so that opening the same file again
+/// does not decode them again; [`fpdf_clear_image_cache`] drops them.
 #[no_mangle]
 pub extern "C" fn fpdf_close(handle: u32) {
     let mut st = state().lock().unwrap();
-    st.docs.remove(&handle);
+    if let Some(doc) = st.docs.remove(&handle) {
+        doc.pdf.release_private_images();
+    }
 }
 
 /// Returns the number of pages in `handle`, or `0` if `handle` is invalid.
@@ -841,6 +852,27 @@ pub unsafe extern "C" fn fpdf_search(
     1
 }
 
+/// Sets the byte budget (in MiB) of the decoded-image cache shared by all documents, evicting
+/// least recently used images right away if needed. Default: 256 MiB. `0` keeps only the image
+/// being drawn.
+#[no_mangle]
+pub extern "C" fn fpdf_set_image_cache_limit(budget_mb: u32) {
+    let st = state().lock().unwrap();
+    st.image_cache.set_budget((budget_mb as usize).saturating_mul(1 << 20));
+}
+
+/// Bytes currently held by the shared decoded-image cache.
+#[no_mangle]
+pub extern "C" fn fpdf_image_cache_bytes() -> usize {
+    state().lock().unwrap().image_cache.bytes()
+}
+
+/// Drops every decoded image of every document.
+#[no_mangle]
+pub extern "C" fn fpdf_clear_image_cache() {
+    state().lock().unwrap().image_cache.clear();
+}
+
 /// Adjusts the per-document display-list cache limits (useful for memory-constrained tabs).
 #[no_mangle]
 pub extern "C" fn fpdf_set_cache_limits(handle: u32, dl_max_pages: u32, dl_budget_mb: u32) {
@@ -1103,5 +1135,91 @@ mod tests {
             assert!(info.contains("\"rebuilt\":true"), "got: {info}");
             fpdf_close(h);
         }
+    }
+
+    /// One page per JPEG, each drawing its image at native size (64x48 pt).
+    fn jpeg_pdf(jpegs: &[&[u8]]) -> Vec<u8> {
+        let n = jpegs.len();
+        let mut objects: Vec<Vec<u8>> = vec![b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()];
+        let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 3 + 3 * i)).collect();
+        objects.push(format!("<< /Type /Pages /Kids [{}] /Count {n} >>", kids.join(" ")).into_bytes());
+        for (i, jpeg) in jpegs.iter().enumerate() {
+            let p = 3 + 3 * i;
+            objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 64 48] /Resources << /XObject << /Im0 {} 0 R >> >> /Contents {} 0 R >>", p + 2, p + 1).into_bytes());
+            let content = "64 0 0 48 0 0 cm /Im0 Do";
+            objects.push(format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()).into_bytes());
+            let mut img = format!("<< /Type /XObject /Subtype /Image /Width 64 /Height 48 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter /DCTDecode /Length {} >>\nstream\n", jpeg.len()).into_bytes();
+            img.extend_from_slice(jpeg);
+            img.extend_from_slice(b"\nendstream");
+            objects.push(img);
+        }
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for off in offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes());
+        out
+    }
+
+    #[test]
+    fn image_cache_is_shared_bounded_and_trimmable() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const IMAGE: usize = 64 * 48 * 4;
+        let bytes = jpeg_pdf(&[include_bytes!("../../src/pdf/testdata/jpeg/rgb420.jpg"), include_bytes!("../../src/pdf/testdata/jpeg/rgb422.jpg")]);
+        let misses = || state().lock().unwrap().image_cache.misses.load(std::sync::atomic::Ordering::Relaxed);
+        let open = || unsafe { fpdf_open(alloc_copy(&bytes), bytes.len()) };
+        fpdf_set_image_cache_limit(256);
+        fpdf_clear_image_cache();
+        assert_eq!(fpdf_image_cache_bytes(), 0);
+
+        let h = open();
+        assert_ne!(h, 0);
+        let m0 = misses();
+        assert_eq!(fpdf_render_page(h, 0, 1.0), 1);
+        let first = unsafe { std::slice::from_raw_parts(fpdf_result_ptr(), fpdf_result_len()).to_vec() };
+        assert_eq!((fpdf_image_cache_bytes(), misses()), (IMAGE, m0 + 1));
+        // Redraw (after the display list is gone too): no decode.
+        fpdf_set_cache_limits(h, 0, 0);
+        assert_eq!(fpdf_render_page(h, 0, 1.0), 1);
+        assert_eq!(misses(), m0 + 1);
+
+        // Closing keeps the images, so the same file opened again does not decode them again.
+        fpdf_close(h);
+        assert_eq!(fpdf_image_cache_bytes(), IMAGE);
+        let h = open();
+        assert_eq!(fpdf_render_page(h, 0, 1.0), 1);
+        let again = unsafe { std::slice::from_raw_parts(fpdf_result_ptr(), fpdf_result_len()).to_vec() };
+        assert_eq!(misses(), m0 + 1);
+        assert!(first == again);
+
+        // A budget below one image keeps just the image being drawn.
+        assert_eq!(fpdf_render_page(h, 1, 1.0), 1);
+        assert_eq!(fpdf_image_cache_bytes(), 2 * IMAGE);
+        fpdf_set_image_cache_limit(0);
+        assert_eq!(fpdf_image_cache_bytes(), 0);
+        assert_eq!(fpdf_render_page(h, 0, 1.0), 1);
+        assert_eq!(fpdf_render_page(h, 1, 1.0), 1);
+        assert_eq!(fpdf_image_cache_bytes(), IMAGE);
+        fpdf_set_image_cache_limit(256);
+
+        // trimCaches drops the document's images; clear drops everything.
+        assert_eq!(fpdf_render_page(h, 0, 1.0), 1);
+        assert_eq!(fpdf_image_cache_bytes(), 2 * IMAGE);
+        fpdf_trim_caches(h);
+        assert_eq!(fpdf_image_cache_bytes(), 0);
+        assert_eq!(fpdf_render_page(h, 0, 1.0), 1);
+        fpdf_clear_image_cache();
+        assert_eq!(fpdf_image_cache_bytes(), 0);
+        fpdf_close(h);
+        fpdf_release_result();
     }
 }

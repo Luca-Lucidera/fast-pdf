@@ -111,6 +111,25 @@ export class FpdfWorkerClient {
     return this._call("detachCanvas", { canvasId });
   }
 
+  /**
+   * Sets the budget of the decoded-image cache shared by every document in the worker.
+   *
+   * @param {number} budgetMb
+   */
+  setImageCacheLimit(budgetMb) {
+    return this._call("setImageCacheLimit", { budgetMb });
+  }
+
+  /** Drops every decoded image held by the worker. */
+  clearImageCache() {
+    return this._call("clearImageCache", {});
+  }
+
+  /** Bytes held by the worker's decoded-image cache. */
+  imageCacheBytes() {
+    return this._call("imageCacheBytes", {});
+  }
+
   terminate() {
     this._worker.terminate();
     for (const entry of this._pending.values()) {

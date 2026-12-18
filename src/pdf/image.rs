@@ -2,7 +2,7 @@
 //! stencil masks, colour-key masks, mip levels and a bounded, de-duplicating LRU cache.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::ccitt;
@@ -46,11 +46,22 @@ pub struct ImageSource {
 /// Upper bound on decoded sample/RGBA buffer size (256 MiB = 64 MP RGBA).
 const MAX_IMAGE_BYTES: usize = 256 << 20;
 
+fn within_budget(w: usize, h: usize, n: usize) -> bool {
+    w.checked_mul(h).and_then(|px| px.checked_mul(n.max(4))).map_or(false, |b| b <= MAX_IMAGE_BYTES)
+}
+
+/// `/Decode [0 1 0 1 ...]` (or longer) for `n` components.
+fn is_default_decode(d: &[f32], n: usize) -> bool {
+    d.len() >= 2 * n && (0..n).all(|i| d[2 * i].abs() <= 1e-3 && (d[2 * i + 1] - 1.0).abs() <= 1e-3)
+}
+
 struct Samples {
     w: usize,
     h: usize,
     n: usize,
+    /// `n` bytes per pixel, or RGBA (`R G B 255`) when `rgba` is set.
     data: Vec<u8>,
+    rgba: bool,
     /// Optional alpha channel decoded directly from the image container (e.g. JP2 `cdef`).
     alpha: Option<Vec<u8>>,
     alpha_premultiplied: bool,
@@ -133,21 +144,35 @@ impl ImageSource {
         (w, h)
     }
 
-    fn samples(&self, doc: &Document, level: u8) -> Option<Samples> {
+    /// True when samples with `n` components need no per-sample work before display: no colour
+    /// key, default /Decode, and a colour space that maps them to RGB unchanged (DeviceGray,
+    /// DeviceRGB or the implicit space). Such images can be decoded straight to RGBA.
+    fn plain(&self, n: usize) -> bool {
+        if self.stencil || self.color_key.is_some() || self.decode.as_deref().is_some_and(|d| d.len() >= 2 * n && !is_default_decode(d, n)) {
+            return false;
+        }
+        match self.cs.as_deref() {
+            Some(cs) if cs.ncomp() == n => matches!(cs, ColorSpace::Gray | ColorSpace::Rgb(None)),
+            _ => n == 1 || n == 3,
+        }
+    }
+
+    fn samples(&self, doc: &Document, level: u8, layout: jpeg::Layout) -> Option<Samples> {
         if self.unsupported || self.width == 0 || self.height == 0 {
             return None;
         }
-        let within_budget = |w: usize, h: usize, n: usize| -> bool {
-            w.checked_mul(h).and_then(|px| px.checked_mul(n.max(4))).map_or(false, |b| b <= MAX_IMAGE_BYTES)
-        };
         if self.dct {
             let ds = doc.decode_stream(&self.stream);
             let shift = level.min(3) as u32;
-            let j = jpeg::decode(&ds, shift, self.color_transform).ok()?;
+            let layout = match layout {
+                jpeg::Layout::Rgba if jpeg::probe(&ds).is_some_and(|i| self.plain(i.ncomp)) => jpeg::Layout::Rgba,
+                _ => jpeg::Layout::Interleaved,
+            };
+            let j = jpeg::decode_with(&ds, shift, self.color_transform, layout).ok()?;
             if !within_budget(j.width, j.height, j.ncomp) {
                 return None;
             }
-            return Some(Samples { w: j.width, h: j.height, n: j.ncomp, data: j.data, alpha: None, alpha_premultiplied: false, unpremultiplied: false, jpx_cs: None, jpx_icc: None, level_done: shift as u8 });
+            return Some(Samples { w: j.width, h: j.height, n: j.ncomp, data: j.data, rgba: j.rgba, alpha: None, alpha_premultiplied: false, unpremultiplied: false, jpx_cs: None, jpx_icc: None, level_done: shift as u8 });
         }
         if self.jpx {
             let ds = doc.decode_stream(&self.stream);
@@ -162,7 +187,7 @@ impl ImageSource {
             if !within_budget(j.width, j.height, j.ncomp) {
                 return None;
             }
-            return Some(Samples { w: j.width, h: j.height, n: j.ncomp, data: j.data, alpha: j.alpha, alpha_premultiplied: j.alpha_premultiplied, unpremultiplied: j.unpremultiplied, jpx_cs: Some(j.color_space), jpx_icc: j.icc_profile, level_done: 0 });
+            return Some(Samples { w: j.width, h: j.height, n: j.ncomp, data: j.data, rgba: false, alpha: j.alpha, alpha_premultiplied: j.alpha_premultiplied, unpremultiplied: j.unpremultiplied, jpx_cs: Some(j.color_space), jpx_icc: j.icc_profile, level_done: 0 });
         }
         let n = if self.stencil { 1 } else { self.cs.as_ref().map(|c| c.ncomp()).unwrap_or(1).max(1) };
         if !within_budget(self.width, self.height, n) {
@@ -179,14 +204,14 @@ impl ImageSource {
         }
         let indexed = matches!(self.cs.as_deref(), Some(ColorSpace::Indexed { .. }));
         let data = unpack(&raw, self.width, self.height, n, self.bpc, indexed);
-        Some(Samples { w: self.width, h: self.height, n, data, alpha: None, alpha_premultiplied: false, unpremultiplied: false, jpx_cs: None, jpx_icc: None, level_done: 0 })
+        Some(Samples { w: self.width, h: self.height, n, data, rgba: false, alpha: None, alpha_premultiplied: false, unpremultiplied: false, jpx_cs: None, jpx_icc: None, level_done: 0 })
     }
 
     /// Timing breakdown for diagnostics: (description, stream/entropy decode ms, total decode ms).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn profile(&self, doc: &Document) -> (String, f64, f64) {
         let t = std::time::Instant::now();
-        let s = self.samples(doc, 0);
+        let s = self.samples(doc, 0, jpeg::Layout::Rgba);
         let a = t.elapsed().as_secs_f64() * 1000.0;
         let t = std::time::Instant::now();
         let pm = self.decode(doc, 0);
@@ -198,7 +223,7 @@ impl ImageSource {
 
     /// Decodes this image as a coverage mask (stencil or soft mask).
     fn decode_alpha(&self, doc: &Document, level: u8) -> Option<(usize, usize, Vec<u8>)> {
-        let s = self.samples(doc, level)?;
+        let s = self.samples(doc, level, jpeg::Layout::Interleaved)?;
         // ISO 32000-1 §7.4.9 / Table 89: JPX soft masks ignore /Decode; only stencil ImageMasks honor it.
         let inverted = (!self.jpx || self.stencil) && matches!(self.decode.as_deref(), Some([a, b, ..]) if a > b);
         // Stencil: sample 0 paints (unless /Decode [1 0]); soft mask: sample is the alpha.
@@ -243,8 +268,8 @@ impl ImageSource {
             l
         };
         let level = own_level(self.width, self.height);
-        let Some(s) = self.samples(doc, level) else { return empty() };
-        let Samples { mut w, mut h, n, data: mut samples, alpha: jpx_alpha, alpha_premultiplied, unpremultiplied: jpx_unpremultiplied, jpx_cs, jpx_icc, level_done } = s;
+        let Some(s) = self.samples(doc, level, jpeg::Layout::Rgba) else { return empty() };
+        let Samples { mut w, mut h, n, data: mut samples, rgba: samples_rgba, alpha: jpx_alpha, alpha_premultiplied, unpremultiplied: jpx_unpremultiplied, jpx_cs, jpx_icc, level_done } = s;
         // Colour space: must agree with the sample layout (ISO 32000 allows JPXDecode to omit /ColorSpace).
         let cs: Arc<ColorSpace> = match &self.cs {
             Some(cs) if cs.ncomp() == n => cs.clone(),
@@ -269,7 +294,7 @@ impl ImageSource {
         let indexed = matches!(&*cs, ColorSpace::Indexed { .. });
         // Colour-key mask (raw sample ranges).
         let mut alpha: Option<Vec<u8>> = None;
-        if let Some(key) = &self.color_key {
+        if let (Some(key), false) = (&self.color_key, samples_rgba) {
             if key.len() >= 2 * n {
                 let maxv = ((1u32 << self.bpc.min(16)) - 1) as f32;
                 let to8 = |v: i64| -> i64 {
@@ -284,7 +309,7 @@ impl ImageSource {
             }
         }
         // /Decode (ISO 32000-1 §7.4.9: ignored for ordinary JPXDecode images; masks are handled in decode_alpha).
-        if let Some(dec) = &self.decode {
+        if let (Some(dec), false) = (&self.decode, samples_rgba) {
             if !self.jpx && !indexed && !matches!(&*cs, ColorSpace::Lab { .. }) && dec.len() >= 2 * n {
                 let non_default = (0..n).any(|i| (dec[2 * i] - 0.0).abs() > 1e-3 || (dec[2 * i + 1] - 1.0).abs() > 1e-3);
                 if non_default {
@@ -321,15 +346,20 @@ impl ImageSource {
                 }
             }
         }
-        // Colour conversion.
-        let mut rgba = vec![0u8; w * h * 4];
-        if samples.len() < w * h * n {
-            samples.resize(w * h * n, 0);
-        }
-        for (src, dst) in samples.chunks_exact(w * n).zip(rgba.chunks_exact_mut(w * 4)) {
-            cs.convert_row(src, dst);
-        }
-        drop(samples);
+        // Colour conversion (already done by the decoder for plain RGBA samples).
+        let mut rgba = if samples_rgba {
+            samples.resize(w * h * 4, 255);
+            samples
+        } else {
+            let mut rgba = vec![0u8; w * h * 4];
+            if samples.len() < w * h * n {
+                samples.resize(w * h * n, 0);
+            }
+            for (src, dst) in samples.chunks_exact(w * n).zip(rgba.chunks_exact_mut(w * 4)) {
+                cs.convert_row(src, dst);
+            }
+            rgba
+        };
         if let Some(a) = &alpha {
             for (px, a) in rgba.chunks_exact_mut(4).zip(a) {
                 px[3] = *a;
@@ -515,6 +545,10 @@ fn resize(src: &[u8], w: usize, h: usize, ch: usize, tw: usize, th: usize) -> Ve
 // Cache
 // ------------------------------------------------------------------------------------------
 
+/// Cache key: (namespace, image id, mip level). The namespace separates documents sharing one
+/// cache (see `Pdf::image_key`).
+pub type CacheKey = (u128, u64, u8);
+
 struct Entry {
     slot: Arc<OnceLock<Arc<Pixmap>>>,
     used: u64,
@@ -522,16 +556,35 @@ struct Entry {
 }
 
 struct Inner {
-    map: HashMap<(u64, u8), Entry>,
+    map: HashMap<CacheKey, Entry>,
     tick: u64,
     bytes: usize,
 }
 
-/// Decoded-image cache shared by all pages of a document: bounded by bytes, LRU eviction, and
-/// concurrent requests for the same image wait for a single decode.
+impl Inner {
+    /// Evicts least recently used decoded entries until within `budget` (never `keep`).
+    fn evict(&mut self, budget: usize, keep: Option<CacheKey>) {
+        while self.bytes > budget {
+            let victim = self.map.iter().filter(|(k, e)| Some(**k) != keep && e.bytes > 0).min_by_key(|(_, e)| e.used).map(|(k, _)| *k);
+            match victim {
+                Some(k) => {
+                    if let Some(e) = self.map.remove(&k) {
+                        self.bytes -= e.bytes;
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+}
+
+/// Decoded-image cache, shared by all pages of a document (and, in the WebAssembly build, by
+/// all documents): bounded by bytes with LRU eviction, and concurrent requests for the same
+/// image wait for a single decode. The most recent image is always kept, even when it alone
+/// exceeds the budget, so that it can be drawn.
 pub struct ImageCache {
     inner: Mutex<Inner>,
-    budget: usize,
+    budget: AtomicUsize,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
     pub decode_nanos: AtomicU64,
@@ -539,11 +592,12 @@ pub struct ImageCache {
 
 impl ImageCache {
     pub fn new(budget: usize) -> ImageCache {
-        ImageCache { inner: Mutex::new(Inner { map: HashMap::new(), tick: 0, bytes: 0 }), budget, hits: AtomicU64::new(0), misses: AtomicU64::new(0), decode_nanos: AtomicU64::new(0) }
+        ImageCache { inner: Mutex::new(Inner { map: HashMap::new(), tick: 0, bytes: 0 }), budget: AtomicUsize::new(budget), hits: AtomicU64::new(0), misses: AtomicU64::new(0), decode_nanos: AtomicU64::new(0) }
     }
 
-    pub fn get(&self, doc: &Document, img: &ImageSource, level: u8) -> Arc<Pixmap> {
-        let key = (img.id, level);
+    /// Returns the pixmap cached under `key`, running `decode` (once, even when called
+    /// concurrently) on a miss.
+    pub fn get(&self, key: CacheKey, decode: impl FnOnce() -> Pixmap) -> Arc<Pixmap> {
         let slot = {
             let mut g = self.inner.lock().unwrap();
             g.tick += 1;
@@ -562,7 +616,7 @@ impl ImageCache {
                 decoded = true;
                 #[cfg(not(target_arch = "wasm32"))]
                 let t = std::time::Instant::now();
-                let p = Arc::new(img.decode(doc, level));
+                let p = Arc::new(decode());
                 #[cfg(not(target_arch = "wasm32"))]
                 self.decode_nanos.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 p
@@ -571,7 +625,7 @@ impl ImageCache {
         if decoded {
             self.misses.fetch_add(1, Ordering::Relaxed);
             let mut g = self.inner.lock().unwrap();
-            let bytes = pm.data.len();
+            let bytes = pm.data.len().max(1);
             let mut added = false;
             if let Some(e) = g.map.get_mut(&key) {
                 if e.bytes == 0 && Arc::ptr_eq(&e.slot, &slot) {
@@ -582,18 +636,7 @@ impl ImageCache {
             if added {
                 g.bytes += bytes;
             }
-            // Evict least recently used entries (never the one just produced).
-            while g.bytes > self.budget {
-                let victim = g.map.iter().filter(|(k, e)| **k != key && e.bytes > 0).min_by_key(|(_, e)| e.used).map(|(k, _)| *k);
-                match victim {
-                    Some(k) => {
-                        if let Some(e) = g.map.remove(&k) {
-                            g.bytes -= e.bytes;
-                        }
-                    }
-                    None => break,
-                }
-            }
+            g.evict(self.budget(), Some(key));
         } else {
             self.hits.fetch_add(1, Ordering::Relaxed);
         }
@@ -604,6 +647,16 @@ impl ImageCache {
         self.inner.lock().unwrap().bytes
     }
 
+    pub fn budget(&self) -> usize {
+        self.budget.load(Ordering::Relaxed)
+    }
+
+    /// Changes the byte budget, evicting least recently used images right away if needed.
+    pub fn set_budget(&self, budget: usize) {
+        self.budget.store(budget, Ordering::Relaxed);
+        self.inner.lock().unwrap().evict(budget, None);
+    }
+
     /// Drops every decoded image; decodes still in flight are left alone and land normally.
     pub fn clear(&self) {
         let mut g = self.inner.lock().unwrap();
@@ -611,11 +664,33 @@ impl ImageCache {
         g.bytes = 0;
     }
 
-    /// True when the image is decoded (or being decoded) at `level`.
-    pub fn contains(&self, id: u64, level: u8) -> bool {
-        self.inner.lock().unwrap().map.contains_key(&(id, level))
+    /// Drops the decoded images of the namespaces in `ns`.
+    pub fn clear_namespaces(&self, ns: &[u128]) {
+        let mut g = self.inner.lock().unwrap();
+        let mut freed = 0;
+        g.map.retain(|k, e| {
+            let drop = e.bytes > 0 && ns.contains(&k.0);
+            if drop {
+                freed += e.bytes;
+            }
+            !drop
+        });
+        g.bytes -= freed;
     }
 
+    /// True when the image is decoded (or being decoded) under `key`.
+    pub fn contains(&self, key: CacheKey) -> bool {
+        self.inner.lock().unwrap().map.contains_key(&key)
+    }
+
+    /// Number of entries (decoded or in flight).
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap().map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 #[cfg(test)]
@@ -867,5 +942,226 @@ mod tests {
         let dl = huge_pdf.display_list(0, false);
         let (w, h, _) = crate::pdf::render::render_page(&huge_pdf, &dl, 1.0);
         assert_eq!((w, h), (8, 8));
+    }
+
+    // ----- DCT images: plain RGBA fast path vs the general path -----
+
+    const RGB420: &[u8] = include_bytes!("testdata/jpeg/rgb420.jpg");
+    const GRAY: &[u8] = include_bytes!("testdata/jpeg/gray.jpg");
+    const CMYK: &[u8] = include_bytes!("testdata/jpeg/cmyk.jpg");
+
+    /// A one-page PDF whose objects 1.. are `objects`; object 3 must be the page.
+    fn pdf_with(objects: &[Vec<u8>]) -> crate::pdf::Pdf {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offs = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offs.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offs.len() + 1).as_bytes());
+        for o in &offs {
+            pdf.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", offs.len() + 1).as_bytes());
+        crate::pdf::Pdf::from_bytes(pdf).expect("pdf opens")
+    }
+
+    fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
+        let mut o = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+        o.extend_from_slice(data);
+        o.extend_from_slice(b"\nendstream");
+        o
+    }
+
+    /// A page drawing image object 4 (`dict` + `jpeg`), plus `extra` objects from 6 on.
+    fn dct_pdf(dict: &str, jpeg: &[u8], extra: &[Vec<u8>]) -> crate::pdf::Pdf {
+        let content = "64 0 0 48 0 0 cm /Im0 Do";
+        let mut objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 64 48] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            stream(&format!("/Type /XObject /Subtype /Image /Width 64 /Height 48 /BitsPerComponent 8 /Filter /DCTDecode {dict}"), jpeg),
+            stream("", content.as_bytes()),
+        ];
+        objects.extend_from_slice(extra);
+        pdf_with(&objects)
+    }
+
+    fn first_image(pdf: &crate::pdf::Pdf) -> Arc<ImageSource> {
+        let dl = pdf.display_list(0, false);
+        dl.items
+            .iter()
+            .find_map(|e| match &e.item {
+                crate::pdf::content::Item::Image { img, .. } => Some(img.clone()),
+                _ => None,
+            })
+            .expect("page draws an image")
+    }
+
+    /// RGBA expected from the JPEG decoder's interleaved samples, gray replicated.
+    fn expanded(jpeg: &[u8]) -> Vec<u8> {
+        let j = jpeg::decode(jpeg, 0, None).unwrap();
+        j.data.chunks_exact(j.ncomp).flat_map(|p| [p[0], p[p.len().min(2) / 2], p[p.len() - 1], 255]).collect()
+    }
+
+    #[test]
+    fn plain_dct_images_decode_straight_to_rgba() {
+        for (cs, jpeg, n) in [("/DeviceRGB", RGB420, 3), ("/DeviceGray", GRAY, 1)] {
+            let pdf = dct_pdf(&format!("/ColorSpace {cs}"), jpeg, &[]);
+            let img = first_image(&pdf);
+            assert!(img.plain(n), "{cs}");
+            let samples = img.samples(&pdf.doc, 0, jpeg::Layout::Rgba).unwrap();
+            assert!(samples.rgba, "{cs}");
+            let pm = img.decode(&pdf.doc, 0);
+            assert!(pm.opaque && (pm.w, pm.h) == (64, 48));
+            assert!(pm.data == expanded(jpeg), "{cs}: RGBA fast path differs from the general conversion");
+            // Soft masks always read samples one per pixel.
+            assert!(!img.samples(&pdf.doc, 0, jpeg::Layout::Interleaved).unwrap().rgba);
+        }
+    }
+
+    #[test]
+    fn inverted_decode_array_takes_the_general_path() {
+        for (dict, jpeg, n) in [("/ColorSpace /DeviceRGB /Decode [1 0 1 0 1 0]", RGB420, 3), ("/ColorSpace /DeviceGray /Decode [1 0]", GRAY, 1)] {
+            let pdf = dct_pdf(dict, jpeg, &[]);
+            let img = first_image(&pdf);
+            assert!(!img.plain(n));
+            let pm = img.decode(&pdf.doc, 0);
+            let expected: Vec<u8> = expanded(jpeg).chunks_exact(4).flat_map(|p| [255 - p[0], 255 - p[1], 255 - p[2], 255]).collect();
+            assert!(pm.data == expected, "{dict}");
+        }
+        // A default /Decode array keeps the fast path.
+        let pdf = dct_pdf("/ColorSpace /DeviceRGB /Decode [0 1 0 1 0 1]", RGB420, &[]);
+        assert!(first_image(&pdf).plain(3));
+    }
+
+    #[test]
+    fn color_key_mask_applies_to_dct_images() {
+        // Every sample lies in the key range, so the whole image is masked out.
+        let pdf = dct_pdf("/ColorSpace /DeviceRGB /Mask [0 255 0 255 0 255]", RGB420, &[]);
+        let img = first_image(&pdf);
+        assert!(!img.plain(3));
+        let pm = img.decode(&pdf.doc, 0);
+        assert!(!pm.opaque && pm.data.chunks_exact(4).all(|p| p[3] == 0));
+    }
+
+    #[test]
+    fn soft_mask_combines_with_rgba_samples() {
+        let smask = stream("/Type /XObject /Subtype /Image /Width 64 /Height 48 /BitsPerComponent 8 /ColorSpace /DeviceGray /Filter /DCTDecode", GRAY);
+        let pdf = dct_pdf("/ColorSpace /DeviceRGB /SMask 6 0 R", RGB420, &[smask]);
+        let img = first_image(&pdf);
+        assert!(img.plain(3));
+        let pm = img.decode(&pdf.doc, 0);
+        assert!(!pm.opaque);
+        let alpha = jpeg::decode(GRAY, 0, None).unwrap().data;
+        for ((px, rgb), &a) in pm.data.chunks_exact(4).zip(expanded(RGB420).chunks_exact(4)).zip(&alpha) {
+            let pre = |c: u8| ((c as u32 * a as u32 + 127) / 255) as u8;
+            assert_eq!(px, [pre(rgb[0]), pre(rgb[1]), pre(rgb[2]), a]);
+        }
+    }
+
+    #[test]
+    fn cmyk_dct_images_convert_through_the_colour_space() {
+        // ImageMagick stores Adobe (inverted) CMYK; /Decode [1 0 ...] restores it.
+        let pdf = dct_pdf("/ColorSpace /DeviceCMYK /Decode [1 0 1 0 1 0 1 0]", CMYK, &[]);
+        let img = first_image(&pdf);
+        assert!(!img.plain(4));
+        assert!(!img.samples(&pdf.doc, 0, jpeg::Layout::Rgba).unwrap().rgba);
+        let pm = img.decode(&pdf.doc, 0);
+        let px = |x: usize, y: usize| &pm.data[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4];
+        // Gradient corners: (0, 0, 128) top left, (255, 255, 128) bottom right.
+        let (tl, br) = (px(2, 2), px(61, 45));
+        assert!(tl[2] > tl[0] + 40 && tl[2] > tl[1] + 40, "top left should be blue: {tl:?}");
+        assert!(br[0] > br[2] + 40 && br[1] > br[2] + 40, "bottom right should be yellow: {br:?}");
+    }
+
+    // ----- Cache -----
+
+    fn pixmap(bytes: usize) -> Pixmap {
+        Pixmap { w: bytes / 4, h: 1, alpha_only: false, opaque: true, data: vec![0; bytes] }
+    }
+
+    #[test]
+    fn cache_evicts_least_recently_used() {
+        let cache = ImageCache::new(250);
+        let decodes = AtomicUsize::new(0);
+        let get = |id: u64| {
+            cache.get((1, id, 0), || {
+                decodes.fetch_add(1, Ordering::Relaxed);
+                pixmap(100)
+            })
+        };
+        get(1);
+        get(2);
+        get(1); // hit: 1 becomes the most recently used
+        get(3); // over budget: evicts 2
+        assert_eq!(decodes.load(Ordering::Relaxed), 3);
+        assert!(cache.contains((1, 1, 0)) && !cache.contains((1, 2, 0)) && cache.contains((1, 3, 0)));
+        assert_eq!(cache.bytes(), 200);
+        assert_eq!((cache.hits.load(Ordering::Relaxed), cache.misses.load(Ordering::Relaxed)), (1, 3));
+        get(2);
+        assert_eq!(decodes.load(Ordering::Relaxed), 4);
+        assert!(!cache.contains((1, 1, 0)));
+    }
+
+    #[test]
+    fn cache_budget_changes_apply_immediately() {
+        let cache = ImageCache::new(1000);
+        for id in 0..5 {
+            cache.get((1, id, 0), || pixmap(100));
+        }
+        assert_eq!(cache.bytes(), 500);
+        cache.set_budget(250);
+        assert_eq!((cache.budget(), cache.bytes(), cache.len()), (250, 200, 2));
+        assert!(cache.contains((1, 3, 0)) && cache.contains((1, 4, 0)));
+        // An image larger than the whole budget is still kept (it is being drawn).
+        cache.set_budget(0);
+        assert!(cache.is_empty());
+        let pm = cache.get((1, 9, 0), || pixmap(400));
+        assert_eq!(pm.data.len(), 400);
+        assert!(cache.contains((1, 9, 0)));
+        assert_eq!(cache.bytes(), 400);
+        // ... until the next image replaces it.
+        cache.get((1, 10, 0), || pixmap(100));
+        assert!(!cache.contains((1, 9, 0)));
+        assert_eq!(cache.bytes(), 100);
+    }
+
+    #[test]
+    fn cache_clears_by_namespace() {
+        let cache = ImageCache::new(1 << 20);
+        for ns in 1..=3u128 {
+            for level in 0..2 {
+                cache.get((ns, 7, level), || pixmap(64));
+            }
+        }
+        cache.clear_namespaces(&[1, 3]);
+        assert_eq!((cache.len(), cache.bytes()), (2, 128));
+        assert!(cache.contains((2, 7, 0)) && cache.contains((2, 7, 1)));
+        cache.clear();
+        assert_eq!((cache.len(), cache.bytes()), (0, 0));
+    }
+
+    #[test]
+    fn concurrent_requests_decode_once() {
+        let cache = ImageCache::new(1 << 20);
+        let decodes = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    let pm = cache.get((5, 1, 0), || {
+                        decodes.fetch_add(1, Ordering::Relaxed);
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        pixmap(64)
+                    });
+                    assert_eq!(pm.data.len(), 64);
+                });
+            }
+        });
+        assert_eq!(decodes.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.bytes(), 64);
     }
 }

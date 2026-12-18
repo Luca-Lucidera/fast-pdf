@@ -143,6 +143,118 @@ impl<'a> Sampler<'a> {
     }
 }
 
+/// Bilinear rows of an opaque pixmap for axis-aligned draws (constant `v` along a row): blends
+/// the two source rows first, then interpolates columns through taps computed once per draw.
+/// Gives exactly the pixels of [`Sampler::rgba`].
+struct RowLerp<'a> {
+    pm: &'a Pixmap,
+    /// (u, du, n) the taps were computed for.
+    key: Option<(i64, i64, usize)>,
+    /// Per output pixel: offsets of the left and right column in `col`, and the x weight.
+    taps: Vec<(u32, u32, u32)>,
+    x_lo: usize,
+    x_hi: usize,
+    /// The two source rows blended vertically, per channel (at most 255 * 256).
+    col: Vec<u16>,
+}
+
+impl<'a> RowLerp<'a> {
+    fn new(pm: &'a Pixmap) -> RowLerp<'a> {
+        RowLerp { pm, key: None, taps: Vec::new(), x_lo: 0, x_hi: 0, col: Vec::new() }
+    }
+
+    /// Writes `dst.len() / 4` opaque pixels sampled at `u + k * du`, `v` (40.24 fixed point).
+    fn row(&mut self, u: i64, du: i64, v: i64, dst: &mut [u8]) {
+        let (w, h) = (self.pm.w, self.pm.h);
+        let n = dst.len() / 4;
+        let (max_x, max_y) = (((w.max(1) - 1) as i64) << 16, ((h.max(1) - 1) as i64) << 16);
+        if self.key != Some((u, du, n)) {
+            self.key = Some((u, du, n));
+            let tap = |k: usize| {
+                let uu = ((u + du * k as i64) >> 8).clamp(0, max_x);
+                let x0 = (uu >> 16) as usize;
+                (x0, (x0 + 1).min(w - 1), ((uu & 0xFFFF) >> 8) as u32)
+            };
+            let (a, b) = (tap(0), tap(n.saturating_sub(1)));
+            self.x_lo = a.0.min(b.0);
+            self.x_hi = a.1.max(b.1);
+            let lo = self.x_lo;
+            self.taps.clear();
+            self.taps.extend((0..n).map(|k| {
+                let (x0, x1, fx) = tap(k);
+                (((x0 - lo) * 4) as u32, ((x1 - lo) * 4) as u32, fx)
+            }));
+        }
+        let vv = (v >> 8).clamp(0, max_y);
+        let y0 = (vv >> 16) as usize;
+        let y1 = (y0 + 1).min(h - 1);
+        let fy = ((vv & 0xFFFF) >> 8) as u16;
+        let ify = 256 - fy;
+        let d = &self.pm.data;
+        let r0 = &d[(y0 * w + self.x_lo) * 4..(y0 * w + self.x_hi + 1) * 4];
+        let r1 = &d[(y1 * w + self.x_lo) * 4..(y1 * w + self.x_hi + 1) * 4];
+        self.col.resize(r0.len(), 0);
+        blend_rows(r0, r1, ify, fy, &mut self.col);
+        lerp_columns(&self.col, &self.taps, dst);
+    }
+}
+
+/// Vertical step of [`RowLerp`]: `col = r0 * ify + r1 * fy` (`ify + fy = 256`, so at most 65280).
+fn blend_rows(r0: &[u8], r1: &[u8], ify: u16, fy: u16, col: &mut [u16]) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let start = {
+        use super::simd::{load, store};
+        use core::arch::wasm32::*;
+        let (wa, wb) = (u16x8_splat(ify), u16x8_splat(fy));
+        let n = r0.len().min(r1.len()).min(col.len()) & !15;
+        let mut i = 0;
+        while i < n {
+            let (a, b) = (load(&r0[i..]), load(&r1[i..]));
+            let lo = i16x8_add(i16x8_mul(u16x8_extend_low_u8x16(a), wa), i16x8_mul(u16x8_extend_low_u8x16(b), wb));
+            let hi = i16x8_add(i16x8_mul(u16x8_extend_high_u8x16(a), wa), i16x8_mul(u16x8_extend_high_u8x16(b), wb));
+            store(&mut col[i..], lo);
+            store(&mut col[i + 8..], hi);
+            i += 16;
+        }
+        n
+    };
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    let start = 0;
+    for ((c, &a), &b) in col[start..].iter_mut().zip(&r0[start..]).zip(&r1[start..]) {
+        *c = a as u16 * ify + b as u16 * fy;
+    }
+}
+
+/// Horizontal step of [`RowLerp`]: `(left * (256 - fx) + right * fx + 32768) >> 16` per channel.
+/// Alpha comes out as 255 (both columns hold 255 * 256).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn lerp_columns(col: &[u16], taps: &[(u32, u32, u32)], dst: &mut [u8]) {
+    use super::simd::load64;
+    use core::arch::wasm32::*;
+    let half = u32x4_splat(32768);
+    for (px, &(i0, i1, fx)) in dst.chunks_exact_mut(4).zip(taps) {
+        let a = u32x4_extend_low_u16x8(load64(&col[i0 as usize..]));
+        let b = u32x4_extend_low_u16x8(load64(&col[i1 as usize..]));
+        let v = i32x4_add(i32x4_mul(a, u32x4_splat(256 - fx)), i32x4_mul(b, u32x4_splat(fx)));
+        let v = u32x4_shr(i32x4_add(v, half), 16);
+        let w = u16x8_narrow_i32x4(v, v);
+        let bytes = u8x16_narrow_i16x8(w, w);
+        px.copy_from_slice(&u32x4_extract_lane::<0>(bytes).to_le_bytes());
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+fn lerp_columns(col: &[u16], taps: &[(u32, u32, u32)], dst: &mut [u8]) {
+    for (px, &(i0, i1, fx)) in dst.chunks_exact_mut(4).zip(taps) {
+        let (i0, i1, ifx) = (i0 as usize, i1 as usize, 256 - fx);
+        let (a, b) = (&col[i0..i0 + 3], &col[i1..i1 + 3]);
+        for c in 0..3 {
+            px[c] = ((a[c] as u32 * ifx + b[c] as u32 * fx + 32768) >> 16) as u8;
+        }
+        px[3] = 255;
+    }
+}
+
 /// Inverse image mapping: device pixel centre -> texel coordinates in 40.24 fixed point.
 ///
 /// The value at a pixel is defined from global device coordinates only
@@ -315,7 +427,7 @@ pub fn predecode(pdf: &Pdf, dl: &DisplayList, scale: f32, area: IRect, max_threa
         }
         if let Item::Image { img, m, .. } | Item::Stencil { img, m, .. } = &e.item {
             let level = image_level(img, m, s);
-            if !pdf.image_cache.contains(img.id, level) && !todo.iter().any(|(i, l)| i.id == img.id && *l == level) {
+            if !pdf.image_cached(img, level) && !todo.iter().any(|(i, l)| i.id == img.id && *l == level) {
                 todo.push((img, level));
             }
         }
@@ -335,7 +447,7 @@ pub fn predecode(pdf: &Pdf, dl: &DisplayList, scale: f32, area: IRect, max_threa
                     break;
                 }
                 let (img, level) = todo[i];
-                let _ = pdf.image_cache.get(&pdf.doc, img, level);
+                let _ = pdf.image_pixmap(img, level);
             });
         }
     });
@@ -459,7 +571,7 @@ pub fn render(pdf: &Pdf, dl: &DisplayList, scale: f32, area: IRect, cancel: Opti
             }
             Item::Image { img, m, .. } | Item::Stencil { img, m, .. } => {
                 let level = image_level(img, m, s);
-                let pm = pdf.image_cache.get(&pdf.doc, img, level);
+                let pm = pdf.image_pixmap(img, level);
                 let dm = [m[0] as f64 * s as f64, m[1] as f64 * s as f64, m[2] as f64 * s as f64, m[3] as f64 * s as f64, m[4] as f64 * s as f64, m[5] as f64 * s as f64];
                 let Some(map) = ImageMap::new(&dm, pm.w, pm.h) else { continue };
                 let sampler = Sampler::new(&pm);
@@ -527,12 +639,20 @@ pub fn render(pdf: &Pdf, dl: &DisplayList, scale: f32, area: IRect, cancel: Opti
                     let rr = clip.rect.intersect(&IRect::new(x0, y0, x1, y1));
                     if !rr.is_empty() {
                         let nn = rr.width() as usize;
+                        let mut lerp = (opaque && mask.is_none() && !stencil).then(|| RowLerp::new(&pm));
                         for y in rr.y0..rr.y1 {
                             if y & 31 == 0 {
                                 if let Some(c) = cancel {
                                     if c.load(Ordering::Relaxed) {
                                         return None;
                                     }
+                                }
+                            }
+                            if let Some(l) = lerp.as_mut() {
+                                let (u, v, du, dv) = map.start(rr.x0, y);
+                                if dv == 0 {
+                                    l.row(u, du, v, tgt.span(y, rr.x0, nn));
+                                    continue;
                                 }
                             }
                             row(&mut tgt, y, rr.x0, None, nn);
@@ -575,4 +695,42 @@ pub fn render_page(pdf: &Pdf, dl: &DisplayList, scale: f32) -> (usize, usize, Ve
     let h = ((dl.height * scale).round() as i32).max(1);
     let data = render(pdf, dl, scale, IRect::new(0, 0, w, h), None).unwrap_or_default();
     (w as usize, h as usize, data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lcg(seed: &mut u64) -> u64 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *seed >> 33
+    }
+
+    /// The axis-aligned fast path gives exactly the pixels of the general bilinear sampler,
+    /// for magnification, minification, mirrored images and coordinates outside the image.
+    #[test]
+    fn row_lerp_matches_sampler() {
+        let mut seed = 1u64;
+        for case in 0..400 {
+            let (w, h) = (1 + lcg(&mut seed) as usize % 40, 1 + lcg(&mut seed) as usize % 40);
+            let mut data: Vec<u8> = (0..w * h * 4).map(|_| lcg(&mut seed) as u8).collect();
+            data.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+            let pm = Pixmap { w, h, alpha_only: false, opaque: true, data };
+            let sampler = Sampler::new(&pm);
+            let mut lerp = RowLerp::new(&pm);
+            // 40.24 fixed point: steps from 1/16 to 4 texels per pixel, either direction.
+            let du = ((lcg(&mut seed) % (4 << 24)) as i64 + (1 << 20)) * if case % 3 == 0 { -1 } else { 1 };
+            let u = (lcg(&mut seed) as i64 % ((w as i64 + 4) << 24)) - (2 << 24);
+            let n = 1 + lcg(&mut seed) as usize % 120;
+            for _ in 0..6 {
+                let v = (lcg(&mut seed) as i64 % ((h as i64 + 4) << 24)) - (2 << 24);
+                let mut row = vec![0u8; n * 4];
+                lerp.row(u, du, v, &mut row);
+                for (k, px) in row.chunks_exact(4).enumerate() {
+                    let p = sampler.rgba((u + du * k as i64) >> 8, v >> 8);
+                    assert_eq!(px, [p[0] as u8, p[1] as u8, p[2] as u8, 255], "case {case} ({w}x{h}) pixel {k}");
+                }
+            }
+        }
+    }
 }

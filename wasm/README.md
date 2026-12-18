@@ -149,6 +149,18 @@ npm publish --access public
 
 Pass `-NoBundledFont` (`--no-bundled-font` on Unix) to omit the 139 KB bundled fallback font if your host app registers its own fonts via `registerFallbackFont()`.
 
+The engine is built with WebAssembly SIMD (`-C target-feature=+simd128`), which roughly halves JPEG decoding and image drawing time. Every current browser, Node.js, Bun and Deno support it. To target older runtimes (e.g. Safari before 16.4), pass `-NoSimd` (`--no-simd` on Unix). Both builds render identical pixels.
+
+## Memory: Decoded-Image Cache
+
+Decoded images live in one LRU cache that every document of a module (or worker) shares. Its default budget is 256 MB. If the same file is opened again, its images are not decoded a second time. To manage the cache:
+- `fpdf.setImageCacheLimit(mb)` (or `doc.setCacheLimits({ imageBudgetMb })`) changes the budget and evicts at once.
+- `doc.trimCaches()` drops one document's images.
+- `fpdf.clearImageCache()` drops them all, including images kept from closed documents.
+- `fpdf.imageCacheBytes()` reports how many bytes the cache holds.
+
+Worker clients have the same methods as promises.
+
 ## Fallback Fonts for Non-Embedded PDFs
 
 By default, `fpdf-wasm` bundles `LiberationSans-Regular.ttf` (SIL OFL 1.1) so PDFs referencing Standard 14 Helvetica/Arial without embedding fonts render out of the box. You can register additional TrueType fonts (`glyf` outlines) at runtime for higher typographic fidelity:
