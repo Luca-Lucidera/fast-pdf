@@ -17,7 +17,12 @@ export async function createFpdfWorker(options = {}) {
   const client = new FpdfWorkerClient(worker);
   const wasmSource =
     options.wasmSource instanceof URL ? options.wasmSource.href : options.wasmSource;
-  await client._call("init", { wasmSource });
+  try {
+    await client._call("init", { wasmSource });
+  } catch (err) {
+    client.terminate();
+    throw err;
+  }
   return client;
 }
 

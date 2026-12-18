@@ -78,9 +78,13 @@ async function getEngine({ useWorker = true, workerUrl, wasmSource } = {}) {
           });
           sharedWorkers.set(key, p);
         }
-        return { kind: "worker", client: await p };
+        return { kind: "worker", client: await p, owned: false };
       }
-      return { kind: "worker", client: await createFpdfWorker({ workerUrl, wasmSource }) };
+      return {
+        kind: "worker",
+        client: await createFpdfWorker({ workerUrl, wasmSource }),
+        owned: true,
+      };
     } catch {
       // Fall back to main-thread WASM if Web Workers are blocked by CSP or bundler config.
     }
@@ -146,7 +150,21 @@ export function useFpdfDocument(source, options = {}) {
 
     let cancelled = false;
     let openedDoc = null;
+    let ownedWorker = null;
     const ac = new AbortController();
+
+    const disposeResources = () => {
+      if (ownedWorker) {
+        const w = ownedWorker;
+        ownedWorker = null;
+        openedDoc = null;
+        w.terminate();
+      } else if (openedDoc) {
+        const toClose = openedDoc;
+        openedDoc = null;
+        void toClose.close().catch(() => {});
+      }
+    };
 
     setState({
       doc: null,
@@ -162,7 +180,13 @@ export function useFpdfDocument(source, options = {}) {
     (async () => {
       try {
         const engine = await getEngine({ useWorker, workerUrl, wasmSource });
-        if (cancelled) return;
+        if (engine.kind === "worker" && engine.owned) {
+          ownedWorker = engine.client;
+        }
+        if (cancelled) {
+          disposeResources();
+          return;
+        }
 
         if (fallbackFonts) {
           for (const [slot, fontBytes] of Object.entries(fallbackFonts)) {
@@ -171,7 +195,10 @@ export function useFpdfDocument(source, options = {}) {
             } else {
               engine.mod.registerFallbackFont(slot, fontBytes);
             }
-            if (cancelled) return;
+            if (cancelled) {
+              disposeResources();
+              return;
+            }
           }
         }
 
@@ -191,7 +218,10 @@ export function useFpdfDocument(source, options = {}) {
         } else {
           throw new TypeError("Unsupported PDF source");
         }
-        if (cancelled) return;
+        if (cancelled) {
+          disposeResources();
+          return;
+        }
 
         const t0 = performance.now();
         const doc =
@@ -203,12 +233,12 @@ export function useFpdfDocument(source, options = {}) {
             : wrapDirectDoc(engine.mod.open(bytes, { password }));
         const openMs = performance.now() - t0;
 
+        openedDoc = doc;
         if (cancelled) {
-          await doc.close().catch(() => {});
+          disposeResources();
           return;
         }
 
-        openedDoc = doc;
         setState({
           doc,
           pageCount: doc.pageCount,
@@ -220,6 +250,7 @@ export function useFpdfDocument(source, options = {}) {
           mode: engine.kind,
         });
       } catch (err) {
+        disposeResources();
         if (cancelled || err?.name === "AbortError") return;
         setState({
           doc: null,
@@ -237,11 +268,7 @@ export function useFpdfDocument(source, options = {}) {
     return () => {
       cancelled = true;
       ac.abort();
-      if (openedDoc) {
-        const toClose = openedDoc;
-        openedDoc = null;
-        void toClose.close().catch(() => {});
-      }
+      disposeResources();
     };
   }, [source, password, useWorker, workerUrl, wasmSource, fallbackFonts, nonce]);
 
@@ -512,15 +539,23 @@ export const PdfViewer = forwardRef(function PdfViewer(
     const widths = new Array(n);
     const heights = new Array(n);
     let y = padding;
+    let maxWidth = 0;
     for (let i = 0; i < n; i++) {
       const w = Math.round(sizes[i].width * effectiveScale);
       const h = Math.round(sizes[i].height * effectiveScale);
       offsets[i] = y;
       widths[i] = w;
       heights[i] = h;
+      if (w > maxWidth) maxWidth = w;
       y += h + pageGap;
     }
-    return { offsets, widths, heights, totalHeight: n > 0 ? y - pageGap + padding : 0 };
+    return {
+      offsets,
+      widths,
+      heights,
+      totalHeight: n > 0 ? y - pageGap + padding : 0,
+      minWidth: maxWidth > 0 ? maxWidth + padding * 2 : 0,
+    };
   }, [sizes, effectiveScale, padding, pageGap]);
 
   const scrollToPage = useCallback(
@@ -638,6 +673,7 @@ export const PdfViewer = forwardRef(function PdfViewer(
             style: {
               position: "relative",
               width: "100%",
+              minWidth: layout.minWidth,
               height: layout.totalHeight,
             },
           },

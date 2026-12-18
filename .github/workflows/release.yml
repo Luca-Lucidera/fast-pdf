@@ -266,9 +266,15 @@ jobs:
         working-directory: wasm/dist
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          PRERELEASE: ${{ needs.resolve-version.outputs.prerelease }}
+          VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
           if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
-            npm publish --access public
+            if [ "${PRERELEASE}" = "true" ] || [[ "${VERSION}" == *-* ]]; then
+              npm publish --access public --tag next
+            else
+              npm publish --access public
+            fi
           else
             echo "NPM_TOKEN not set; skipping npm publish."
           fi
