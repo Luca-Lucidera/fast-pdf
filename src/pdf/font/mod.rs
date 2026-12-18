@@ -58,6 +58,8 @@ enum CidMap {
     Table(Vec<u16>),
     /// CID-keyed CFF: resolve through the charset.
     CffCharset,
+    /// Non-embedded composite font substituted with a TrueType font: resolve via ToUnicode.
+    SubstituteUnicode,
 }
 
 pub struct Font {
@@ -69,12 +71,14 @@ pub struct Font {
     simple_gid: Box<[u16; 256]>,
     simple_w: Box<[f32; 256]>,
     simple_uni: Box<[u16; 256]>,
+    has_pdf_widths: bool,
     cid_map: CidMap,
     cid_w: HashMap<u32, f32>,
     dw: f32,
+    has_explicit_dw: bool,
     enc_cmap: Option<CMap>,
     to_unicode: Option<CMap>,
-    glyphs: Mutex<HashMap<u32, Option<Arc<GlyphOutline>>>>,
+    glyphs: Mutex<HashMap<u64, Option<Arc<GlyphOutline>>>>,
     ascent: f32,
     descent: f32,
     pub kind: &'static str,
@@ -168,28 +172,197 @@ fn registered_substitute(slot: FallbackFont) -> Option<Arc<TrueType>> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn system_font_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        let windir = std::env::var("WINDIR").or_else(|_| std::env::var("SystemRoot")).unwrap_or_else(|_| "C:\\Windows".to_string());
+        dirs.push(std::path::PathBuf::from(format!("{windir}\\Fonts")));
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            dirs.push(std::path::PathBuf::from(format!("{local}\\Microsoft\\Windows\\Fonts")));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(std::path::PathBuf::from("/Library/Fonts"));
+        dirs.push(std::path::PathBuf::from("/System/Library/Fonts/Supplemental"));
+        dirs.push(std::path::PathBuf::from("/System/Library/Fonts"));
+        if let Ok(home) = std::env::var("HOME") {
+            dirs.push(std::path::PathBuf::from(format!("{home}/Library/Fonts")));
+        }
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        for dir in [
+            "/usr/share/fonts/truetype/liberation",
+            "/usr/share/fonts/truetype/liberation2",
+            "/usr/share/fonts/truetype/dejavu",
+            "/usr/share/fonts/liberation",
+            "/usr/share/fonts/TTF",
+            "/usr/local/share/fonts",
+        ] {
+            dirs.push(std::path::PathBuf::from(dir));
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            dirs.push(std::path::PathBuf::from(format!("{home}/.local/share/fonts")));
+        }
+    }
+    dirs
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_ttf_file(path: &std::path::Path) -> Option<Arc<TrueType>> {
+    static PATH_CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, Option<Arc<TrueType>>>>> = OnceLock::new();
+    let cache = PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(f) = cache.lock().unwrap().get(path) {
+        return f.clone();
+    }
+    let font = std::fs::read(path).ok().and_then(TrueType::parse).filter(|t| t.has_glyf()).map(Arc::new);
+    cache.lock().unwrap().insert(path.to_path_buf(), font.clone());
+    font
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn system_font(file: &str) -> Option<Arc<TrueType>> {
     static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<TrueType>>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(f) = cache.lock().unwrap().get(file) {
         return f.clone();
     }
-    let windir = std::env::var("WINDIR").or_else(|_| std::env::var("SystemRoot")).unwrap_or_else(|_| "C:\\Windows".to_string());
-    let mut candidates = vec![format!("{windir}\\Fonts\\{file}")];
-    for dir in ["/usr/share/fonts/truetype/liberation", "/usr/share/fonts/truetype/dejavu", "/Library/Fonts", "/System/Library/Fonts/Supplemental"] {
-        candidates.push(format!("{dir}/{file}"));
-    }
-    let font = candidates.iter().find_map(|p| std::fs::read(p).ok()).and_then(TrueType::parse).filter(|t| t.has_glyf()).map(Arc::new);
+    let font = system_font_dirs().into_iter().find_map(|d| {
+        let p = d.join(file);
+        p.is_file().then(|| load_ttf_file(&p)).flatten()
+    });
     cache.lock().unwrap().insert(file.to_string(), font.clone());
     font
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn normalize_font_key(s: &str) -> String {
+    s.bytes().filter(|b| b.is_ascii_alphanumeric()).map(|b| b.to_ascii_lowercase() as char).collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn system_font_by_name(name: &str, bold: bool, italic: bool) -> Option<Arc<TrueType>> {
+    let key = normalize_font_key(name);
+    if key.is_empty() {
+        return None;
+    }
+    let base_key = key
+        .strip_suffix("regular")
+        .or_else(|| key.strip_suffix("roman"))
+        .or_else(|| key.strip_suffix("psmt"))
+        .or_else(|| key.strip_suffix("mt"))
+        .unwrap_or(&key);
+    // Let the multi-platform styled core fallback table handle Standard-14 / core aliases.
+    if matches!(
+        base_key,
+        "arial" | "helvetica" | "times" | "timesnewroman" | "courier" | "couriernew"
+    ) {
+        return None;
+    }
+    // Common Windows/macOS system font families whose filenames differ from their PostScript names.
+    let pick = |r: &'static str, b: &'static str, i: &'static str, bi: &'static str| -> &'static str {
+        match (bold, italic) {
+            (false, false) => r,
+            (true, false) => b,
+            (false, true) => i,
+            (true, true) => bi,
+        }
+    };
+    let mapped = if key.starts_with("calibri") {
+        Some(pick("calibri.ttf", "calibrib.ttf", "calibrii.ttf", "calibriz.ttf"))
+    } else if key.starts_with("segoeui") {
+        Some(pick("segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf"))
+    } else if key.starts_with("verdana") {
+        Some(pick("verdana.ttf", "verdanab.ttf", "verdanai.ttf", "verdanaz.ttf"))
+    } else if key.starts_with("tahoma") {
+        Some(pick("tahoma.ttf", "tahomabd.ttf", "tahoma.ttf", "tahomabd.ttf"))
+    } else if key.starts_with("georgia") {
+        Some(pick("georgia.ttf", "georgiab.ttf", "georgiai.ttf", "georgiaz.ttf"))
+    } else if key.starts_with("trebuchet") {
+        Some(pick("trebuc.ttf", "trebucbd.ttf", "trebucit.ttf", "trebucbi.ttf"))
+    } else if key.starts_with("consolas") {
+        Some(pick("consola.ttf", "consolab.ttf", "consolai.ttf", "consolaz.ttf"))
+    } else if key.starts_with("comicsans") {
+        Some(pick("comic.ttf", "comicbd.ttf", "comici.ttf", "comicz.ttf"))
+    } else if key.starts_with("arialnarrow") {
+        Some(pick("ARIALN.TTF", "ARIALNB.TTF", "ARIALNI.TTF", "ARIALNBI.TTF"))
+    } else {
+        None
+    };
+    if let Some(file) = mapped {
+        if let Some(f) = system_font(file) {
+            return Some(f);
+        }
+    }
+    // Lazy filename-stem index of installed TrueType fonts (catches user-installed fonts too).
+    static INDEX: OnceLock<HashMap<String, std::path::PathBuf>> = OnceLock::new();
+    let idx = INDEX.get_or_init(|| {
+        let mut map = HashMap::new();
+        for dir in system_font_dirs() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                if !ext.eq_ignore_ascii_case("ttf") {
+                    continue;
+                }
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    let k = normalize_font_key(stem);
+                    if !k.is_empty() {
+                        map.entry(k).or_insert(path);
+                    }
+                }
+            }
+        }
+        map
+    });
+    if bold || italic {
+        let key_has_bold = key.contains("bold") || key.contains("black") || key.contains("heavy") || key.contains("semibold") || key.contains("demi");
+        let key_has_italic = key.contains("italic") || key.contains("oblique");
+        if (!bold || key_has_bold) && (!italic || key_has_italic) {
+            if let Some(p) = idx.get(&key) {
+                return load_ttf_file(p);
+            }
+        }
+        let suffixes: &[&str] = match (bold, italic) {
+            (true, true) => &["bolditalic", "boldoblique", "bi", "z"],
+            (true, false) => &["bold", "bd", "b"],
+            (false, true) => &["italic", "oblique", "it", "i"],
+            (false, false) => &[],
+        };
+        for suf in suffixes {
+            let cand = format!("{base_key}{suf}");
+            if let Some(p) = idx.get(&cand) {
+                return load_ttf_file(p);
+            }
+        }
+        return None;
+    }
+    if let Some(p) = idx.get(&key) {
+        return load_ttf_file(p);
+    }
+    if base_key != key {
+        if let Some(p) = idx.get(base_key) {
+            return load_ttf_file(p);
+        }
+    }
+    None
+}
+
 /// Picks a substitute font (in-memory registered fallback first, then OS fonts on native targets)
 /// for a non-embedded PDF font.
-fn substitute(name: &str, flags: i64) -> Option<(Arc<TrueType>, bool)> {
+fn substitute(name: &str, flags: i64, weight: f64, italic_angle: f64) -> Option<(Arc<TrueType>, bool)> {
     let n = name.to_ascii_lowercase();
-    let bold = n.contains("bold") || n.contains("black") || n.contains("heavy") || n.contains("semibold") || flags & (1 << 18) != 0;
-    let italic = n.contains("italic") || n.contains("oblique") || flags & (1 << 6) != 0;
+    let bold = n.contains("bold")
+        || n.contains("black")
+        || n.contains("heavy")
+        || n.contains("semibold")
+        || n.contains("demi")
+        || flags & (1 << 18) != 0
+        || weight >= 600.0;
+    let italic = n.contains("italic") || n.contains("oblique") || flags & (1 << 6) != 0 || italic_angle.abs() > 1.0;
     if n.contains("symbol") {
         if let Some(f) = registered_substitute(FallbackFont::Symbol) {
             return Some((f, true));
@@ -235,24 +408,45 @@ fn substitute(name: &str, flags: i64) -> Option<(Arc<TrueType>, bool)> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let pick = |r: &str, b: &str, i: &str, bi: &str| -> String {
+        if let Some(f) = system_font_by_name(name, bold, italic) {
+            return Some((f, false));
+        }
+        let pick = |r: &'static str, b: &'static str, i: &'static str, bi: &'static str| -> &'static str {
             match (bold, italic) {
                 (false, false) => r,
                 (true, false) => b,
                 (false, true) => i,
                 (true, true) => bi,
             }
-            .to_string()
         };
-        let file = if is_mono {
-            pick("cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf")
+        let candidates: [&str; 4] = if is_mono {
+            [
+                pick("cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf"),
+                pick("Courier New.ttf", "Courier New Bold.ttf", "Courier New Italic.ttf", "Courier New Bold Italic.ttf"),
+                pick("LiberationMono-Regular.ttf", "LiberationMono-Bold.ttf", "LiberationMono-Italic.ttf", "LiberationMono-BoldItalic.ttf"),
+                pick("DejaVuSansMono.ttf", "DejaVuSansMono-Bold.ttf", "DejaVuSansMono-Oblique.ttf", "DejaVuSansMono-BoldOblique.ttf"),
+            ]
         } else if is_serif {
-            pick("times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf")
+            [
+                pick("times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf"),
+                pick("Times New Roman.ttf", "Times New Roman Bold.ttf", "Times New Roman Italic.ttf", "Times New Roman Bold Italic.ttf"),
+                pick("LiberationSerif-Regular.ttf", "LiberationSerif-Bold.ttf", "LiberationSerif-Italic.ttf", "LiberationSerif-BoldItalic.ttf"),
+                pick("DejaVuSerif.ttf", "DejaVuSerif-Bold.ttf", "DejaVuSerif-Italic.ttf", "DejaVuSerif-BoldItalic.ttf"),
+            ]
         } else {
-            pick("arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf")
+            [
+                pick("arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"),
+                pick("Arial.ttf", "Arial Bold.ttf", "Arial Italic.ttf", "Arial Bold Italic.ttf"),
+                pick("LiberationSans-Regular.ttf", "LiberationSans-Bold.ttf", "LiberationSans-Italic.ttf", "LiberationSans-BoldItalic.ttf"),
+                pick("DejaVuSans.ttf", "DejaVuSans-Bold.ttf", "DejaVuSans-Oblique.ttf", "DejaVuSans-BoldOblique.ttf"),
+            ]
         };
-        return system_font(&file)
-            .or_else(|| system_font("arial.ttf"))
+        for file in candidates {
+            if let Some(f) = system_font(file) {
+                return Some((f, false));
+            }
+        }
+        return system_font("arial.ttf")
             .or_else(|| system_font("LiberationSans-Regular.ttf"))
             .or_else(|| system_font("DejaVuSans.ttf"))
             .or_else(|| system_font("Arial.ttf"))
@@ -275,9 +469,11 @@ impl Font {
             simple_gid: Box::new([0; 256]),
             simple_w: Box::new([0.0; 256]),
             simple_uni: Box::new([0; 256]),
+            has_pdf_widths: false,
             cid_map: CidMap::Identity,
             cid_w: HashMap::new(),
             dw: 1.0,
+            has_explicit_dw: false,
             enc_cmap: None,
             to_unicode: None,
             glyphs: Mutex::new(HashMap::new()),
@@ -377,10 +573,12 @@ impl Font {
         let desc = doc.get_dict(dict, "FontDescriptor");
         self.load_metrics(doc, desc.as_deref());
         let flags = desc.as_ref().and_then(|d| doc.get_int(d, "Flags")).unwrap_or(0);
+        let weight = desc.as_ref().and_then(|d| doc.get_num(d, "FontWeight")).unwrap_or(0.0);
+        let italic_angle = desc.as_ref().and_then(|d| doc.get_num(d, "ItalicAngle")).unwrap_or(0.0);
         self.embedded = self.load_program(doc, desc.as_deref());
         let mut substituted_symbolic = false;
         if !self.embedded && subtype != "Type3" {
-            if let Some((tt, sym)) = substitute(name, flags) {
+            if let Some((tt, sym)) = substitute(name, flags, weight, italic_angle) {
                 let u = 1.0 / tt.units_per_em as f32;
                 self.scale = [u, 0.0, 0.0, u];
                 self.outlines = Outlines::TrueType(tt);
@@ -576,6 +774,7 @@ impl Font {
         // ---- Widths
         let first = doc.get_int(dict, "FirstChar").unwrap_or(0).max(0) as usize;
         let widths = doc.get_nums(dict, "Widths");
+        self.has_pdf_widths = widths.is_some();
         let missing = desc.as_ref().and_then(|d| doc.get_num(d, "MissingWidth")).unwrap_or(0.0) as f32 / 1000.0;
         let font_matrix_scale = if subtype == "Type3" {
             doc.get_nums(dict, "FontMatrix")
@@ -640,9 +839,11 @@ impl Font {
         let desc = doc.get_dict(cf, "FontDescriptor");
         self.load_metrics(doc, desc.as_deref());
         let flags = desc.as_ref().and_then(|d| doc.get_int(d, "Flags")).unwrap_or(0);
+        let weight = desc.as_ref().and_then(|d| doc.get_num(d, "FontWeight")).unwrap_or(0.0);
+        let italic_angle = desc.as_ref().and_then(|d| doc.get_num(d, "ItalicAngle")).unwrap_or(0.0);
         self.embedded = self.load_program(doc, desc.as_deref());
         if !self.embedded {
-            if let Some((tt, _)) = substitute(name, flags) {
+            if let Some((tt, _)) = substitute(name, flags, weight, italic_angle) {
                 let u = 1.0 / tt.units_per_em as f32;
                 self.scale = [u, 0.0, 0.0, u];
                 self.outlines = Outlines::TrueType(tt);
@@ -651,13 +852,16 @@ impl Font {
         }
         self.cid_map = match (&self.outlines, doc.get(cf, "CIDToGIDMap")) {
             (Outlines::Cff(c), _) if c.is_cid => CidMap::CffCharset,
+            (Outlines::TrueType(_), _) if !self.embedded && self.to_unicode.is_some() => CidMap::SubstituteUnicode,
             (_, Obj::Stream(s)) => {
                 let b = doc.stream_bytes(&s);
                 CidMap::Table(b.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect())
             }
             _ => CidMap::Identity,
         };
-        self.dw = doc.get_num(cf, "DW").unwrap_or(1000.0) as f32 / 1000.0;
+        let dw_raw = doc.get_num(cf, "DW");
+        self.has_explicit_dw = dw_raw.is_some();
+        self.dw = dw_raw.unwrap_or(1000.0) as f32 / 1000.0;
         if let Obj::Array(w) = doc.get(cf, "W") {
             let mut i = 0;
             while i < w.len() {
@@ -759,6 +963,17 @@ impl Font {
                 Outlines::Cff(c) => c.gid_for_cid(cid).unwrap_or(0) as u32,
                 _ => cid,
             },
+            CidMap::SubstituteUnicode => match (&self.outlines, self.to_unicode.as_ref().and_then(|t| t.unicode(code))) {
+                (Outlines::TrueType(tt), Some(s)) => {
+                    let mut chars = s.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(ch), None) => tt.lookup_unicode(ch as u32) as u32,
+                        (Some(_), Some(_)) => standard_ligature_char(&s).map(|u| tt.lookup_unicode(u) as u32).unwrap_or(0),
+                        (None, _) => 0,
+                    }
+                }
+                _ => 0,
+            },
         }
     }
 
@@ -775,16 +990,90 @@ impl Font {
         None
     }
 
-    /// Glyph outline normalised to the em square (y up), cached.
-    pub fn glyph(&self, gid: u32) -> Option<Arc<GlyphOutline>> {
-        if let Some(g) = self.glyphs.lock().unwrap().get(&gid) {
+    /// Target advance width (in em units) from the PDF's `/Widths` (or `/W`) when this font is
+    /// substituted, or `0.0` when native glyph widths should be used unchanged.
+    fn substitute_target_width(&self, code: u32) -> f32 {
+        if self.embedded {
+            return 0.0;
+        }
+        let pdf_w = if !self.composite {
+            if !self.has_pdf_widths {
+                return 0.0;
+            }
+            self.simple_w[(code & 255) as usize]
+        } else {
+            let cid = self.cid(code);
+            match self.cid_w.get(&cid).copied() {
+                Some(w) => w,
+                None if self.has_explicit_dw => self.dw,
+                None => return 0.0,
+            }
+        };
+        if pdf_w > 0.0 { pdf_w } else { 0.0 }
+    }
+
+    /// Glyph outline for a character code, normalised to the em square (y up) and horizontally
+    /// width-fitted when using a substitute font with explicit PDF widths.
+    pub fn glyph_for_code(&self, code: u32) -> Option<Arc<GlyphOutline>> {
+        let target_w = self.substitute_target_width(code);
+        if matches!(self.cid_map, CidMap::SubstituteUnicode) {
+            if let (Outlines::TrueType(tt), Some(s)) = (&self.outlines, self.to_unicode.as_ref().and_then(|t| t.unicode(code))) {
+                if s.chars().nth(1).is_some() {
+                    if let Some(gid) = standard_ligature_char(&s).map(|u| tt.lookup_unicode(u) as u32).filter(|&g| g != 0) {
+                        return self.glyph_fitted(gid, target_w);
+                    }
+                    return self.glyph_sequence(tt, code, &s, target_w);
+                }
+            }
+        }
+        let gid = self.gid(code);
+        self.glyph_fitted(gid, target_w)
+    }
+
+    fn glyph_sequence(&self, tt: &TrueType, code: u32, text: &str, target_w: f32) -> Option<Arc<GlyphOutline>> {
+        let key = (1u64 << 62) | (((code as u64) & 0x3FFF_FFFF) << 32) | (target_w.to_bits() as u64);
+        if let Some(g) = self.glyphs.lock().unwrap().get(&key) {
             return g.clone();
         }
-        let raw = match &self.outlines {
-            Outlines::TrueType(tt) => tt.glyph_path(gid as u16),
-            Outlines::Cff(c) => c.glyph(gid as u16).map(|(p, _)| p).filter(|p| !p.is_empty()),
-            Outlines::Type1(t1) => t1.glyph(gid as u16).map(|(p, _)| p).filter(|p| !p.is_empty()),
-            Outlines::Type3(_) | Outlines::None => None,
+        let s = self.scale;
+        let mut combined = Path::new();
+        let mut pen_x = 0.0f32;
+        for ch in text.chars() {
+            let gid = tt.lookup_unicode(ch as u32);
+            if let Some(p) = tt.glyph_path(gid) {
+                combined.verbs.extend_from_slice(&p.verbs);
+                for &[x, y] in &p.pts {
+                    let gx = x + pen_x;
+                    combined.pts.push([s[0] * gx + s[2] * y, s[1] * gx + s[3] * y]);
+                }
+            }
+            pen_x += tt.advance(gid) as f32;
+        }
+        let out = (!combined.is_empty()).then(|| {
+            let sub_w = pen_x / tt.units_per_em as f32;
+            fit_outline_to_width(&mut combined, sub_w, target_w);
+            let bounds = combined.bounds();
+            Arc::new(GlyphOutline { path: combined, bounds })
+        });
+        self.glyphs.lock().unwrap().insert(key, out.clone());
+        out
+    }
+
+    /// Glyph outline normalised to the em square (y up), cached.
+    pub fn glyph(&self, gid: u32) -> Option<Arc<GlyphOutline>> {
+        self.glyph_fitted(gid, 0.0)
+    }
+
+    fn glyph_fitted(&self, gid: u32, target_w: f32) -> Option<Arc<GlyphOutline>> {
+        let key = ((gid as u64) << 32) | (target_w.to_bits() as u64);
+        if let Some(g) = self.glyphs.lock().unwrap().get(&key) {
+            return g.clone();
+        }
+        let (raw, sub_w) = match &self.outlines {
+            Outlines::TrueType(tt) => (tt.glyph_path(gid as u16), tt.advance(gid as u16) as f32 / tt.units_per_em as f32),
+            Outlines::Cff(c) => (c.glyph(gid as u16).map(|(p, _)| p).filter(|p| !p.is_empty()), 0.0),
+            Outlines::Type1(t1) => (t1.glyph(gid as u16).map(|(p, _)| p).filter(|p| !p.is_empty()), 0.0),
+            Outlines::Type3(_) | Outlines::None => (None, 0.0),
         };
         let s = self.scale;
         let out = raw.map(|mut p| {
@@ -792,10 +1081,11 @@ impl Font {
                 let (x, y) = (pt[0], pt[1]);
                 *pt = [s[0] * x + s[2] * y, s[1] * x + s[3] * y];
             }
+            fit_outline_to_width(&mut p, sub_w, target_w);
             let bounds = p.bounds();
             Arc::new(GlyphOutline { path: p, bounds })
         });
-        self.glyphs.lock().unwrap().insert(gid, out.clone());
+        self.glyphs.lock().unwrap().insert(key, out.clone());
         out
     }
 
@@ -818,5 +1108,173 @@ impl Font {
     /// Typographic descent in em units (negative).
     pub fn descent(&self) -> f32 {
         self.descent
+    }
+}
+
+fn standard_ligature_char(s: &str) -> Option<u32> {
+    match s {
+        "ff" => Some(0xFB00),
+        "fi" => Some(0xFB01),
+        "fl" => Some(0xFB02),
+        "ffi" => Some(0xFB03),
+        "ffl" => Some(0xFB04),
+        "st" => Some(0xFB06),
+        _ => None,
+    }
+}
+
+fn fit_outline_to_width(p: &mut Path, sub_w: f32, target_w: f32) {
+    if !(target_w > 0.0 && sub_w > 0.0) {
+        return;
+    }
+    let r = target_w / sub_w;
+    if (r - 1.0).abs() < 0.01 {
+        return;
+    }
+    let b = p.bounds();
+    let ink_w = b.x1 - b.x0;
+    if r < 1.0 {
+        // Trim excess whitespace sidebearings (e.g. tabular '1' or narrow 'I')
+        // before compressing the glyph stem, so narrow glyphs keep natural stroke
+        // weight while staying cleanly inside [0, target_w].
+        let mut x_scale = r.max(0.2);
+        let mut trimmed = false;
+        if b.x0 >= 0.0 && b.x1 <= sub_w && ink_w > 1e-4 {
+            let fit = (0.85 * target_w / ink_w).min(1.0);
+            if fit > x_scale {
+                x_scale = fit;
+                trimmed = true;
+            }
+        }
+        if trimmed {
+            let lsb = b.x0;
+            let sb = sub_w - ink_w;
+            let rem = (target_w - ink_w * x_scale).max(0.0);
+            let new_x0 = if sb > 1e-4 { rem * (lsb / sb).clamp(0.0, 1.0) } else { rem * 0.5 };
+            for pt in &mut p.pts {
+                pt[0] = (pt[0] - b.x0) * x_scale + new_x0;
+            }
+        } else {
+            for pt in &mut p.pts {
+                pt[0] *= x_scale;
+            }
+        }
+    } else {
+        // Cap horizontal stretch so narrow substitute glyphs like '/' do not
+        // become visually bloated, centering any remaining width evenly.
+        let x_scale = r.min(1.25);
+        let dx = (target_w - sub_w * x_scale) * 0.5;
+        for pt in &mut p.pts {
+            pt[0] = pt[0] * x_scale + dx;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pdf::writer::fixtures::{classic_pdf, stream_object};
+    use crate::pdf::Pdf;
+
+    #[test]
+    fn substituted_glyphs_fit_declared_pdf_widths() {
+        // Non-embedded Type1 font with GlacialIndifference-like widths:
+        // '/' (47) = 538 (wider than Arial/Liberation 278),
+        // '1' (49) = 287 (much narrower than tabular 556),
+        // '@' (64) = 551 (much narrower than 1015).
+        let mut widths = vec!["500"; 18]; // codes 47..=64
+        widths[0] = "538"; // '/' (47)
+        widths[2] = "287"; // '1' (49)
+        widths[17] = "551"; // '@' (64)
+        let font_dict = format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /NonExistentCustomSans-Regular /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R /FirstChar 47 /LastChar 64 /Widths [{}] >>",
+            widths.join(" ")
+        );
+        let objects = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec()),
+            (4, stream_object("", b"BT /F1 12 Tf 10 50 Td (1/@) Tj ET")),
+            (5, font_dict.into_bytes()),
+            (6, b"<< /Type /FontDescriptor /FontName /NonExistentCustomSans-Regular /Flags 32 /FontWeight 400 /ItalicAngle 0 /Ascent 949 /Descent -250 >>".to_vec()),
+        ];
+        let pdf = Pdf::from_bytes(classic_pdf(&objects, &|_| 0, "")).unwrap();
+        let font_obj = pdf.doc.resolve(&Obj::Ref(5, 0));
+        let font = Font::load(&pdf.doc, font_obj.as_dict().unwrap());
+        assert!(!font.embedded);
+        if !font.has_outlines() {
+            return;
+        }
+
+        let g_at = font.glyph_for_code(b'@' as u32).expect("glyph '@'");
+        assert!(g_at.bounds.x0 >= -0.01 && g_at.bounds.x1 <= 0.551 + 0.01, "'@' should fit inside 0.551 em, got {:?}", g_at.bounds);
+
+        let g_one = font.glyph_for_code(b'1' as u32).expect("glyph '1'");
+        assert!(g_one.bounds.x0 >= -0.01 && g_one.bounds.x1 <= 0.287 + 0.01, "'1' should fit inside 0.287 em, got {:?}", g_one.bounds);
+        assert!(
+            g_one.bounds.x1 - g_one.bounds.x0 > 0.18,
+            "'1' should trim excess tabular sidebearings before squishing stem, got ink width {}",
+            g_one.bounds.x1 - g_one.bounds.x0
+        );
+
+        let g_slash = font.glyph_for_code(b'/' as u32).expect("glyph '/'");
+        assert!(g_slash.bounds.x0 > 0.03 && g_slash.bounds.x1 < 0.538 - 0.03, "'/' should be centered in 0.538 em without excessive stretch, got {:?}", g_slash.bounds);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn style_aware_substitution_preserves_bold_and_italic_for_base_names() {
+        let Some((reg, _)) = substitute("Arial", 32, 400.0, 0.0) else { return };
+        let Some((bold_by_weight, _)) = substitute("Arial", 32, 700.0, 0.0) else { return };
+        let Some((bold_by_name, _)) = substitute("Arial-BoldMT", 32, 400.0, 0.0) else { return };
+        let Some((italic_by_angle, _)) = substitute("Arial", 32, 400.0, -12.0) else { return };
+        let Some((italic_by_name, _)) = substitute("Arial-ItalicMT", 32, 400.0, 0.0) else { return };
+        assert!(Arc::ptr_eq(&bold_by_weight, &bold_by_name), "Arial + FontWeight 700 should pick bold face, not regular");
+        assert!(Arc::ptr_eq(&italic_by_angle, &italic_by_name), "Arial + ItalicAngle -12 should pick italic face, not regular");
+        // Verify bold/italic are distinct from regular when the OS ships separate styled faces.
+        if !Arc::ptr_eq(&reg, &bold_by_name) {
+            assert!(!Arc::ptr_eq(&reg, &bold_by_weight));
+        }
+        if !Arc::ptr_eq(&reg, &italic_by_name) {
+            assert!(!Arc::ptr_eq(&reg, &italic_by_angle));
+        }
+    }
+
+    #[test]
+    fn composite_substitute_resolves_ligatures_and_multi_char_sequences() {
+        let to_unicode = b"/CIDInit /ProcSet findresource begin\n\
+            12 dict begin begincmap\n\
+            1 begincodespacerange <0000> <FFFF> endcodespacerange\n\
+            4 beginbfchar\n\
+            <0001> <00660069>\n\
+            <0002> <00540068>\n\
+            <0003> <0066>\n\
+            <0004> <0054>\n\
+            endbfchar\n\
+            endcmap end end";
+        let objects = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec()),
+            (4, stream_object("", b"BT /F1 12 Tf 10 50 Td <00010002> Tj ET")),
+            (5, b"<< /Type /Font /Subtype /Type0 /BaseFont /NonExistentCID /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 8 0 R >>".to_vec()),
+            (6, b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /NonExistentCID /CIDToGIDMap /Identity /FontDescriptor 7 0 R /W [1 [500 1100 278 611]] >>".to_vec()),
+            (7, b"<< /Type /FontDescriptor /FontName /NonExistentCID /Flags 32 >>".to_vec()),
+            (8, stream_object("", to_unicode)),
+        ];
+        let pdf = Pdf::from_bytes(classic_pdf(&objects, &|_| 0, "")).unwrap();
+        let font_obj = pdf.doc.resolve(&Obj::Ref(5, 0));
+        let font = Font::load(&pdf.doc, font_obj.as_dict().unwrap());
+        if !font.has_outlines() {
+            return;
+        }
+        let g_fi = font.glyph_for_code(1).expect("ligature 'fi'");
+        let g_f = font.glyph_for_code(3).expect("single 'f'");
+        let g_th = font.glyph_for_code(2).expect("sequence 'Th'");
+        let g_t = font.glyph_for_code(4).expect("single 'T'");
+        assert!(g_fi.bounds.x1 - g_fi.bounds.x0 > g_f.bounds.x1 - g_f.bounds.x0, "'fi' must render wider than bare 'f'");
+        assert!(g_fi.bounds.x1 <= 0.500 + 0.01, "'fi' should fit inside declared 500 width");
+        assert!(g_th.bounds.x1 - g_th.bounds.x0 > g_t.bounds.x1 - g_t.bounds.x0, "'Th' sequence must render both glyphs, not just 'T'");
+        assert!(g_th.bounds.x1 <= 1.100 + 0.01, "'Th' sequence should fit inside declared 1100 width");
     }
 }
