@@ -1797,7 +1797,7 @@ dependencies = [
 
 [[package]]
 name = "fpdf"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "gpui",
  "image",
@@ -1809,7 +1809,7 @@ dependencies = [
 
 [[package]]
 name = "fpdf-wasm"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "fpdf",
 ]
