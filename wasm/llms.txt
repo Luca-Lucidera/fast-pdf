@@ -48,7 +48,7 @@ Conditional package `exports` automatically select the browser entrypoint (`./in
    - Valid slots: `"sans"`, `"sans-bold"`, `"sans-italic"`, `"sans-bold-italic"`, `"serif"`, `"serif-bold"`, `"serif-italic"`, `"serif-bold-italic"`, `"mono"`, `"mono-bold"`, `"mono-italic"`, `"mono-bold-italic"`, `"symbol"`, `"dingbats"`.
 8. **Encrypted PDFs & error handling.**
    - Pass `{ password }` to `open()`, `useFpdfDocument()`, or `<PdfViewer>`.
-   - Inspect `err instanceof FpdfError` and compare `err.code` against `ErrorCode.PASSWORD_REQUIRED` (`1`), `ErrorCode.WRONG_PASSWORD` (`2`), `ErrorCode.UNSUPPORTED_ENCRYPTION` (`3`), `ErrorCode.OTHER` (`4`).
+   - Inspect `err instanceof FpdfError` and compare `err.code` against `ErrorCode.PASSWORD_REQUIRED` (`1`), `ErrorCode.WRONG_PASSWORD` (`2`), `ErrorCode.UNSUPPORTED_ENCRYPTION` (`3`), `ErrorCode.OTHER` (`4`), `ErrorCode.INVALID_FORMAT` (`5`).
 9. **Coordinates for text & search highlights.**
    - `TextLine.rect` and `SearchMatch.rects` entries are `[x0, y0, x1, y1]` in top-down PDF points (`0..pageWidth`, `0..pageHeight`). Multiply by `scale` to map to CSS pixels, or pass `SearchMatch[]` directly to `<PdfViewer highlights={hits} />`.
 

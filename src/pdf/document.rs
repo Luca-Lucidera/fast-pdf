@@ -31,7 +31,9 @@ pub enum OpenError {
     WrongPassword,
     /// The document uses a security handler or algorithm this engine does not implement.
     UnsupportedEncryption(String),
-    /// Any other failure (I/O, damaged file, ...).
+    /// The file is not a valid PDF or is too damaged/truncated to recover consistently.
+    InvalidFormat(String),
+    /// Any other failure (I/O, ...).
     Other(String),
 }
 
@@ -41,6 +43,7 @@ impl std::fmt::Display for OpenError {
             OpenError::PasswordRequired => f.write_str("il documento è protetto da password"),
             OpenError::WrongPassword => f.write_str("password errata"),
             OpenError::UnsupportedEncryption(what) => write!(f, "cifratura non supportata ({what})"),
+            OpenError::InvalidFormat(msg) => f.write_str(msg),
             OpenError::Other(msg) => f.write_str(msg),
         }
     }
@@ -172,6 +175,50 @@ pub fn find_first(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     None
 }
 
+fn is_valid_root_entry(d: &Dict) -> bool {
+    matches!(d.get("Root"), Some(Obj::Ref(_, _) | Obj::Dict(_)))
+}
+
+fn merge_missing_entries(target: &mut Dict, fallback: &Dict) {
+    for (k, v) in &fallback.0 {
+        if target.get(k).is_none() {
+            target.0.push((k.clone(), v.clone()));
+        }
+    }
+}
+
+/// Scans backwards for closed `trailer << ... >>` dictionaries, returning the latest one
+/// that names `/Root` (with any missing entries filled from earlier trailers) and its offset.
+fn find_rebuild_trailer(data: &[u8]) -> Option<(usize, Dict)> {
+    let mut end = data.len();
+    let mut primary: Option<(usize, Dict)> = None;
+    while let Some(tp) = find_last(&data[..end], b"trailer") {
+        end = tp;
+        if tp > 0 && super::object::is_regular(data[tp - 1]) {
+            continue;
+        }
+        if tp + 7 >= data.len() || super::object::is_regular(data[tp + 7]) {
+            continue;
+        }
+        let mut lx = Lexer::new(data, tp + 7);
+        let Some(d) = lx.parse_closed_dict(true) else { continue };
+        if let Some((_, ref mut t)) = primary {
+            merge_missing_entries(t, &d);
+        } else if is_valid_root_entry(&d) {
+            primary = Some((tp, d));
+        }
+    }
+    primary
+}
+
+#[derive(Clone, Default)]
+struct PageInherit {
+    resources: Option<Obj>,
+    media: Option<[f64; 4]>,
+    crop: Option<[f64; 4]>,
+    rotate: i32,
+}
+
 impl Document {
     /// Opens an unencrypted document, or an encrypted one whose user password is empty.
     pub fn open(data: Vec<u8>) -> Result<Document, String> {
@@ -183,7 +230,8 @@ impl Document {
     /// documents that only carry an owner password; otherwise `OpenError::PasswordRequired`
     /// asks the caller to prompt.
     pub fn open_with_password(data: Vec<u8>, password: Option<&str>) -> Result<Document, OpenError> {
-        let hdr = find_first(&data[..data.len().min(1024)], b"%PDF-", 0).ok_or("not a PDF file (missing %PDF- header)")?;
+        let hdr = find_first(&data[..data.len().min(1024)], b"%PDF-", 0)
+            .ok_or_else(|| OpenError::InvalidFormat("not a PDF file (missing %PDF- header)".into()))?;
         let version = String::from_utf8_lossy(&data[hdr + 5..(hdr + 8).min(data.len())]).trim().to_string();
         let mut doc = Document {
             data: Arc::new(data),
@@ -197,11 +245,14 @@ impl Document {
             crypt: None,
             encrypt_obj: None,
         };
-        let mut ok = doc.load_xref().is_ok() && doc.trailer.get("Root").is_some();
+        let mut ok = doc.load_xref().is_ok() && is_valid_root_entry(&doc.trailer);
         if ok {
             // Authentication failures are final: rebuilding the xref cannot fix a password.
-            doc.setup_encryption(password)?;
-            ok = doc.load_pages().is_ok() && !doc.pages.is_empty();
+            match doc.setup_encryption(password) {
+                Ok(()) => ok = doc.load_pages().is_ok() && !doc.pages.is_empty(),
+                Err(e @ (OpenError::PasswordRequired | OpenError::WrongPassword | OpenError::UnsupportedEncryption(_))) => return Err(e),
+                Err(_) => ok = false,
+            }
         }
         if !ok {
             doc.crypt = None;
@@ -214,7 +265,7 @@ impl Document {
             doc.rebuilt = true;
         }
         if doc.pages.is_empty() {
-            return Err("document has no pages".into());
+            return Err(OpenError::InvalidFormat("document has no pages".into()));
         }
         Ok(doc)
     }
@@ -379,10 +430,7 @@ impl Document {
                 lx.skip_ws();
                 if data[lx.pos..].starts_with(b"trailer") {
                     lx.pos += 7;
-                    return match lx.parse_object(true) {
-                        Some(Obj::Dict(d)) => Ok((*d).clone()),
-                        _ => Err("bad trailer".into()),
-                    };
+                    return lx.parse_closed_dict(true).ok_or_else(|| "bad trailer".into());
                 }
                 let Some(start) = parse_uint(data, &mut lx.pos) else {
                     return Err("unexpected token in xref table".into());
@@ -471,6 +519,10 @@ impl Document {
     }
 
     /// Fallback for damaged files: scan the whole file for `N G obj` markers.
+    ///
+    /// Recovery requires a real trailer dictionary naming `/Root` (either after a `trailer`
+    /// keyword or in an `/Type /XRef` stream). Scanning for a bare `/Type /Catalog` object
+    /// without a trailer is rejected so truncated files fail rather than opening half-broken.
     fn rebuild_xref(&mut self, password: Option<&str>) -> Result<(), OpenError> {
         let data = self.data.clone();
         self.xref.clear();
@@ -480,6 +532,9 @@ impl Document {
         while let Some(p) = find_first(&data, b"obj", i) {
             i = p + 3;
             if p >= 3 && &data[p - 3..p] == b"end" {
+                continue;
+            }
+            if p + 3 < n && super::object::is_regular(data[p + 3]) {
                 continue;
             }
             // Walk backwards: ws, gen digits, ws, num digits.
@@ -513,64 +568,74 @@ impl Document {
             if !back_digits(&mut q) {
                 continue;
             }
+            if q > 0 && super::object::is_regular(data[q - 1]) {
+                continue;
+            }
             if let Ok(num) = std::str::from_utf8(&data[q..num_end]).unwrap_or("").parse::<u32>() {
-                offsets.insert(num, (q, gen));
+                if num <= 10_000_000 {
+                    offsets.insert(num, (q, gen));
+                }
             }
             if i >= n {
                 break;
             }
         }
         if offsets.is_empty() {
-            return Err("no objects found while rebuilding xref".into());
+            return Err(OpenError::InvalidFormat("no objects found while rebuilding xref".into()));
         }
         let max = *offsets.keys().max().unwrap() as usize;
         self.xref = vec![XrefEntry::Free; max + 1];
         for (&num, &(offset, gen)) in &offsets {
             self.xref[num as usize] = XrefEntry::Offset { offset, gen };
         }
-        // First pass (dictionaries only, nothing is decoded): look for the catalog, the
-        // trailer of a cross-reference stream and the object streams.
-        let mut root: Option<u32> = None;
-        let mut info: Option<u32> = None;
-        let mut nums: Vec<u32> = offsets.keys().copied().collect();
-        nums.sort_unstable();
-        let mut trailer_from_xref: Option<Dict> = None;
-        let mut objstm_nums: Vec<u32> = Vec::new();
-        for num in nums {
-            let obj = match self.parse_indirect_at(offsets[&num].0) {
-                Some((_, _, o)) => o,
-                None => continue,
+        // First pass (dictionaries only, in file-offset order): locate cross-reference stream
+        // trailers and object streams.
+        let mut by_offset: Vec<(usize, u32)> = offsets.iter().map(|(&num, &(off, _))| (off, num)).collect();
+        by_offset.sort_unstable();
+        let mut xref_trailers: Vec<(usize, Dict)> = Vec::new();
+        let mut objstm_entries: Vec<(usize, u32)> = Vec::new();
+        for (off, num) in by_offset {
+            let obj = match self.parse_indirect_at(off) {
+                Some((parsed_num, _, o)) if parsed_num == num => o,
+                _ => continue,
             };
             let Some(d) = obj.as_dict() else { continue };
             match d.name("Type") {
-                Some("Catalog") => root = Some(num),
-                Some("XRef") => trailer_from_xref = Some(d.clone()),
-                Some("ObjStm") => objstm_nums.push(num),
-                _ => {
-                    if d.get("Producer").is_some() || d.get("Creator").is_some() {
-                        info = Some(num);
-                    }
+                Some("XRef") if obj.as_stream().is_some() => xref_trailers.push((off, d.clone())),
+                Some("ObjStm") if obj.as_stream().is_some() => objstm_entries.push((off, num)),
+                _ => {}
+            }
+        }
+        let mut xref_trailer: Option<(usize, Dict)> = None;
+        for (off, d) in xref_trailers.into_iter().rev() {
+            if let Some((_, ref mut t)) = xref_trailer {
+                merge_missing_entries(t, &d);
+            } else if is_valid_root_entry(&d) {
+                xref_trailer = Some((off, d));
+            }
+        }
+        let classic_trailer = find_rebuild_trailer(&data);
+        let trailer = match (classic_trailer, xref_trailer) {
+            (Some((tc, mut c)), Some((tx, mut x))) => {
+                if tc >= tx {
+                    merge_missing_entries(&mut c, &x);
+                    c
+                } else {
+                    merge_missing_entries(&mut x, &c);
+                    x
                 }
             }
-        }
-        let mut trailer = Dict::default();
-        // Prefer an explicit trailer dictionary when present.
-        if let Some(tp) = find_last(&data, b"trailer") {
-            let mut lx = Lexer::new(&data, tp + 7);
-            if let Some(Obj::Dict(d)) = lx.parse_object(true) {
-                trailer = (*d).clone();
+            (Some((_, c)), None) => c,
+            (None, Some((_, x))) => x,
+            (None, None) => {
+                return Err(OpenError::InvalidFormat("damaged PDF: missing trailer dictionary with /Root".into()));
             }
-        }
-        if trailer.get("Root").is_none() {
-            if let Some(t) = trailer_from_xref {
-                trailer = t;
-            }
-        }
+        };
         // Object streams of an encrypted file can only be read once the key is known.
-        self.trailer = trailer.clone();
+        self.trailer = trailer;
         self.setup_encryption(password)?;
-        // Second pass: register the objects living inside object streams.
-        for num in objstm_nums {
+        // Second pass (newest object streams first): register objects living inside object streams.
+        for (stm_off, num) in objstm_entries.into_iter().rev() {
             let Obj::Stream(s) = self.get_object(num) else { continue };
             let Some(os) = self.parse_objstm(&s) else { continue };
             for (idx, (onum, _)) in os.index.iter().enumerate() {
@@ -581,32 +646,16 @@ impl Document {
                 if self.xref.len() <= onum {
                     self.xref.resize(onum + 1, XrefEntry::Free);
                 }
-                if matches!(self.xref[onum], XrefEntry::Free) {
+                let replace = match self.xref[onum] {
+                    XrefEntry::Free => true,
+                    XrefEntry::Offset { offset, .. } => stm_off > offset,
+                    XrefEntry::Compressed { .. } => false,
+                };
+                if replace {
                     self.xref[onum] = XrefEntry::Compressed { stm: num, idx: idx as u32 };
                 }
             }
         }
-        if trailer.get("Root").is_none() {
-            // Catalog may live in an object stream.
-            if root.is_none() {
-                for num in 0..self.xref.len() as u32 {
-                    if let XrefEntry::Compressed { .. } = self.xref[num as usize] {
-                        if let Some(d) = self.get_object(num).as_dict() {
-                            if d.name("Type") == Some("Catalog") {
-                                root = Some(num);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            let root = root.ok_or("no catalog found")?;
-            trailer.insert("Root", Obj::Ref(root, 0));
-            if let Some(i) = info {
-                trailer.insert("Info", Obj::Ref(i, 0));
-            }
-        }
-        self.trailer = trailer;
         Ok(())
     }
 
@@ -690,8 +739,8 @@ impl Document {
             XrefEntry::Free => Obj::Null,
             // The object key is derived from the number and generation the xref table lists.
             XrefEntry::Offset { offset, gen } => match self.parse_indirect_at(offset) {
-                Some((_, _, o)) => self.decrypt_object(num, gen, o),
-                None => Obj::Null,
+                Some((parsed_num, _, o)) if parsed_num == num => self.decrypt_object(num, gen, o),
+                _ => Obj::Null,
             },
             XrefEntry::Compressed { stm, idx } => {
                 let cached = self.objstms.lock().unwrap().get(&stm).cloned();
@@ -902,29 +951,59 @@ impl Document {
         Some([v[0].min(v[2]), v[1].min(v[3]), v[0].max(v[2]), v[1].max(v[3])])
     }
 
-    fn load_pages(&mut self) -> Result<(), String> {
-        let root = self.get_dict(&self.trailer, "Root").ok_or("missing document catalog")?;
-        let pages_ref = root.get("Pages").cloned().ok_or("catalog has no /Pages")?;
-        #[derive(Clone)]
-        struct Inherit {
-            resources: Option<Obj>,
-            media: Option<[f64; 4]>,
-            crop: Option<[f64; 4]>,
-            rotate: i32,
-        }
+    fn load_pages(&mut self) -> Result<(), OpenError> {
+        let root = self
+            .get_dict(&self.trailer, "Root")
+            .ok_or_else(|| OpenError::InvalidFormat("missing document catalog".into()))?;
+        let pages_ref = root
+            .get("Pages")
+            .cloned()
+            .ok_or_else(|| OpenError::InvalidFormat("catalog has no /Pages".into()))?;
         let mut out = Vec::new();
-        let mut visited: HashSet<u32> = HashSet::new();
-        let mut stack: Vec<(Obj, Inherit, u32)> = vec![(pages_ref, Inherit { resources: None, media: None, crop: None, rotate: 0 }, 0)];
-        while let Some((node, mut inh, depth)) = stack.pop() {
-            if let Obj::Ref(n, _) = &node {
-                if !visited.insert(*n) {
-                    continue;
+        let mut ancestors: HashSet<u32> = HashSet::new();
+        let mut visited_pages: HashSet<u32> = HashSet::new();
+        self.collect_pages(
+            &pages_ref,
+            PageInherit::default(),
+            0,
+            true,
+            &mut ancestors,
+            &mut visited_pages,
+            &mut out,
+        )?;
+        if out.is_empty() {
+            return Err(OpenError::InvalidFormat("document has no pages".into()));
+        }
+        self.pages = out;
+        Ok(())
+    }
+
+    fn collect_pages(
+        &self,
+        node: &Obj,
+        mut inh: PageInherit,
+        depth: u32,
+        is_root: bool,
+        ancestors: &mut HashSet<u32>,
+        visited_pages: &mut HashSet<u32>,
+        out: &mut Vec<PageInfo>,
+    ) -> Result<usize, OpenError> {
+        if depth > 64 {
+            return Err(OpenError::InvalidFormat("page tree exceeds maximum depth".into()));
+        }
+        let obj_num = match node {
+            Obj::Ref(n, _) => {
+                if !ancestors.insert(*n) {
+                    return Err(OpenError::InvalidFormat(format!("cycle in page tree at object {n}")));
                 }
+                Some(*n)
             }
-            if depth > 64 {
-                continue;
-            }
-            let Obj::Dict(d) = self.resolve(&node) else { continue };
+            _ => None,
+        };
+        let res = (|| {
+            let Obj::Dict(d) = self.resolve(node) else {
+                return Err(OpenError::InvalidFormat("missing or invalid page tree object".into()));
+            };
             if let Some(r) = d.get("Resources") {
                 inh.resources = Some(r.clone());
             }
@@ -939,13 +1018,53 @@ impl Document {
             }
             let kids = self.get(&d, "Kids");
             let is_pages = d.name("Type") == Some("Pages") || (kids.as_array().is_some() && d.name("Type") != Some("Page"));
+            if is_root && !is_pages {
+                return Err(OpenError::InvalidFormat("invalid /Pages root node".into()));
+            }
             if is_pages {
-                if let Some(k) = kids.as_array() {
-                    for kid in k.iter().rev() {
-                        stack.push((kid.clone(), inh.clone(), depth + 1));
+                if let Some(n) = obj_num {
+                    if !visited_pages.insert(n) {
+                        return Err(OpenError::InvalidFormat(format!("duplicate /Pages node at object {n}")));
                     }
                 }
+                let Some(k) = kids.as_array() else {
+                    return Err(OpenError::InvalidFormat("page tree node is missing /Kids array".into()));
+                };
+                let declared_count = match d.get("Count") {
+                    Some(c) => match self.resolve(c).as_int() {
+                        Some(v) if v >= 0 => Some(v as usize),
+                        _ => return Err(OpenError::InvalidFormat("invalid /Count in page tree node".into())),
+                    },
+                    None => None,
+                };
+                let mut resolved_leaves = 0usize;
+                for kid in k {
+                    resolved_leaves += self.collect_pages(kid, inh.clone(), depth + 1, false, ancestors, visited_pages, out)?;
+                }
+                if let Some(expected) = declared_count {
+                    if resolved_leaves != expected {
+                        return Err(OpenError::InvalidFormat(format!(
+                            "page tree /Count mismatch: declared {expected}, resolved {resolved_leaves}"
+                        )));
+                    }
+                }
+                Ok(resolved_leaves)
             } else {
+                match d.name("Type") {
+                    Some("Page") => {}
+                    Some(other) => {
+                        return Err(OpenError::InvalidFormat(format!("unexpected /Type /{other} in page tree")));
+                    }
+                    None => {
+                        if d.get("Parent").is_none()
+                            && d.get("MediaBox").is_none()
+                            && d.get("Contents").is_none()
+                            && d.get("Resources").is_none()
+                        {
+                            return Err(OpenError::InvalidFormat("invalid page dictionary".into()));
+                        }
+                    }
+                }
                 let media = inh.media.unwrap_or([0.0, 0.0, 612.0, 792.0]);
                 let mut crop = inh.crop.unwrap_or(media);
                 // Crop box is clipped to the media box.
@@ -957,7 +1076,7 @@ impl Document {
                     crop = [0.0, 0.0, 612.0, 792.0];
                 }
                 let user_unit = self.get_num(&d, "UserUnit").filter(|u| *u > 0.0).unwrap_or(1.0);
-                let obj_ref = match &node {
+                let obj_ref = match node {
                     Obj::Ref(n, g) => Some((*n, *g)),
                     _ => None,
                 };
@@ -970,10 +1089,13 @@ impl Document {
                     user_unit,
                     obj_ref,
                 });
+                Ok(1)
             }
+        })();
+        if let Some(n) = obj_num {
+            ancestors.remove(&n);
         }
-        self.pages = out;
-        Ok(())
+        res
     }
 
     /// Lazily resolves a page's `/Resources` dictionary (own or inherited).
@@ -1006,5 +1128,318 @@ impl Document {
     pub fn info_string(&self, key: &str) -> Option<String> {
         let info = self.get_dict(&self.trailer, "Info")?;
         self.get(&info, key).as_str().map(super::object::text_string)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_classic_pdf(objects: &[(u32, String)], root: u32) -> Vec<u8> {
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let max_num = objects.iter().map(|(n, _)| *n).max().unwrap_or(0);
+        let mut offsets = vec![None; max_num as usize + 1];
+        for (num, body) in objects {
+            offsets[*num as usize] = Some(out.len());
+            out.extend_from_slice(format!("{num} 0 obj\n{body}\nendobj\n").as_bytes());
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", max_num + 1).as_bytes());
+        for off in &offsets[1..] {
+            match off {
+                Some(o) => out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes()),
+                None => out.extend_from_slice(b"0000000000 65535 f \n"),
+            }
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size {} /Root {root} 0 R >>\nstartxref\n{xref}\n%%EOF\n", max_num + 1).as_bytes(),
+        );
+        out
+    }
+
+    /// Builds a valid `pages`-page PDF where objects 3..=pages+2 are `/Page` dicts
+    /// followed by content streams (matching the layout of Marco's 100-page fixture).
+    fn multi_page_pdf(pages: usize) -> Vec<u8> {
+        let mut objects = Vec::with_capacity(2 + pages * 2);
+        objects.push((1, "<< /Type /Catalog /Pages 2 0 R >>".to_string()));
+        let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 3 + i)).collect();
+        objects.push((2, format!("<< /Type /Pages /Count {pages} /Kids [{}] >>", kids.join(" "))));
+        let first_stream = 3 + pages;
+        for i in 0..pages {
+            objects.push((
+                (3 + i) as u32,
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents {} 0 R >>",
+                    first_stream + i
+                ),
+            ));
+        }
+        for i in 0..pages {
+            let content = format!("0 0 0 rg 10 10 50 50 re f % page {}\n", i + 1);
+            objects.push((
+                (first_stream + i) as u32,
+                format!("<< /Length {} >>\nstream\n{content}endstream", content.len()),
+            ));
+        }
+        build_classic_pdf(&objects, 1)
+    }
+
+    #[test]
+    fn truncated_100_page_pdf_fails_instead_of_returning_blank_pages() {
+        let full = multi_page_pdf(100);
+        assert_eq!(Document::open_with_password(full.clone(), None).unwrap().pages.len(), 100);
+
+        // First 3,000 bytes: contains catalog, /Pages (/Count 100), and ~13 page dicts,
+        // while the remaining page objects, streams, xref, and trailer are cut off.
+        let truncated_3k = full[..3000].to_vec();
+        assert!(matches!(
+            Document::open_with_password(truncated_3k, None),
+            Err(OpenError::InvalidFormat(_))
+        ));
+
+        // Truncated right after /Pages (no page objects at all).
+        let after_pages = find_first(&full, b"3 0 obj", 0).unwrap();
+        assert!(matches!(
+            Document::open_with_password(full[..after_pages].to_vec(), None),
+            Err(OpenError::InvalidFormat(_))
+        ));
+    }
+
+    #[test]
+    fn rebuild_requires_closed_trailer_with_root() {
+        let full = multi_page_pdf(2);
+        let trailer_pos = find_last(&full, b"trailer").unwrap();
+
+        // All objects present, but trailer and xref are stripped completely.
+        let no_trailer = full[..trailer_pos].to_vec();
+        assert!(matches!(
+            Document::open_with_password(no_trailer, None),
+            Err(OpenError::InvalidFormat(_))
+        ));
+
+        // Trailer dictionary truncated before closing `>>` (both without and with a valid `startxref`).
+        let mut half_trailer = full[..trailer_pos].to_vec();
+        half_trailer.extend_from_slice(b"trailer\n<< /Size 7 /Root 1 0 R");
+        assert!(matches!(
+            Document::open_with_password(half_trailer, None),
+            Err(OpenError::InvalidFormat(_))
+        ));
+
+        let mut unclosed_with_startxref = full.clone();
+        let close_pos = find_last(&unclosed_with_startxref, b">>").unwrap();
+        unclosed_with_startxref.splice(close_pos..close_pos + 2, *b"  ");
+        assert!(matches!(
+            Document::open_with_password(unclosed_with_startxref, None),
+            Err(OpenError::InvalidFormat(_))
+        ));
+
+        // Trailer present and closed, but missing `/Root`.
+        let mut no_root_trailer = full[..trailer_pos].to_vec();
+        no_root_trailer.extend_from_slice(b"trailer\n<< /Size 7 >>\nstartxref\n0\n%%EOF\n");
+        assert!(matches!(
+            Document::open_with_password(no_root_trailer, None),
+            Err(OpenError::InvalidFormat(_))
+        ));
+    }
+
+    #[test]
+    fn missing_page_objects_and_count_mismatches_are_rejected() {
+        // Valid trailer, but `/Kids` references object 4 which does not exist anywhere in the file.
+        let missing_kid = build_classic_pdf(
+            &[
+                (1, "<< /Type /Catalog /Pages 2 0 R >>".to_string()),
+                (2, "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>".to_string()),
+                (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_string()),
+            ],
+            1,
+        );
+        assert!(matches!(
+            Document::open_with_password(missing_kid, None),
+            Err(OpenError::InvalidFormat(_))
+        ));
+
+        // Valid trailer and every kid resolves, but `/Count` disagrees with the resolved leaves.
+        let wrong_count = build_classic_pdf(
+            &[
+                (1, "<< /Type /Catalog /Pages 2 0 R >>".to_string()),
+                (2, "<< /Type /Pages /Count 5 /Kids [3 0 R 4 0 R] >>".to_string()),
+                (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_string()),
+                (4, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_string()),
+            ],
+            1,
+        );
+        assert!(matches!(
+            Document::open_with_password(wrong_count, None),
+            Err(OpenError::InvalidFormat(_))
+        ));
+
+        // Kid points to a non-page dictionary (`/Type /Font`).
+        let wrong_type = build_classic_pdf(
+            &[
+                (1, "<< /Type /Catalog /Pages 2 0 R >>".to_string()),
+                (2, "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_string()),
+                (3, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string()),
+            ],
+            1,
+        );
+        assert!(matches!(
+            Document::open_with_password(wrong_type, None),
+            Err(OpenError::InvalidFormat(_))
+        ));
+
+        // Cycle in page tree.
+        let cyclic = build_classic_pdf(
+            &[
+                (1, "<< /Type /Catalog /Pages 2 0 R >>".to_string()),
+                (2, "<< /Type /Pages /Count 1 /Kids [2 0 R] >>".to_string()),
+            ],
+            1,
+        );
+        assert!(matches!(
+            Document::open_with_password(cyclic, None),
+            Err(OpenError::InvalidFormat(_))
+        ));
+    }
+
+    #[test]
+    fn truncated_linearized_style_pdf_with_early_trailer_still_fails() {
+        // Simulates a linearized PDF truncated after page 1: a complete trailer with /Root
+        // already appeared early in the file, but /Pages declares 100 pages and 99 are missing.
+        let mut data = b"%PDF-1.4\n".to_vec();
+        data.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let kids: Vec<String> = (3..=102).map(|n| format!("{n} 0 R")).collect();
+        data.extend_from_slice(format!("2 0 obj\n<< /Type /Pages /Count 100 /Kids [{}] >>\nendobj\n", kids.join(" ")).as_bytes());
+        data.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n");
+        data.extend_from_slice(b"trailer\n<< /Size 103 /Root 1 0 R /Prev 999999 >>\nstartxref\n0\n%%EOF\n");
+        assert!(matches!(
+            Document::open_with_password(data, None),
+            Err(OpenError::InvalidFormat(_))
+        ));
+    }
+
+    #[test]
+    fn bad_xref_offsets_still_repair_with_rebuilt_true() {
+        let full = multi_page_pdf(3);
+
+        // Case 1: wrong startxref offset, trailer intact.
+        let sx_pos = find_last(&full, b"startxref").unwrap();
+        let mut bad_startxref = full[..sx_pos].to_vec();
+        bad_startxref.extend_from_slice(b"startxref\n12\n%%EOF\n");
+        let doc = Document::open_with_password(bad_startxref, None).expect("repairs bad startxref");
+        assert!(doc.rebuilt);
+        assert_eq!(doc.pages.len(), 3);
+
+        // Case 2: valid startxref and xref syntax, but shifted/wrong offsets inside the xref table.
+        let mut shifted = b"   garbage prefix   ".to_vec();
+        shifted.extend_from_slice(&full);
+        let doc = Document::open_with_password(shifted, None).expect("repairs shifted xref offsets");
+        assert!(doc.rebuilt);
+        assert_eq!(doc.pages.len(), 3);
+        assert!(!doc.page_content(&doc.pages[0]).is_empty());
+
+        // Case 3: xref-stream PDF (no `trailer` keyword) with corrupted startxref.
+        let mut xpdf = b"%PDF-1.5\n".to_vec();
+        let o1 = xpdf.len();
+        xpdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let o2 = xpdf.len();
+        xpdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n");
+        let o3 = xpdf.len();
+        xpdf.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n");
+        let _ = (o1, o2, o3);
+        // XRef stream with dummy bytes (startxref points to garbage so rebuild must recover from its dict).
+        let stream_body = [0u8; 4];
+        xpdf.extend_from_slice(
+            format!(
+                "4 0 obj\n<< /Type /XRef /Size 5 /W [1 2 1] /Root 1 0 R /Length {} >>\nstream\n",
+                stream_body.len()
+            )
+            .as_bytes(),
+        );
+        xpdf.extend_from_slice(&stream_body);
+        xpdf.extend_from_slice(b"\nendstream\nendobj\nstartxref\n7\n%%EOF\n");
+        let doc = Document::open_with_password(xpdf, None).expect("repairs xref-stream PDF");
+        assert!(doc.rebuilt);
+        assert_eq!(doc.pages.len(), 1);
+    }
+
+    #[test]
+    fn object_stream_pdf_fails_when_truncated_and_repairs_when_startxref_corrupted() {
+        // Mirrors issue #13 (`qpdf --object-streams=generate`): Catalog, /Pages, and all /Page
+        // dicts live inside a single ObjStm near the start of the file, followed by content
+        // streams and a trailing /Type /XRef stream.
+        let pages = 20usize;
+        let mut stm_index = String::new();
+        let mut stm_bodies = String::new();
+        let mut push_compressed = |num: u32, body: &str| {
+            let off = stm_bodies.len();
+            stm_index.push_str(&format!("{num} {off} "));
+            stm_bodies.push_str(body);
+            stm_bodies.push('\n');
+        };
+        push_compressed(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 3 + i)).collect();
+        push_compressed(2, &format!("<< /Type /Pages /Count {pages} /Kids [{}] >>", kids.join(" ")));
+        let first_content = 3 + pages;
+        for i in 0..pages {
+            push_compressed(
+                (3 + i) as u32,
+                &format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents {} 0 R >>",
+                    first_content + i
+                ),
+            );
+        }
+        let objstm_num = (first_content + pages) as u32;
+        let xref_num = objstm_num + 1;
+        let first = stm_index.len();
+        let objstm_payload = format!("{stm_index}{stm_bodies}");
+
+        let mut out = b"%PDF-1.5\n".to_vec();
+        out.extend_from_slice(
+            format!(
+                "{objstm_num} 0 obj\n<< /Type /ObjStm /N {} /First {first} /Length {} >>\nstream\n{objstm_payload}endstream\nendobj\n",
+                2 + pages,
+                objstm_payload.len()
+            )
+            .as_bytes(),
+        );
+        for i in 0..pages {
+            let content = format!("0 0 0 rg 10 10 50 50 re f % page {}\n", i + 1);
+            out.extend_from_slice(
+                format!(
+                    "{} 0 obj\n<< /Length {} >>\nstream\n{content}endstream\nendobj\n",
+                    first_content + i,
+                    content.len()
+                )
+                .as_bytes(),
+            );
+        }
+        let xref_pos = out.len();
+        let dummy_xref = [0u8; 4];
+        out.extend_from_slice(
+            format!(
+                "{xref_num} 0 obj\n<< /Type /XRef /Size {} /W [1 2 1] /Root 1 0 R /Length {} >>\nstream\n",
+                xref_num + 1,
+                dummy_xref.len()
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&dummy_xref);
+        out.extend_from_slice(b"\nendstream\nendobj\nstartxref\n123\n%%EOF\n");
+
+        // Truncated before the trailing /Type /XRef stream: even though the ObjStm has all 20
+        // page dicts, there is no trailer so open must fail with InvalidFormat.
+        let truncated = out[..xref_pos - 20].to_vec();
+        assert!(matches!(
+            Document::open_with_password(truncated, None),
+            Err(OpenError::InvalidFormat(_))
+        ));
+
+        // Complete file with corrupted startxref (`123`): rebuild finds the /Type /XRef dict,
+        // unpacks the ObjStm, and recovers all 20 pages with their content streams intact.
+        let doc = Document::open_with_password(out, None).expect("repairs ObjStm PDF with bad startxref");
+        assert!(doc.rebuilt);
+        assert_eq!(doc.pages.len(), pages);
+        assert!(!doc.page_content(&doc.pages[pages - 1]).is_empty());
     }
 }

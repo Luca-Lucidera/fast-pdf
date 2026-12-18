@@ -31,6 +31,7 @@ pub const ERR_PASSWORD_REQUIRED: u32 = 1;
 pub const ERR_WRONG_PASSWORD: u32 = 2;
 pub const ERR_UNSUPPORTED_ENCRYPTION: u32 = 3;
 pub const ERR_OTHER: u32 = 4;
+pub const ERR_INVALID_FORMAT: u32 = 5;
 
 const DEFAULT_DL_MAX_PAGES: usize = 16;
 const DEFAULT_DL_BUDGET_BYTES: usize = 32 << 20;
@@ -201,6 +202,7 @@ impl State {
             OpenError::PasswordRequired => (ERR_PASSWORD_REQUIRED, "password required".to_string()),
             OpenError::WrongPassword => (ERR_WRONG_PASSWORD, "wrong password".to_string()),
             OpenError::UnsupportedEncryption(what) => (ERR_UNSUPPORTED_ENCRYPTION, format!("unsupported encryption: {what}")),
+            OpenError::InvalidFormat(msg) => (ERR_INVALID_FORMAT, msg.clone()),
             OpenError::Other(msg) => (ERR_OTHER, msg.clone()),
         };
         self.set_error(code, msg);
@@ -386,13 +388,13 @@ pub unsafe extern "C" fn fpdf_open_with_password(
     st.clear_error();
     st.ensure_default_fonts();
     if data.is_empty() {
-        st.set_error(ERR_OTHER, "empty PDF buffer");
+        st.set_error(ERR_INVALID_FORMAT, "empty PDF buffer");
         return 0;
     }
     match Pdf::from_bytes_with_password(data, password.as_deref()) {
         Ok(pdf) => {
             if pdf.page_count() == 0 {
-                st.set_error(ERR_OTHER, "PDF contains no pages");
+                st.set_error(ERR_INVALID_FORMAT, "PDF contains no pages");
                 return 0;
             }
             let handle = st.next_handle;
@@ -1071,6 +1073,34 @@ mod tests {
             assert!(t1.contains("Hello Page 1"), "got: {t1}");
 
             fpdf_close(h2);
+            fpdf_close(h);
+        }
+    }
+
+    #[test]
+    fn truncated_pdf_returns_invalid_format_and_bad_xref_still_repairs() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let full_100 = sample_pdf(100);
+        let truncated = &full_100[..3000];
+        unsafe {
+            let ptr = alloc_copy(truncated);
+            assert_eq!(fpdf_open(ptr, truncated.len()), 0);
+            assert_eq!(fpdf_last_error_code(), ERR_INVALID_FORMAT);
+            let msg = std::str::from_utf8(std::slice::from_raw_parts(fpdf_last_error_ptr(), fpdf_last_error_len())).unwrap();
+            assert!(!msg.is_empty());
+
+            // A PDF with a broken startxref but intact objects + trailer still repairs cleanly.
+            let full_3 = sample_pdf(3);
+            let sx = full_3.windows(9).rposition(|w| w == b"startxref").unwrap();
+            let mut bad_xref = full_3[..sx].to_vec();
+            bad_xref.extend_from_slice(b"startxref\n7\n%%EOF\n");
+            let ptr2 = alloc_copy(&bad_xref);
+            let h = fpdf_open(ptr2, bad_xref.len());
+            assert_ne!(h, 0);
+            assert_eq!(fpdf_page_count(h), 3);
+            assert_eq!(fpdf_doc_info_json(h), 1);
+            let info = std::str::from_utf8(std::slice::from_raw_parts(fpdf_result_ptr(), fpdf_result_len())).unwrap();
+            assert!(info.contains("\"rebuilt\":true"), "got: {info}");
             fpdf_close(h);
         }
     }

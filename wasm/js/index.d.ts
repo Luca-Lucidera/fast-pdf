@@ -4,6 +4,7 @@ export declare const ErrorCode: {
   readonly WRONG_PASSWORD: 2;
   readonly UNSUPPORTED_ENCRYPTION: 3;
   readonly OTHER: 4;
+  readonly INVALID_FORMAT: 5;
 };
 
 export type ErrorCodeValue = (typeof ErrorCode)[keyof typeof ErrorCode];
