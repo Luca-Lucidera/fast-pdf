@@ -445,7 +445,7 @@ impl<'a> Lexer<'a> {
                         }
                     }
                 }
-                Token::Keyword(ref k) if k == b"endobj" || k == b"stream" => return None,
+                Token::Keyword(ref k) if k == b"endobj" || k == b"stream" || k == b"startxref" => return None,
                 _ => {}
             }
         }

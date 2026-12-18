@@ -430,10 +430,7 @@ impl Document {
                 lx.skip_ws();
                 if data[lx.pos..].starts_with(b"trailer") {
                     lx.pos += 7;
-                    return match lx.parse_object(true) {
-                        Some(Obj::Dict(d)) => Ok((*d).clone()),
-                        _ => Err("bad trailer".into()),
-                    };
+                    return lx.parse_closed_dict(true).ok_or_else(|| "bad trailer".into());
                 }
                 let Some(start) = parse_uint(data, &mut lx.pos) else {
                     return Err("unexpected token in xref table".into());
@@ -1220,11 +1217,19 @@ mod tests {
             Err(OpenError::InvalidFormat(_))
         ));
 
-        // Trailer dictionary truncated before closing `>>`.
+        // Trailer dictionary truncated before closing `>>` (both without and with a valid `startxref`).
         let mut half_trailer = full[..trailer_pos].to_vec();
         half_trailer.extend_from_slice(b"trailer\n<< /Size 7 /Root 1 0 R");
         assert!(matches!(
             Document::open_with_password(half_trailer, None),
+            Err(OpenError::InvalidFormat(_))
+        ));
+
+        let mut unclosed_with_startxref = full.clone();
+        let close_pos = find_last(&unclosed_with_startxref, b">>").unwrap();
+        unclosed_with_startxref.splice(close_pos..close_pos + 2, *b"  ");
+        assert!(matches!(
+            Document::open_with_password(unclosed_with_startxref, None),
             Err(OpenError::InvalidFormat(_))
         ));
 
