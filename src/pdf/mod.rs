@@ -114,6 +114,11 @@ impl Pdf {
         content::interpret(self, index, collect_text)
     }
 
+    /// Interprets a page into a display list with control over annotation `/AP` rendering.
+    pub fn display_list_with_annotations(&self, index: usize, collect_text: bool, render_annotations: bool) -> DisplayList {
+        content::interpret_with_options(self, index, collect_text, render_annotations)
+    }
+
     /// Extracts positioned, selectable text for `index` without rasterizing paths or decoding images.
     pub fn page_text(&self, index: usize) -> text::PageText {
         content::extract_text(self, index)

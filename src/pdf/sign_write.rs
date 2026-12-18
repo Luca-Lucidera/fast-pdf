@@ -758,7 +758,7 @@ mod tests {
     // ------------------------------------------------------------- geometry
 
     fn page_info(media: [f64; 4], rotate: i32, user_unit: f64) -> PageInfo {
-        PageInfo { dict: Arc::new(Dict::default()), resources: None, crop_box: media, rotate, user_unit, obj_ref: None }
+        PageInfo { dict: Arc::new(Dict::default()), resources: None, media_box: media, crop_box: media, rotate, user_unit, obj_ref: None }
     }
 
     fn close(a: (f64, f64), b: (f64, f64)) -> bool {

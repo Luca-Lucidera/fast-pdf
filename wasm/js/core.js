@@ -186,6 +186,20 @@ export class FpdfDocument {
     this._handle = handle;
     this._closed = false;
     this._pageCount = this._exports.fpdf_page_count(handle);
+    this._renderAnnotations = true;
+  }
+
+  _withAnnotations(options, fn) {
+    const override = options?.annotations;
+    if (override === undefined || override === this._renderAnnotations) {
+      return fn();
+    }
+    this._exports.fpdf_set_render_annotations(this._handle, override ? 1 : 0);
+    try {
+      return fn();
+    } finally {
+      this._exports.fpdf_set_render_annotations(this._handle, this._renderAnnotations ? 1 : 0);
+    }
   }
 
   _assertOpen() {
@@ -286,14 +300,16 @@ export class FpdfDocument {
    *
    * @param {number} page
    * @param {number} [scale=1.0]
-   * @param {{ copy?: boolean }} [options]
+   * @param {{ copy?: boolean, annotations?: boolean }} [options]
    */
   renderPage(page, scale = 1.0, options = {}) {
     this._assertOpen();
-    if (!this._exports.fpdf_render_page(this._handle, page, scale)) {
-      this._mod._throwLastError();
-    }
-    return this._readResultRgba(options.copy !== false);
+    return this._withAnnotations(options, () => {
+      if (!this._exports.fpdf_render_page(this._handle, page, scale)) {
+        this._mod._throwLastError();
+      }
+      return this._readResultRgba(options.copy !== false);
+    });
   }
 
   /**
@@ -305,14 +321,16 @@ export class FpdfDocument {
    * @param {number} y0
    * @param {number} x1
    * @param {number} y1
-   * @param {{ copy?: boolean }} [options]
+   * @param {{ copy?: boolean, annotations?: boolean }} [options]
    */
   renderTile(page, scale, x0, y0, x1, y1, options = {}) {
     this._assertOpen();
-    if (!this._exports.fpdf_render_tile(this._handle, page, scale, x0 | 0, y0 | 0, x1 | 0, y1 | 0)) {
-      this._mod._throwLastError();
-    }
-    return this._readResultRgba(options.copy !== false);
+    return this._withAnnotations(options, () => {
+      if (!this._exports.fpdf_render_tile(this._handle, page, scale, x0 | 0, y0 | 0, x1 | 0, y1 | 0)) {
+        this._mod._throwLastError();
+      }
+      return this._readResultRgba(options.copy !== false);
+    });
   }
 
   /**
@@ -320,14 +338,16 @@ export class FpdfDocument {
    *
    * @param {number} page
    * @param {number} [maxDim=320]
-   * @param {{ copy?: boolean }} [options]
+   * @param {{ copy?: boolean, annotations?: boolean }} [options]
    */
   renderPreview(page, maxDim = 320, options = {}) {
     this._assertOpen();
-    if (!this._exports.fpdf_render_preview(this._handle, page, maxDim | 0)) {
-      this._mod._throwLastError();
-    }
-    return this._readResultRgba(options.copy !== false);
+    return this._withAnnotations(options, () => {
+      if (!this._exports.fpdf_render_preview(this._handle, page, maxDim | 0)) {
+        this._mod._throwLastError();
+      }
+      return this._readResultRgba(options.copy !== false);
+    });
   }
 
   /**
@@ -336,9 +356,13 @@ export class FpdfDocument {
    * @param {HTMLCanvasElement | OffscreenCanvas} canvas
    * @param {number} page
    * @param {number} [scale=1.0]
+   * @param {{ annotations?: boolean }} [options]
    */
-  renderToCanvas(canvas, page, scale = 1.0) {
-    const { width, height, rgba } = this.renderPage(page, scale, { copy: false });
+  renderToCanvas(canvas, page, scale = 1.0, options = {}) {
+    const { width, height, rgba } = this.renderPage(page, scale, {
+      copy: false,
+      annotations: options.annotations,
+    });
     if (canvas.width !== width) canvas.width = width;
     if (canvas.height !== height) canvas.height = height;
     const ctx = canvas.getContext("2d");
@@ -353,13 +377,60 @@ export class FpdfDocument {
    *
    * @param {number} page
    * @param {number} [scale=1.0]
+   * @param {{ annotations?: boolean }} [options]
    */
-  renderPagePng(page, scale = 1.0) {
+  renderPagePng(page, scale = 1.0, options = {}) {
     this._assertOpen();
-    if (!this._exports.fpdf_render_page_png(this._handle, page, scale)) {
-      this._mod._throwLastError();
+    return this._withAnnotations(options, () => {
+      if (!this._exports.fpdf_render_page_png(this._handle, page, scale)) {
+        this._mod._throwLastError();
+      }
+      return this._readResultBytes(true);
+    });
+  }
+
+  /**
+   * Enables or disables rendering of annotation appearance streams (form widgets, stamps, etc.).
+   * Enabled by default.
+   *
+   * @param {boolean} enabled
+   */
+  setRenderAnnotations(enabled) {
+    this._assertOpen();
+    this._renderAnnotations = Boolean(enabled);
+    this._exports.fpdf_set_render_annotations(this._handle, this._renderAnnotations ? 1 : 0);
+  }
+
+  /**
+   * Copies the specified 0-based page indices (in order; duplicates allowed) into a new standalone PDF.
+   *
+   * @param {ArrayLike<number>} pages
+   * @returns {Uint8Array}
+   */
+  extractPages(pages) {
+    this._assertOpen();
+    const len = pages?.length ?? 0;
+    if (len === 0) {
+      throw new FpdfError(ErrorCode.OTHER, "at least one page index is required");
     }
-    return this._readResultBytes(true);
+    const byteLen = len * 4;
+    const ptr = this._exports.fpdf_alloc(byteLen);
+    try {
+      const view = new Uint32Array(this._mod._memory.buffer, ptr, len);
+      for (let i = 0; i < len; i++) {
+        const idx = pages[i];
+        if (!Number.isInteger(idx) || idx < 0) {
+          throw new FpdfError(ErrorCode.OTHER, `invalid page index: ${idx}`);
+        }
+        view[i] = idx >>> 0;
+      }
+      if (!this._exports.fpdf_extract_pages(this._handle, ptr, len)) {
+        this._mod._throwLastError();
+      }
+      return this._readResultBytes(true);
+    } finally {
+      this._exports.fpdf_free(ptr, byteLen);
+    }
   }
 
   /**

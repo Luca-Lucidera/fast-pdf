@@ -91,6 +91,8 @@ export interface OpenOptions {
 export interface RenderOptions {
   /** Defaults to `true`. Set `false` for a zero-copy view valid until the next WASM call. */
   copy?: boolean;
+  /** Override whether annotation appearance streams (form widgets, stamps, etc.) are drawn. Defaults to document setting (`true`). */
+  annotations?: boolean;
 }
 
 export interface CacheLimits {
@@ -134,9 +136,16 @@ export declare class FpdfDocument {
   renderToCanvas(
     canvas: HTMLCanvasElement | OffscreenCanvas,
     page: number,
-    scale?: number
+    scale?: number,
+    options?: Pick<RenderOptions, "annotations">
   ): PageSize;
-  renderPagePng(page: number, scale?: number): Uint8Array;
+  renderPagePng(
+    page: number,
+    scale?: number,
+    options?: Pick<RenderOptions, "annotations">
+  ): Uint8Array;
+  setRenderAnnotations(enabled: boolean): void;
+  extractPages(pages: ArrayLike<number>): Uint8Array;
   pageText(page: number): string;
   pageTextLayout(page: number): PageTextLayout;
   search(query: string, options?: SearchOptions): SearchMatch[];

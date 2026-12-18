@@ -32,6 +32,8 @@ pub struct RawGlyph {
     pub font_size: f32,
     /// Additional inter-character spacing (`Tc > 0`) in page points along the reading axis.
     pub extra_tc: f32,
+    /// Nominal word-space width in page points (`0.0` falls back to `0.25 * font_size`).
+    pub space_width: f32,
     /// True when the glyph came from an explicit space character code.
     pub is_space: bool,
 }
@@ -228,6 +230,7 @@ impl PageText {
         let mut last_end: Option<[f32; 2]> = None;
         let mut last_fs: f32 = 0.0;
         let mut last_extra_tc: f32 = 0.0;
+        let mut last_space_w: f32 = 0.0;
 
         for g in raw {
             let expanded: Vec<char> = g
@@ -297,7 +300,14 @@ impl PageText {
                     let prev_is_space = chars.last().is_some_and(|c| c.ch.is_whitespace());
                     // Subtract explicit `Tc` character spacing so tracked titles don't become "T I T O L O".
                     let net_gap = gap_along - last_extra_tc;
-                    if !prev_is_space && !ch.is_whitespace() && !g.is_space && net_gap > max_fs * 0.20 {
+                    let sw = match (last_space_w > 0.0, g.space_width > 0.0) {
+                        (true, true) => last_space_w.min(g.space_width),
+                        (true, false) => last_space_w,
+                        (false, true) => g.space_width,
+                        (false, false) => max_fs * 0.25,
+                    };
+                    let space_thresh = (sw * 0.5).clamp(max_fs * 0.11, max_fs * 0.145);
+                    if !prev_is_space && !ch.is_whitespace() && !g.is_space && net_gap > space_thresh {
                         if let Some(pe) = last_end {
                             let sr = glyph_rect(pe, o, g.up, g.ascent, g.descent);
                             let smid = [(pe[0] + o[0]) * 0.5, (pe[1] + o[1]) * 0.5];
@@ -345,6 +355,7 @@ impl PageText {
                 last_end = Some(e);
                 last_fs = fs;
                 last_extra_tc = if k + 1 == n { g.extra_tc } else { 0.0 };
+                last_space_w = g.space_width;
             }
         }
 
@@ -648,6 +659,7 @@ mod tests {
                     descent: -0.22,
                     font_size: fs,
                     extra_tc: 0.0,
+                    space_width: fs * 0.25,
                     is_space: c == ' ',
                 }
             })
@@ -714,6 +726,7 @@ mod tests {
                 descent: -0.22,
                 font_size: 12.0,
                 extra_tc: 0.0,
+                space_width: 3.0,
                 is_space: false,
             });
             x += w;
@@ -730,6 +743,7 @@ mod tests {
                 descent: -0.22,
                 font_size: 12.0,
                 extra_tc: 0.0,
+                space_width: 3.0,
                 is_space: false,
             });
             x2 += w;
@@ -749,6 +763,7 @@ mod tests {
                 descent: -0.22,
                 font_size: 12.0,
                 extra_tc: 0.0,
+                space_width: 3.0,
                 is_space: false,
             },
             RawGlyph {
@@ -760,6 +775,7 @@ mod tests {
                 descent: -0.22,
                 font_size: 12.0,
                 extra_tc: 0.0,
+                space_width: 3.0,
                 is_space: false,
             },
         ];
@@ -775,5 +791,42 @@ mod tests {
         assert_eq!(sel.page_range(1, 15), Some((0, 15)));
         assert_eq!(sel.page_range(2, 30), Some((0, 4)));
         assert_eq!(sel.page_range(3, 10), None);
+    }
+
+    #[test]
+    fn synthesizes_word_spaces_on_tightly_justified_lines_without_splitting_kerns() {
+        let fs = 10.0f32;
+        let mut raw = Vec::new();
+        let mut x = 72.0f32;
+        let push = |raw: &mut Vec<RawGlyph>, ch: char, x: &mut f32, w: f32| {
+            raw.push(RawGlyph {
+                text: ch.to_string(),
+                origin: [*x, 100.0],
+                end: [*x + w, 100.0],
+                up: [0.0, -fs],
+                ascent: 0.85,
+                descent: -0.22,
+                font_size: fs,
+                extra_tc: 0.0,
+                space_width: fs * 0.25,
+                is_space: false,
+            });
+            *x += w;
+        };
+        // "If" + justified gap 0.17em + "you" + justified gap 0.17em + "run" (with 0.02em kern between r and u)
+        push(&mut raw, 'I', &mut x, 3.3);
+        push(&mut raw, 'f', &mut x, 3.3);
+        x += fs * 0.17;
+        push(&mut raw, 'y', &mut x, 5.0);
+        push(&mut raw, 'o', &mut x, 5.0);
+        push(&mut raw, 'u', &mut x, 5.0);
+        x += fs * 0.171;
+        push(&mut raw, 'r', &mut x, 3.3);
+        x += fs * 0.02;
+        push(&mut raw, 'u', &mut x, 5.0);
+        push(&mut raw, 'n', &mut x, 5.0);
+
+        let pt = PageText::from_raw(raw);
+        assert_eq!(pt.plain_text(), "If you run");
     }
 }

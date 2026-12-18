@@ -6,6 +6,7 @@ import type {
   PageSize,
   PageTextLayout,
   RenderedBitmap,
+  RenderOptions,
   SearchMatch,
   SearchOptions,
 } from "./index.js";
@@ -18,9 +19,12 @@ export type {
   PageSize,
   PageTextLayout,
   RenderedBitmap,
+  RenderOptions,
   SearchMatch,
   SearchOptions,
 };
+
+export type WorkerRenderOptions = Pick<RenderOptions, "annotations">;
 
 export interface WorkerOptions {
   workerUrl?: string | URL;
@@ -38,6 +42,8 @@ export declare class FpdfWorkerClient {
     bytes: Uint8Array | ArrayBuffer,
     options?: OpenOptions & { transfer?: boolean }
   ): Promise<FpdfWorkerDocument>;
+  attachCanvas(canvas: OffscreenCanvas): Promise<number>;
+  detachCanvas(canvasId: number): Promise<boolean>;
   terminate(): void;
 }
 
@@ -46,22 +52,30 @@ export declare class FpdfWorkerDocument {
   readonly sizes: PageSize[];
   readonly info: DocumentInfo;
   pageSize(page: number): PageSize | undefined;
-  renderPage(page: number, scale?: number): Promise<RenderedBitmap>;
+  renderPage(page: number, scale?: number, options?: WorkerRenderOptions): Promise<RenderedBitmap>;
   renderTile(
     page: number,
     scale: number,
     x0: number,
     y0: number,
     x1: number,
-    y1: number
+    y1: number,
+    options?: WorkerRenderOptions
   ): Promise<RenderedBitmap>;
-  renderPreview(page: number, maxDim?: number): Promise<RenderedBitmap>;
-  renderToCanvas(
-    canvas: HTMLCanvasElement | OffscreenCanvas,
+  renderPreview(
     page: number,
-    scale?: number
+    maxDim?: number,
+    options?: WorkerRenderOptions
+  ): Promise<RenderedBitmap>;
+  renderToCanvas(
+    canvas: HTMLCanvasElement | OffscreenCanvas | number,
+    page: number,
+    scale?: number,
+    options?: WorkerRenderOptions
   ): Promise<PageSize>;
-  renderPagePng(page: number, scale?: number): Promise<Uint8Array>;
+  renderPagePng(page: number, scale?: number, options?: WorkerRenderOptions): Promise<Uint8Array>;
+  setRenderAnnotations(enabled: boolean): Promise<boolean>;
+  extractPages(pages: ArrayLike<number>): Promise<Uint8Array>;
   pageText(page: number): Promise<string>;
   pageTextLayout(page: number): Promise<PageTextLayout>;
   search(query: string, options?: SearchOptions): Promise<SearchMatch[]>;

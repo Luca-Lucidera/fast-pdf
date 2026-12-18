@@ -68,7 +68,9 @@ struct ObjStm {
 #[derive(Clone)]
 pub struct PageInfo {
     pub dict: Arc<Dict>,
-    pub resources: Option<Arc<Dict>>,
+    /// Unresolved `/Resources` entry (own or inherited from ancestor `/Pages`).
+    pub resources: Option<Obj>,
+    pub media_box: [f64; 4],
     pub crop_box: [f64; 4],
     pub rotate: i32,
     pub user_unit: f64,
@@ -361,40 +363,58 @@ impl Document {
         lx.skip_ws();
         if data[lx.pos..].starts_with(b"xref") {
             lx.pos += 4;
+            let parse_uint = |d: &[u8], pos: &mut usize| -> Option<i64> {
+                while *pos < d.len() && super::object::is_white(d[*pos]) {
+                    *pos += 1;
+                }
+                let start = *pos;
+                let mut v = 0i64;
+                while *pos < d.len() && d[*pos].is_ascii_digit() {
+                    v = v.saturating_mul(10).saturating_add((d[*pos] - b'0') as i64);
+                    *pos += 1;
+                }
+                (*pos > start).then_some(v)
+            };
             loop {
-                let t = lx.next();
-                match t {
-                    Token::Int(start) => {
-                        let count = match lx.next() {
-                            Token::Int(c) => c,
-                            _ => return Err("bad xref subsection".into()),
-                        };
-                        for i in 0..count {
-                            let off = match lx.next() {
-                                Token::Int(o) => o,
-                                _ => return Err("bad xref entry".into()),
-                            };
-                            let gen = match lx.next() {
-                                Token::Int(g) => g.clamp(0, 65535) as u16,
-                                _ => 0,
-                            };
-                            let kind = lx.next();
-                            if let Token::Keyword(k) = kind {
-                                if k == b"n" && off > 0 {
-                                    self.set_entry((start + i) as usize, XrefEntry::Offset { offset: off as usize, gen });
-                                }
-                            } else {
-                                return Err("bad xref entry kind".into());
+                lx.skip_ws();
+                if data[lx.pos..].starts_with(b"trailer") {
+                    lx.pos += 7;
+                    return match lx.parse_object(true) {
+                        Some(Obj::Dict(d)) => Ok((*d).clone()),
+                        _ => Err("bad trailer".into()),
+                    };
+                }
+                let Some(start) = parse_uint(data, &mut lx.pos) else {
+                    return Err("unexpected token in xref table".into());
+                };
+                let Some(count) = parse_uint(data, &mut lx.pos) else {
+                    return Err("bad xref subsection".into());
+                };
+                let end_num = (start + count) as usize;
+                if end_num <= 10_000_000 && self.xref.len() < end_num {
+                    self.xref.resize(end_num, XrefEntry::Free);
+                }
+                for i in 0..count {
+                    let Some(off) = parse_uint(data, &mut lx.pos) else {
+                        return Err("bad xref entry".into());
+                    };
+                    let gen = parse_uint(data, &mut lx.pos).unwrap_or(0).clamp(0, 65535) as u16;
+                    while lx.pos < data.len() && super::object::is_white(data[lx.pos]) {
+                        lx.pos += 1;
+                    }
+                    let kind = data.get(lx.pos).copied();
+                    match kind {
+                        Some(b'n') => {
+                            lx.pos += 1;
+                            if off > 0 {
+                                self.set_entry((start + i) as usize, XrefEntry::Offset { offset: off as usize, gen });
                             }
                         }
+                        Some(b'f') => {
+                            lx.pos += 1;
+                        }
+                        _ => return Err("bad xref entry kind".into()),
                     }
-                    Token::Keyword(k) if k == b"trailer" => {
-                        return match lx.parse_object(true) {
-                            Some(Obj::Dict(d)) => Ok((*d).clone()),
-                            _ => Err("bad trailer".into()),
-                        };
-                    }
-                    _ => return Err("unexpected token in xref table".into()),
                 }
             }
         }
@@ -887,7 +907,7 @@ impl Document {
         let pages_ref = root.get("Pages").cloned().ok_or("catalog has no /Pages")?;
         #[derive(Clone)]
         struct Inherit {
-            resources: Option<Arc<Dict>>,
+            resources: Option<Obj>,
             media: Option<[f64; 4]>,
             crop: Option<[f64; 4]>,
             rotate: i32,
@@ -905,8 +925,8 @@ impl Document {
                 continue;
             }
             let Obj::Dict(d) = self.resolve(&node) else { continue };
-            if let Some(r) = self.get_dict(&d, "Resources") {
-                inh.resources = Some(r);
+            if let Some(r) = d.get("Resources") {
+                inh.resources = Some(r.clone());
             }
             if let Some(r) = d.get("MediaBox").and_then(|o| self.rect(o)) {
                 inh.media = Some(r);
@@ -941,11 +961,28 @@ impl Document {
                     Obj::Ref(n, g) => Some((*n, *g)),
                     _ => None,
                 };
-                out.push(PageInfo { dict: d.clone(), resources: inh.resources.clone(), crop_box: crop, rotate: inh.rotate, user_unit, obj_ref });
+                out.push(PageInfo {
+                    dict: d.clone(),
+                    resources: inh.resources.clone(),
+                    media_box: media,
+                    crop_box: crop,
+                    rotate: inh.rotate,
+                    user_unit,
+                    obj_ref,
+                });
             }
         }
         self.pages = out;
         Ok(())
+    }
+
+    /// Lazily resolves a page's `/Resources` dictionary (own or inherited).
+    pub fn page_resources(&self, page: &PageInfo) -> Option<Arc<Dict>> {
+        let obj = page.resources.as_ref()?;
+        match self.resolve(obj) {
+            Obj::Dict(d) => Some(d),
+            _ => None,
+        }
     }
 
     /// Concatenated, decoded content streams of a page.

@@ -39,13 +39,20 @@ function wrapDirectDoc(rawDoc) {
     sizes,
     info,
     pageSize: (page) => sizes[page],
-    renderPage: async (page, scale = 1.0) => rawDoc.renderPage(page, scale),
-    renderTile: async (page, scale, x0, y0, x1, y1) =>
-      rawDoc.renderTile(page, scale, x0, y0, x1, y1),
-    renderPreview: async (page, maxDim = 320) => rawDoc.renderPreview(page, maxDim),
-    renderToCanvas: async (canvas, page, scale = 1.0) =>
-      rawDoc.renderToCanvas(canvas, page, scale),
-    renderPagePng: async (page, scale = 1.0) => rawDoc.renderPagePng(page, scale),
+    renderPage: async (page, scale = 1.0, options) => rawDoc.renderPage(page, scale, options),
+    renderTile: async (page, scale, x0, y0, x1, y1, options) =>
+      rawDoc.renderTile(page, scale, x0, y0, x1, y1, options),
+    renderPreview: async (page, maxDim = 320, options) =>
+      rawDoc.renderPreview(page, maxDim, options),
+    renderToCanvas: async (canvas, page, scale = 1.0, options) =>
+      rawDoc.renderToCanvas(canvas, page, scale, options),
+    renderPagePng: async (page, scale = 1.0, options) =>
+      rawDoc.renderPagePng(page, scale, options),
+    setRenderAnnotations: async (enabled) => {
+      rawDoc.setRenderAnnotations(enabled);
+      return true;
+    },
+    extractPages: async (pages) => rawDoc.extractPages(pages),
     pageText: async (page) => rawDoc.pageText(page),
     pageTextLayout: async (page) => rawDoc.pageTextLayout(page),
     search: async (query, opts) => rawDoc.search(query, opts),
