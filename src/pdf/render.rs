@@ -543,9 +543,10 @@ pub fn render(pdf: &Pdf, dl: &DisplayList, scale: f32, area: IRect, cancel: Opti
                     });
                 }
             }
-            Item::Stroke { path, style, color } => {
+            Item::Stroke { path, style, color, exact_width } => {
                 cx.raster.begin(win);
-                stroke_path(&mut cx.raster, path, &sm, style, s, MIN_STROKE);
+                let min_w = if *exact_width { 0.0 } else { MIN_STROKE };
+                stroke_path(&mut cx.raster, path, &sm, style, s, min_w);
                 cx.raster.finish(false, |y, x, cov| {
                     blend_solid(tgt.span(y, x, cov.len()), cov, mask.map(|m| m.row(y, x, cov.len())), *color);
                 });

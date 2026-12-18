@@ -36,7 +36,7 @@ pub struct GlyphRun {
 
 pub enum Item {
     Fill { path: Path, even_odd: bool, color: [u8; 4] },
-    Stroke { path: Path, style: StrokeStyle, color: [u8; 4] },
+    Stroke { path: Path, style: StrokeStyle, color: [u8; 4], exact_width: bool },
     Glyphs { run: GlyphRun, color: [u8; 4] },
     /// `m` maps the unit square (u right, v down) to page space.
     Image { img: Arc<ImageSource>, m: [f32; 6], alpha: u8 },
@@ -630,9 +630,9 @@ impl<'a> Interp<'a> {
                     }
                     self.dl.path_count += 1;
                     if clip.is_some() {
-                        self.push(b.inflate(grow), Item::Stroke { path: dev.clone(), style, color });
+                        self.push(b.inflate(grow), Item::Stroke { path: dev.clone(), style, color, exact_width: false });
                     } else {
-                        self.push(b.inflate(grow), Item::Stroke { path: dev, style, color });
+                        self.push(b.inflate(grow), Item::Stroke { path: dev, style, color, exact_width: false });
                         self.path.clear();
                         return;
                     }
@@ -708,7 +708,7 @@ impl<'a> Interp<'a> {
                                     .then(&tm)
                                     .then(&ctm);
                                 type3_draws.push(((code & 255) as u8, glyph_ctm));
-                            } else if let Some(g) = font.glyph(font.gid(code)) {
+                            } else if let Some(g) = font.glyph_for_code(code) {
                                 let b = g.bounds;
                                 for (gx, gy) in [(b.x0, b.y0), (b.x1, b.y0), (b.x0, b.y1), (b.x1, b.y1)] {
                                     bbox.add(lin[0] * gx + lin[2] * gy + ox, lin[1] * gx + lin[3] * gy + oy);
@@ -847,7 +847,8 @@ impl<'a> Interp<'a> {
                 let fc = rgba(self.gs.fill, self.gs.fill_alpha);
                 self.push(bbox, Item::Glyphs { run: GlyphRun { lin, glyphs }, color: fc });
             }
-            self.push(bbox.inflate(grow), Item::Stroke { path, style, color });
+            let exact_width = style.width > 0.0;
+            self.push(bbox.inflate(grow), Item::Stroke { path, style, color, exact_width });
         } else if fill {
             let fc = rgba(self.gs.fill, self.gs.fill_alpha);
             self.push(bbox, Item::Glyphs { run: GlyphRun { lin, glyphs }, color: fc });
@@ -1220,5 +1221,28 @@ mod tests {
         let (_, _, rgba_off) = render_page(&pdf, &dl_off, 1.0);
         let dark_off = rgba_off.chunks_exact(4).filter(|p| p[0] < 128).count();
         assert_eq!(dark_off, 0, "annotations disabled should draw nothing");
+    }
+
+    #[test]
+    fn text_faux_bold_stroke_uses_exact_width_while_paths_keep_hairline_floor() {
+        use super::Item;
+        let objects = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec()),
+            (4, stream_object("", b"0.2 w 10 10 m 190 10 l S BT /F1 10 Tf 10 40 Td 2 Tr 0.25 w (HELLO) Tj ET")),
+            (5, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec()),
+        ];
+        let pdf = Pdf::from_bytes(classic_pdf(&objects, &|_| 0, "")).unwrap();
+        let dl = pdf.display_list(0, false);
+        let strokes: Vec<bool> = dl
+            .items
+            .iter()
+            .filter_map(|e| match &e.item {
+                Item::Stroke { exact_width, .. } => Some(*exact_width),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(strokes, vec![false, true], "vector stroke keeps hairline floor, text stroke uses exact width");
     }
 }
