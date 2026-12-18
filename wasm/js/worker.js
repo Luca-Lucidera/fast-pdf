@@ -7,7 +7,10 @@ import { initFpdf } from "./index.js";
 let mod = null;
 /** @type {Map<number, import("./index.js").FpdfDocument>} */
 const docs = new Map();
+/** @type {Map<number, OffscreenCanvas>} */
+const canvases = new Map();
 let nextDocId = 1;
+let nextCanvasId = 1;
 
 self.onmessage = async (event) => {
   const { id, type, payload } = event.data;
@@ -41,9 +44,23 @@ self.onmessage = async (event) => {
         };
         break;
       }
+      case "attachCanvas": {
+        const canvasId = nextCanvasId++;
+        canvases.set(canvasId, payload.canvas);
+        result = canvasId;
+        break;
+      }
+      case "detachCanvas": {
+        canvases.delete(payload.canvasId);
+        result = true;
+        break;
+      }
       case "renderPage": {
         const doc = getDoc(payload.docId);
-        const frame = doc.renderPage(payload.page, payload.scale, { copy: true });
+        const frame = doc.renderPage(payload.page, payload.scale, {
+          copy: true,
+          annotations: payload.options?.annotations,
+        });
         transfer.push(frame.rgba.buffer);
         result = frame;
         break;
@@ -57,7 +74,7 @@ self.onmessage = async (event) => {
           payload.y0,
           payload.x1,
           payload.y1,
-          { copy: true }
+          { copy: true, annotations: payload.options?.annotations }
         );
         transfer.push(frame.rgba.buffer);
         result = frame;
@@ -65,16 +82,39 @@ self.onmessage = async (event) => {
       }
       case "renderPreview": {
         const doc = getDoc(payload.docId);
-        const frame = doc.renderPreview(payload.page, payload.maxDim, { copy: true });
+        const frame = doc.renderPreview(payload.page, payload.maxDim, {
+          copy: true,
+          annotations: payload.options?.annotations,
+        });
         transfer.push(frame.rgba.buffer);
         result = frame;
         break;
       }
+      case "renderToCanvas": {
+        const doc = getDoc(payload.docId);
+        const canvas = canvases.get(payload.canvasId);
+        if (!canvas) {
+          throw new Error(`Invalid or detached OffscreenCanvas id: ${payload.canvasId}`);
+        }
+        result = doc.renderToCanvas(canvas, payload.page, payload.scale, payload.options);
+        break;
+      }
       case "renderPagePng": {
         const doc = getDoc(payload.docId);
-        const png = doc.renderPagePng(payload.page, payload.scale);
+        const png = doc.renderPagePng(payload.page, payload.scale, payload.options);
         transfer.push(png.buffer);
         result = png;
+        break;
+      }
+      case "setRenderAnnotations": {
+        getDoc(payload.docId).setRenderAnnotations(payload.enabled);
+        result = true;
+        break;
+      }
+      case "extractPages": {
+        const bytes = getDoc(payload.docId).extractPages(payload.pages);
+        transfer.push(bytes.buffer);
+        result = bytes;
         break;
       }
       case "pageText": {

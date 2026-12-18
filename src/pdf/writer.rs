@@ -227,8 +227,7 @@ struct Writer<'a> {
     buf: Vec<u8>,
     /// Old object number -> new object number (0 = written as `null`).
     map: HashMap<u32, u32>,
-    crypt: SecurityHandler,
-    entropy: Entropy<'a>,
+    crypt: Option<(SecurityHandler, Entropy<'a>)>,
 }
 
 impl Writer<'_> {
@@ -265,9 +264,13 @@ impl Writer<'_> {
     fn string(&mut self, s: &[u8], owner: Option<u32>) {
         match owner {
             Some(num) => {
-                let iv = self.entropy.iv();
-                let enc = self.crypt.encrypt(self.crypt.string_cipher, num, 0, s, &iv);
-                write_literal_string(&mut self.buf, &enc);
+                if let Some((crypt, entropy)) = &mut self.crypt {
+                    let iv = entropy.iv();
+                    let enc = crypt.encrypt(crypt.string_cipher, num, 0, s, &iv);
+                    write_literal_string(&mut self.buf, &enc);
+                } else {
+                    write_literal_string(&mut self.buf, s);
+                }
             }
             None => write_hex_string(&mut self.buf, s),
         }
@@ -333,13 +336,17 @@ impl Writer<'_> {
         }
         // Decrypted (when the source was encrypted) but still filter-encoded bytes.
         let data = self.doc.raw_stream(s);
-        let iv = self.entropy.iv();
-        let enc = self.crypt.encrypt(self.crypt.stream_cipher, num, 0, &data, &iv);
-        drop(data);
-        dict.insert("Length", Obj::Int(enc.len() as i64));
+        let out_bytes: std::borrow::Cow<'_, [u8]> = if let Some((crypt, entropy)) = &mut self.crypt {
+            let iv = entropy.iv();
+            let enc = crypt.encrypt(crypt.stream_cipher, num, 0, &data, &iv);
+            std::borrow::Cow::Owned(enc)
+        } else {
+            data
+        };
+        dict.insert("Length", Obj::Int(out_bytes.len() as i64));
         self.dict(&dict, Some(num));
         self.buf.extend_from_slice(b"\nstream\n");
-        self.buf.extend_from_slice(&enc);
+        self.buf.extend_from_slice(&out_bytes);
         self.buf.extend_from_slice(b"\nendstream");
         Ok(())
     }
@@ -429,7 +436,7 @@ pub fn write_encrypted(doc: &Document, opts: &EncryptOptions, rng: &mut dyn FnMu
     let flags = opts.permissions.to_flags();
     let (crypt, encrypt_dict) = SecurityHandler::create(opts.algorithm.scheme(), &opts.user_password, &owner_password, flags, &id, &mut |b: &mut [u8]| entropy.fill(b))?;
 
-    let mut w = Writer { doc, buf: Vec::with_capacity(doc.data.len() + doc.data.len() / 16 + 4096), map, crypt, entropy };
+    let mut w = Writer { doc, buf: Vec::with_capacity(doc.data.len() + doc.data.len() / 16 + 4096), map, crypt: Some((crypt, entropy)) };
     w.buf.extend_from_slice(format!("%PDF-{version}\n").as_bytes());
     // Four bytes above 127 flag the file as binary for transfer programs.
     w.buf.extend_from_slice(b"%\xE2\xE3\xCF\xD3\n");
@@ -459,6 +466,217 @@ pub fn write_encrypted(doc: &Document, opts: &EncryptOptions, rng: &mut dyn FnMu
     write_hex_string(&mut w.buf, &id);
     write_hex_string(&mut w.buf, &id);
     w.buf.extend_from_slice(format!("] /Encrypt {encrypt_num} 0 R>>\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes());
+    Ok(w.buf)
+}
+
+/// Collects all object numbers belonging to the original `/Pages` tree (intermediate `/Pages` nodes).
+fn collect_pages_tree_ids(doc: &Document, out: &mut HashSet<u32>) {
+    let Some(root) = doc.get_dict(&doc.trailer, "Root") else { return };
+    let Some(pages_ref) = root.get("Pages").cloned() else { return };
+    let mut stack = vec![pages_ref];
+    let mut seen = HashSet::new();
+    while let Some(node) = stack.pop() {
+        let Obj::Ref(n, _) = node else { continue };
+        if !seen.insert(n) {
+            continue;
+        }
+        let Obj::Dict(d) = doc.get_object(n) else { continue };
+        let is_pages = d.name("Type") == Some("Pages") || (d.get("Kids").is_some() && d.name("Type") != Some("Page"));
+        if is_pages {
+            out.insert(n);
+            if let Obj::Array(kids) = doc.get(&d, "Kids") {
+                for kid in kids.iter() {
+                    stack.push(kid.clone());
+                }
+            }
+        }
+    }
+}
+
+fn rect_obj(r: [f64; 4]) -> Obj {
+    Obj::Array(Arc::new(vec![Obj::Real(r[0]), Obj::Real(r[1]), Obj::Real(r[2]), Obj::Real(r[3])]))
+}
+
+/// Extracts the 0-based `page_indices` (in the requested order; duplicates allowed) from `doc`
+/// into a standalone, unencrypted PDF document.
+///
+/// Only objects reachable from the selected pages (plus document `/Info`, if present) are
+/// copied; shared fonts/images are deduplicated and inherited `/MediaBox`, `/CropBox`,
+/// `/Rotate`, and `/Resources` are materialized onto each extracted page.
+pub fn extract_pages(doc: &Document, page_indices: &[usize]) -> Result<Vec<u8>, String> {
+    if page_indices.is_empty() {
+        return Err("at least one page index is required".into());
+    }
+    for &idx in page_indices {
+        if idx >= doc.pages.len() {
+            return Err(format!("page index {idx} out of range (page count: {})", doc.pages.len()));
+        }
+    }
+
+    // Never pull in the original catalog, original /Pages tree, or unselected /Page objects.
+    let mut excluded: HashSet<u32> = HashSet::new();
+    if let Some(Obj::Ref(root_n, _)) = doc.trailer.get("Root") {
+        excluded.insert(*root_n);
+    }
+    collect_pages_tree_ids(doc, &mut excluded);
+    for page in &doc.pages {
+        if let Some((n, _)) = page.obj_ref {
+            excluded.insert(n);
+        }
+    }
+
+    // Object layout in the output PDF:
+    //   1          = /Catalog
+    //   2          = /Pages
+    //   3..=2+k    = extracted /Page objects
+    //   3+k..      = reachable dependency objects (and /Info if present)
+    let k = page_indices.len();
+    let mut map: HashMap<u32, u32> = HashMap::new();
+    let mut page_dicts: Vec<Dict> = Vec::with_capacity(k);
+    let mut refs: Vec<u32> = Vec::new();
+
+    for (out_idx, &src_idx) in page_indices.iter().enumerate() {
+        let new_page_num = 3 + out_idx as u32;
+        let page = &doc.pages[src_idx];
+        // Remap internal references (e.g. annotation /P) pointing to an extracted page
+        // to its new object number without re-queuing the old page object.
+        if let Some((orig_n, _)) = page.obj_ref {
+            map.entry(orig_n).or_insert(new_page_num);
+        }
+
+        let mut d = (*page.dict).clone();
+        // Strip entries that reference the original document structure or will be rewritten directly.
+        d.0.retain(|(key, _)| !matches!(&**key, "Type" | "Parent" | "StructParents" | "B" | "Tabs"));
+        if d.get("Resources").is_none() {
+            if let Some(res) = &page.resources {
+                d.insert("Resources", res.clone());
+            }
+        }
+        if d.get("MediaBox").is_none() {
+            d.insert("MediaBox", rect_obj(page.media_box));
+        }
+        if d.get("CropBox").is_none() && page.crop_box != page.media_box {
+            d.insert("CropBox", rect_obj(page.crop_box));
+        }
+        if d.get("Rotate").is_none() && page.rotate != 0 {
+            d.insert("Rotate", Obj::Int(page.rotate as i64));
+        }
+        for (_, v) in &d.0 {
+            collect_refs(v, &mut refs);
+        }
+        page_dicts.push(d);
+    }
+
+    // Preserve document /Info metadata and optional-content configuration (/OCProperties).
+    let oc_props = doc.get_dict(&doc.trailer, "Root").and_then(|root| root.get("OCProperties").cloned());
+    if let Some(ocp) = &oc_props {
+        collect_refs(ocp, &mut refs);
+    }
+    let info_old = match doc.trailer.get("Info") {
+        Some(Obj::Ref(n, _)) => {
+            refs.push(*n);
+            Some(*n)
+        }
+        _ => None,
+    };
+
+    // Breadth-first reachability walk over dependency objects.
+    let mut order: Vec<u32> = Vec::new();
+    let mut queue: VecDeque<u32> = VecDeque::new();
+    let base_dep_num = 3 + k as u32;
+    loop {
+        for n in refs.drain(..) {
+            if map.contains_key(&n) {
+                continue;
+            }
+            if excluded.contains(&n) {
+                map.insert(n, 0);
+                continue;
+            }
+            let target = doc.get_object(n);
+            let is_doc_node = target.as_dict().is_some_and(|d| matches!(d.name("Type"), Some("Page" | "Pages" | "Catalog")));
+            if target.is_null() || is_structural_stream(&target) || is_doc_node {
+                map.insert(n, 0);
+            } else {
+                let new_num = base_dep_num + order.len() as u32;
+                order.push(n);
+                map.insert(n, new_num);
+                queue.push_back(n);
+            }
+        }
+        match queue.pop_front() {
+            Some(n) => collect_refs(&doc.get_object(n), &mut refs),
+            None => break,
+        }
+    }
+
+    let orig_ver: f32 = doc.version.trim().parse().unwrap_or(1.4);
+    let version = if (1.0..10.0).contains(&orig_ver) { doc.version.trim().to_string() } else { "1.4".to_string() };
+
+    let mut w = Writer { doc, buf: Vec::with_capacity(16 * 1024), map, crypt: None };
+    w.buf.extend_from_slice(format!("%PDF-{version}\n").as_bytes());
+    w.buf.extend_from_slice(b"%\xE2\xE3\xCF\xD3\n");
+
+    let mut offsets: Vec<usize> = Vec::with_capacity(2 + k + order.len());
+
+    // 1 0 obj: Catalog
+    offsets.push(w.buf.len());
+    w.buf.extend_from_slice(b"1 0 obj\n<</Type /Catalog /Pages 2 0 R");
+    if let Some(ocp) = &oc_props {
+        w.buf.extend_from_slice(b" /OCProperties ");
+        w.value(ocp, Some(1));
+    }
+    w.buf.extend_from_slice(b">>\nendobj\n");
+
+    // 2 0 obj: Pages
+    offsets.push(w.buf.len());
+    w.buf.extend_from_slice(b"2 0 obj\n<</Type /Pages /Kids [");
+    for i in 0..k {
+        if i > 0 {
+            w.buf.push(b' ');
+        }
+        w.buf.extend_from_slice(format!("{} 0 R", 3 + i).as_bytes());
+    }
+    w.buf.extend_from_slice(format!("] /Count {k}>>\nendobj\n").as_bytes());
+
+    // 3..=2+k: Page dictionaries
+    for (i, d) in page_dicts.iter().enumerate() {
+        let num = 3 + i as u32;
+        offsets.push(w.buf.len());
+        w.buf.extend_from_slice(format!("{num} 0 obj\n<</Type /Page /Parent 2 0 R").as_bytes());
+        let mut seen: HashSet<&str> = HashSet::from(["Type", "Parent"]);
+        for (key, val) in &d.0 {
+            if !seen.insert(&**key) {
+                continue;
+            }
+            w.buf.push(b' ');
+            write_name(&mut w.buf, key);
+            w.buf.push(b' ');
+            w.value(val, Some(num));
+        }
+        w.buf.extend_from_slice(b">>\nendobj\n");
+    }
+
+    // Dependency objects
+    for (i, &old) in order.iter().enumerate() {
+        let new_num = base_dep_num + i as u32;
+        let obj = doc.get_object(old);
+        offsets.push(w.indirect(new_num, &obj, false)?);
+    }
+
+    let xref_offset = w.buf.len();
+    let size = offsets.len() + 1;
+    w.buf.extend_from_slice(format!("xref\n0 {size}\n0000000000 65535 f \n").as_bytes());
+    for off in &offsets {
+        w.buf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    w.buf.extend_from_slice(format!("trailer\n<</Size {size} /Root 1 0 R").as_bytes());
+    if let Some(old_info) = info_old {
+        if let Some(new_info) = w.map.get(&old_info).copied().filter(|&m| m != 0) {
+            w.buf.extend_from_slice(format!(" /Info {new_info} 0 R").as_bytes());
+        }
+    }
+    w.buf.extend_from_slice(format!(">>\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes());
     Ok(w.buf)
 }
 
@@ -898,7 +1116,7 @@ mod tests {
             objects[8].1 = stream_object("", &crypt.encrypt(cipher, 9, gen(9), content2.as_bytes(), &iv));
             objects[0].1 = b"<< /Type /Catalog /Pages 2 0 R >>".to_vec();
             let plain = Pdf::from_bytes(sample_pdf()).unwrap();
-            let mut w = Writer { doc: &plain.doc, buf: Vec::new(), map: HashMap::new(), crypt, entropy: Entropy { rng: &mut rng, pool: Vec::new(), pos: 0 } };
+            let mut w = Writer { doc: &plain.doc, buf: Vec::new(), map: HashMap::new(), crypt: Some((crypt, Entropy { rng: &mut rng, pool: Vec::new(), pos: 0 })) };
             w.value(&Obj::Dict(Arc::new(encrypt_dict)), None);
             objects.push((10, std::mem::take(&mut w.buf)));
             drop(w);
@@ -946,5 +1164,67 @@ mod tests {
         let bad = dir.join("manca").join("x.pdf").to_string_lossy().to_string();
         assert!(export_encrypted(&original.doc, &bad, &options(EncryptionAlgo::Aes128)).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_pages_subsets_reorders_duplicates_and_decrypts() {
+        let original = Pdf::from_bytes(sample_pdf()).unwrap();
+
+        // 1. Extract only page 2 (index 1): page 1's image and text must NOT be copied.
+        let p2_only = extract_pages(&original.doc, &[1]).expect("extract page 2");
+        let p2_pdf = Pdf::from_bytes(p2_only.clone()).unwrap();
+        assert!(!p2_pdf.doc.rebuilt);
+        assert_eq!(p2_pdf.page_count(), 1);
+        assert!(p2_pdf.page_text(0).plain_text().contains(PAGE2_TEXT));
+        assert!(!contains(&p2_only, PAGE1_TEXT.as_bytes()));
+        assert_eq!(p2_pdf.doc.info_string("Title").as_deref(), Some(TITLE));
+        let orig_fp = fingerprint(&original);
+        let p2_fp = fingerprint(&p2_pdf);
+        assert_eq!(p2_fp[0].3, orig_fp[1].3, "extracted page 2 pixels must match original page 2");
+
+        // 2. Reorder + duplicate: [1, 0, 1]
+        let reordered = extract_pages(&original.doc, &[1, 0, 1]).expect("extract [1, 0, 1]");
+        let r_pdf = Pdf::from_bytes(reordered).unwrap();
+        assert!(!r_pdf.doc.rebuilt);
+        assert_eq!(r_pdf.page_count(), 3);
+        assert!(r_pdf.page_text(0).plain_text().contains(PAGE2_TEXT));
+        assert!(r_pdf.page_text(1).plain_text().contains(PAGE1_TEXT));
+        assert!(r_pdf.page_text(2).plain_text().contains(PAGE2_TEXT));
+
+        // 3. Extract from an ObjStm PDF and from an AES-256 encrypted PDF -> clean unencrypted PDF.
+        let objstm = Pdf::from_bytes(sample_pdf_objstm()).unwrap();
+        let from_objstm = Pdf::from_bytes(extract_pages(&objstm.doc, &[0]).unwrap()).unwrap();
+        assert_eq!(from_objstm.page_count(), 1);
+        assert!(from_objstm.page_text(0).plain_text().contains(PAGE1_TEXT));
+
+        let enc_bytes = encrypt(&original, &options(EncryptionAlgo::Aes256));
+        let enc_pdf = Pdf::from_bytes_with_password(enc_bytes, Some("utente-123")).unwrap();
+        let extracted_plain = Pdf::from_bytes(extract_pages(&enc_pdf.doc, &[0]).unwrap()).unwrap();
+        assert!(extracted_plain.doc.encryption().is_none());
+        assert_eq!(extracted_plain.page_count(), 1);
+        assert!(extracted_plain.page_text(0).plain_text().contains(PAGE1_TEXT));
+
+        // 4. Error cases.
+        assert!(extract_pages(&original.doc, &[]).is_err());
+        assert!(extract_pages(&original.doc, &[2]).is_err());
+    }
+
+    #[test]
+    fn extract_pages_preserves_hidden_optional_content_layers() {
+        let objects = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [6 0 R] /D << /OFF [6 0 R] >> >> >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Properties << /MC0 6 0 R >> >> /Contents 4 0 R >>".to_vec()),
+            (4, stream_object("", b"/OC /MC0 BDC 0 0 0 rg 10 10 50 50 re f EMC")),
+            (6, b"<< /Type /OCG /Name (Hidden) >>".to_vec()),
+        ];
+        let orig = Pdf::from_bytes(classic_pdf(&objects, &|_| 0, "")).unwrap();
+        let (_, _, orig_px) = render_page(&orig, &orig.display_list(0, false), 1.0);
+        assert_eq!(orig_px.chunks_exact(4).filter(|p| p[0] < 128).count(), 0);
+
+        let extracted = extract_pages(&orig.doc, &[0]).expect("extract page with OCG");
+        let copy = Pdf::from_bytes(extracted).unwrap();
+        let (_, _, copy_px) = render_page(&copy, &copy.display_list(0, false), 1.0);
+        assert_eq!(copy_px.chunks_exact(4).filter(|p| p[0] < 128).count(), 0, "hidden OCG layer must remain hidden after extraction");
     }
 }

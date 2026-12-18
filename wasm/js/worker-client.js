@@ -90,6 +90,27 @@ export class FpdfWorkerClient {
     return new FpdfWorkerDocument(this, meta.docId, meta.pageCount, meta.sizes, meta.info);
   }
 
+  /**
+   * Transfers an OffscreenCanvas into the worker for zero-copy repeated rendering via
+   * `doc.renderToCanvas(canvasId, page, scale)`.
+   *
+   * @param {OffscreenCanvas} canvas
+   * @returns {Promise<number>}
+   */
+  attachCanvas(canvas) {
+    return this._call("attachCanvas", { canvas }, [canvas]);
+  }
+
+  /**
+   * Releases a previously attached OffscreenCanvas inside the worker.
+   *
+   * @param {number} canvasId
+   * @returns {Promise<boolean>}
+   */
+  detachCanvas(canvasId) {
+    return this._call("detachCanvas", { canvasId });
+  }
+
   terminate() {
     this._worker.terminate();
     for (const entry of this._pending.values()) {
@@ -113,20 +134,38 @@ export class FpdfWorkerDocument {
     return this.sizes[page];
   }
 
-  renderPage(page, scale = 1.0) {
-    return this._client._call("renderPage", { docId: this._docId, page, scale });
+  renderPage(page, scale = 1.0, options) {
+    return this._client._call("renderPage", { docId: this._docId, page, scale, options });
   }
 
-  renderTile(page, scale, x0, y0, x1, y1) {
-    return this._client._call("renderTile", { docId: this._docId, page, scale, x0, y0, x1, y1 });
+  renderTile(page, scale, x0, y0, x1, y1, options) {
+    return this._client._call("renderTile", {
+      docId: this._docId,
+      page,
+      scale,
+      x0,
+      y0,
+      x1,
+      y1,
+      options,
+    });
   }
 
-  renderPreview(page, maxDim = 320) {
-    return this._client._call("renderPreview", { docId: this._docId, page, maxDim });
+  renderPreview(page, maxDim = 320, options) {
+    return this._client._call("renderPreview", { docId: this._docId, page, maxDim, options });
   }
 
-  async renderToCanvas(canvas, page, scale = 1.0) {
-    const { width, height, rgba } = await this.renderPage(page, scale);
+  async renderToCanvas(canvas, page, scale = 1.0, options) {
+    if (typeof canvas === "number") {
+      return this._client._call("renderToCanvas", {
+        docId: this._docId,
+        canvasId: canvas,
+        page,
+        scale,
+        options,
+      });
+    }
+    const { width, height, rgba } = await this.renderPage(page, scale, options);
     if (canvas.width !== width) canvas.width = width;
     if (canvas.height !== height) canvas.height = height;
     const ctx = canvas.getContext("2d");
@@ -139,8 +178,22 @@ export class FpdfWorkerDocument {
     return { width, height };
   }
 
-  renderPagePng(page, scale = 1.0) {
-    return this._client._call("renderPagePng", { docId: this._docId, page, scale });
+  renderPagePng(page, scale = 1.0, options) {
+    return this._client._call("renderPagePng", { docId: this._docId, page, scale, options });
+  }
+
+  setRenderAnnotations(enabled) {
+    return this._client._call("setRenderAnnotations", {
+      docId: this._docId,
+      enabled: Boolean(enabled),
+    });
+  }
+
+  extractPages(pages) {
+    return this._client._call("extractPages", {
+      docId: this._docId,
+      pages: Array.from(pages),
+    });
   }
 
   pageText(page) {

@@ -27,6 +27,7 @@ jobs:
   build-and-test:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -38,7 +39,7 @@ jobs:
             os: ubuntu-latest
             rustflags: "-D warnings -C link-arg=-fuse-ld=lld"
           - name: macOS arm64
-            os: macos-latest
+            os: macos-15
             rustflags: "-D warnings"
 
     env:

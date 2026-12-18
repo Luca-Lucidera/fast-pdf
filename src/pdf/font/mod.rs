@@ -5,6 +5,7 @@ pub mod cff;
 pub mod cmap;
 pub mod encoding;
 pub mod truetype;
+pub mod type1;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -12,9 +13,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use self::cff::Cff;
 use self::cmap::CMap;
 use self::truetype::TrueType;
+use self::type1::Type1;
 use super::document::Document;
-use super::geom::{Path, Rect};
-use super::object::{Dict, Obj};
+use super::geom::{Matrix, Path, Rect};
+use super::object::{Dict, Obj, Stream};
 
 /// A glyph outline normalised to the em square (y up) with its bounds.
 pub struct GlyphOutline {
@@ -22,9 +24,32 @@ pub struct GlyphOutline {
     pub bounds: Rect,
 }
 
+/// Type 3 font data: per-code CharProc streams, FontMatrix, and optional font Resources.
+pub struct Type3Font {
+    pub font_matrix: Matrix,
+    char_procs: Box<[Option<Arc<Stream>>; 256]>,
+    decoded: Mutex<HashMap<u8, Arc<Vec<u8>>>>,
+    pub resources: Option<Arc<Dict>>,
+}
+
+impl Type3Font {
+    /// Returns the decoded content-stream bytes for `code`, caching the result.
+    pub fn char_proc_bytes(&self, doc: &Document, code: u8) -> Option<Arc<Vec<u8>>> {
+        let stream = self.char_procs[code as usize].as_ref()?;
+        if let Some(cached) = self.decoded.lock().unwrap().get(&code) {
+            return Some(cached.clone());
+        }
+        let bytes = Arc::new(doc.stream_bytes(stream));
+        self.decoded.lock().unwrap().insert(code, bytes.clone());
+        Some(bytes)
+    }
+}
+
 enum Outlines {
     TrueType(Arc<TrueType>),
     Cff(Arc<Cff>),
+    Type1(Arc<Type1>),
+    Type3(Arc<Type3Font>),
     None,
 }
 
@@ -273,6 +298,18 @@ impl Font {
 
     fn load_program(&mut self, doc: &Document, desc: Option<&Dict>) -> bool {
         let Some(desc) = desc else { return false };
+        if let Obj::Stream(s) = doc.get(desc, "FontFile") {
+            let bytes = doc.stream_bytes(&s);
+            let l1 = doc.get_int(&s.dict, "Length1").filter(|&v| v > 0).map(|v| v as usize);
+            let l2 = doc.get_int(&s.dict, "Length2").filter(|&v| v > 0).map(|v| v as usize);
+            if let Some(t1) = Type1::parse(&bytes, l1, l2) {
+                let m = t1.font_matrix;
+                self.scale = [m[0], m[1], m[2], m[3]];
+                self.outlines = Outlines::Type1(Arc::new(t1));
+                self.kind = "Type1";
+                return true;
+            }
+        }
         if let Obj::Stream(s) = doc.get(desc, "FontFile2") {
             if let Some(tt) = TrueType::parse(doc.stream_bytes(&s)) {
                 if tt.has_glyf() {
@@ -460,13 +497,100 @@ impl Font {
                     }
                 }
             }
-            Outlines::None => {}
+            Outlines::Type1(t1) => {
+                let t1 = t1.clone();
+                let builtin = t1.builtin_encoding();
+                for code in 0..256usize {
+                    let mut gid = 0u16;
+                    let name: Option<String> = match &names[code] {
+                        Some(n) => Some(n.clone()),
+                        None => base.and_then(|b| encoding::unicode_to_glyph_name(b[code] as u32).map(|s| s.to_string())),
+                    };
+                    if let Some(n) = &name {
+                        gid = t1.gid_for_name(n).unwrap_or(0);
+                        if gid == 0 && n != ".notdef" {
+                            if let Some(alt) = encoding::glyph_to_unicode(n).and_then(encoding::unicode_to_glyph_name) {
+                                gid = t1.gid_for_name(alt).unwrap_or(0);
+                            }
+                        }
+                    }
+                    if gid == 0 && (base.is_none() || name.is_none()) && names[code].is_none() {
+                        gid = builtin[code];
+                    }
+                    self.simple_gid[code] = gid;
+                    if self.simple_uni[code] == 0 && gid != 0 {
+                        if let Some(u) = t1.glyph_name(gid).and_then(encoding::glyph_to_unicode) {
+                            self.simple_uni[code] = u.min(0xFFFF) as u16;
+                        }
+                    }
+                }
+            }
+            Outlines::Type3(_) | Outlines::None => {}
+        }
+        if subtype == "Type3" {
+            let fm = doc.get_nums(dict, "FontMatrix").filter(|m| m.len() >= 6);
+            let font_matrix = match &fm {
+                Some(m) => Matrix::new(m[0], m[1], m[2], m[3], m[4], m[5]),
+                None => Matrix::new(0.001, 0.0, 0.0, 0.001, 0.0, 0.0),
+            };
+            let mut char_procs: Box<[Option<Arc<Stream>>; 256]> = Box::new(std::array::from_fn(|_| None));
+            if let Some(cp_dict) = doc.get_dict(dict, "CharProcs") {
+                let fallback_std = encoding::base_encoding("StandardEncoding");
+                for code in 0..256usize {
+                    let gname: Option<String> = match &names[code] {
+                        Some(n) => Some(n.clone()),
+                        None => {
+                            let u = base.map(|b| b[code]).unwrap_or(fallback_std[code]) as u32;
+                            encoding::unicode_to_glyph_name(u).map(|s| s.to_string())
+                        }
+                    };
+                    if let Some(n) = gname {
+                        if let Obj::Stream(s) = doc.get(&cp_dict, &n) {
+                            char_procs[code] = Some(s);
+                        }
+                    }
+                }
+            }
+            if let Some(bbox) = doc.get_nums(dict, "FontBBox").filter(|b| b.len() >= 4) {
+                let (_, y0) = font_matrix.apply(bbox[0], bbox[1]);
+                let (_, y1) = font_matrix.apply(bbox[2], bbox[3]);
+                let top = y0.max(y1) as f32;
+                let bot = y0.min(y1) as f32;
+                if top.is_finite() && top > 0.1 && top < 2.0 {
+                    self.ascent = top.clamp(0.5, 1.5);
+                }
+                if bot.is_finite() && bot <= 0.0 && bot > -1.0 {
+                    self.descent = bot.clamp(-0.6, 0.0);
+                }
+            }
+            let resources = doc.get_dict(dict, "Resources");
+            self.outlines = Outlines::Type3(Arc::new(Type3Font {
+                font_matrix,
+                char_procs,
+                decoded: Mutex::new(HashMap::new()),
+                resources,
+            }));
+            self.embedded = true;
+            self.kind = "Type3";
         }
         // ---- Widths
         let first = doc.get_int(dict, "FirstChar").unwrap_or(0).max(0) as usize;
         let widths = doc.get_nums(dict, "Widths");
         let missing = desc.as_ref().and_then(|d| doc.get_num(d, "MissingWidth")).unwrap_or(0.0) as f32 / 1000.0;
-        let font_matrix_scale = if subtype == "Type3" { doc.get_nums(dict, "FontMatrix").and_then(|m| m.first().copied()).unwrap_or(0.001) as f32 } else { 0.001 };
+        let font_matrix_scale = if subtype == "Type3" {
+            doc.get_nums(dict, "FontMatrix")
+                .filter(|m| m.len() >= 2)
+                .map(|m| {
+                    if m[1].abs() < 1e-12 {
+                        m[0].abs() as f32
+                    } else {
+                        m[0].hypot(m[1]) as f32
+                    }
+                })
+                .unwrap_or(0.001)
+        } else {
+            0.001
+        };
         for code in 0..256usize {
             let from_pdf = widths.as_ref().and_then(|w| if code >= first { w.get(code - first) } else { None }).map(|w| *w as f32 * font_matrix_scale);
             self.simple_w[code] = match from_pdf {
@@ -477,7 +601,8 @@ impl Font {
                         (_, true) => missing,
                         (Outlines::TrueType(tt), false) => tt.advance(gid) as f32 / tt.units_per_em as f32,
                         (Outlines::Cff(cff), false) => cff.glyph(gid).map(|(_, w)| w * cff.font_matrix[0]).unwrap_or(0.5),
-                        (Outlines::None, false) => 0.5,
+                        (Outlines::Type1(t1), false) => t1.glyph(gid).map(|(_, w)| w * t1.font_matrix[0]).unwrap_or(0.5),
+                        (Outlines::Type3(_), false) | (Outlines::None, false) => 0.5,
                     }
                 }
             };
@@ -605,6 +730,23 @@ impl Font {
         self.cid_w.get(&cid).copied().unwrap_or(self.dw)
     }
 
+    /// Nominal word-space width in em units (for word-break detection during text extraction).
+    pub fn space_width(&self) -> f32 {
+        let is_actual_space = self.unicode(32).as_deref() == Some(" ");
+        let w = if !is_actual_space {
+            0.0
+        } else if !self.composite {
+            self.simple_w[32]
+        } else {
+            self.cid_w.get(&self.cid(32)).copied().unwrap_or(0.0)
+        };
+        if (0.15..=0.80).contains(&w) {
+            w
+        } else {
+            0.25
+        }
+    }
+
     pub fn gid(&self, code: u32) -> u32 {
         if !self.composite {
             return self.simple_gid[(code & 255) as usize] as u32;
@@ -641,7 +783,8 @@ impl Font {
         let raw = match &self.outlines {
             Outlines::TrueType(tt) => tt.glyph_path(gid as u16),
             Outlines::Cff(c) => c.glyph(gid as u16).map(|(p, _)| p).filter(|p| !p.is_empty()),
-            Outlines::None => None,
+            Outlines::Type1(t1) => t1.glyph(gid as u16).map(|(p, _)| p).filter(|p| !p.is_empty()),
+            Outlines::Type3(_) | Outlines::None => None,
         };
         let s = self.scale;
         let out = raw.map(|mut p| {
@@ -658,6 +801,13 @@ impl Font {
 
     pub fn has_outlines(&self) -> bool {
         !matches!(self.outlines, Outlines::None)
+    }
+
+    pub fn type3(&self) -> Option<&Arc<Type3Font>> {
+        match &self.outlines {
+            Outlines::Type3(t3) => Some(t3),
+            _ => None,
+        }
     }
 
     /// Typographic ascent in em units (positive).

@@ -18,6 +18,7 @@ use fpdf_core::pdf::font::{self, FallbackFont};
 use fpdf_core::pdf::geom::IRect;
 use fpdf_core::pdf::render;
 use fpdf_core::pdf::text::PageText;
+use fpdf_core::pdf::writer;
 use fpdf_core::pdf::Pdf;
 use fpdf_core::png;
 
@@ -49,11 +50,12 @@ struct TextEntry {
 struct WasmDoc {
     pdf: Pdf,
     sizes: Vec<(f32, f32)>,
-    dl_cache: HashMap<usize, DlEntry>,
+    dl_cache: HashMap<(usize, bool), DlEntry>,
     dl_bytes: usize,
     dl_max_pages: usize,
     dl_budget_bytes: usize,
     text_cache: HashMap<usize, TextEntry>,
+    render_annotations: bool,
     tick: u64,
 }
 
@@ -68,31 +70,34 @@ impl WasmDoc {
             dl_max_pages: DEFAULT_DL_MAX_PAGES,
             dl_budget_bytes: DEFAULT_DL_BUDGET_BYTES,
             text_cache: HashMap::new(),
+            render_annotations: true,
             tick: 0,
         }
     }
 
     fn display_list(&mut self, page: usize) -> Arc<DisplayList> {
+        let annots = self.render_annotations;
+        let key = (page, annots);
         self.tick += 1;
         let tick = self.tick;
-        if let Some(entry) = self.dl_cache.get_mut(&page) {
+        if let Some(entry) = self.dl_cache.get_mut(&key) {
             entry.used = tick;
             return entry.dl.clone();
         }
-        let dl = Arc::new(self.pdf.display_list(page, false));
+        let dl = Arc::new(self.pdf.display_list_with_annotations(page, false, annots));
         let bytes = dl.bytes().max(1);
-        self.dl_cache.insert(page, DlEntry { dl: dl.clone(), used: tick, bytes });
+        self.dl_cache.insert(key, DlEntry { dl: dl.clone(), used: tick, bytes });
         self.dl_bytes += bytes;
-        self.evict_dl(page);
+        self.evict_dl(Some(key));
         dl
     }
 
-    fn evict_dl(&mut self, keep_page: usize) {
+    fn evict_dl(&mut self, keep: Option<(usize, bool)>) {
         while self.dl_cache.len() > self.dl_max_pages || self.dl_bytes > self.dl_budget_bytes {
             let victim = self
                 .dl_cache
                 .iter()
-                .filter(|(&k, _)| k != keep_page)
+                .filter(|(&k, _)| Some(k) != keep)
                 .min_by_key(|(_, e)| e.used)
                 .map(|(&k, _)| k);
             match victim {
@@ -192,13 +197,13 @@ impl State {
     }
 
     fn set_open_error(&mut self, err: OpenError) {
-        let code = match &err {
-            OpenError::PasswordRequired => ERR_PASSWORD_REQUIRED,
-            OpenError::WrongPassword => ERR_WRONG_PASSWORD,
-            OpenError::UnsupportedEncryption(_) => ERR_UNSUPPORTED_ENCRYPTION,
-            OpenError::Other(_) => ERR_OTHER,
+        let (code, msg) = match &err {
+            OpenError::PasswordRequired => (ERR_PASSWORD_REQUIRED, "password required".to_string()),
+            OpenError::WrongPassword => (ERR_WRONG_PASSWORD, "wrong password".to_string()),
+            OpenError::UnsupportedEncryption(what) => (ERR_UNSUPPORTED_ENCRYPTION, format!("unsupported encryption: {what}")),
+            OpenError::Other(msg) => (ERR_OTHER, msg.clone()),
         };
-        self.set_error(code, err.to_string());
+        self.set_error(code, msg);
     }
 
     fn set_result(&mut self, data: Vec<u8>, width: u32, height: u32) {
@@ -841,8 +846,51 @@ pub extern "C" fn fpdf_set_cache_limits(handle: u32, dl_max_pages: u32, dl_budge
     if let Some(doc) = st.docs.get_mut(&handle) {
         doc.dl_max_pages = (dl_max_pages as usize).max(1);
         doc.dl_budget_bytes = ((dl_budget_mb as usize).max(1)) << 20;
-        doc.evict_dl(usize::MAX);
+        doc.evict_dl(None);
     }
+}
+
+/// Enables or disables rendering of annotation appearance streams (form widgets, stamps, etc.)
+/// for `handle`. Enabled by default (`1`).
+#[no_mangle]
+pub extern "C" fn fpdf_set_render_annotations(handle: u32, enabled: u32) {
+    let mut st = state().lock().unwrap();
+    if let Some(doc) = st.docs.get_mut(&handle) {
+        doc.render_annotations = enabled != 0;
+    }
+}
+
+/// Extracts the 0-based page indices at `(pages_ptr, pages_len)` (in order; duplicates allowed)
+/// into a standalone unencrypted PDF stored in the result buffer.
+/// Returns `1` on success, `0` on error.
+///
+/// # Safety
+/// `(pages_ptr, pages_len)` must be valid for reading `pages_len` `u32` elements.
+#[no_mangle]
+pub unsafe extern "C" fn fpdf_extract_pages(handle: u32, pages_ptr: *const u32, pages_len: usize) -> u32 {
+    let mut st = state().lock().unwrap();
+    st.clear_error();
+    if pages_ptr.is_null() || pages_len == 0 {
+        st.set_error(ERR_OTHER, "at least one page index is required");
+        return 0;
+    }
+    let raw_pages = std::slice::from_raw_parts(pages_ptr, pages_len);
+    let indices: Vec<usize> = raw_pages.iter().map(|&p| p as usize).collect();
+    let pdf_bytes = {
+        let Some(doc) = st.docs.get(&handle) else {
+            st.set_error(ERR_OTHER, "invalid document handle");
+            return 0;
+        };
+        match writer::extract_pages(&doc.pdf.doc, &indices) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                st.set_error(ERR_OTHER, err);
+                return 0;
+            }
+        }
+    };
+    st.set_result(pdf_bytes, 0, 0);
+    1
 }
 
 /// Drops cached display lists, page text, and decoded images for `handle`.
@@ -901,8 +949,11 @@ mod tests {
         ptr
     }
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn open_render_text_search_and_tiles() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let bytes = sample_pdf(3);
         unsafe {
             let ptr = alloc_copy(&bytes);
@@ -953,6 +1004,7 @@ mod tests {
 
     #[test]
     fn encrypted_pdf_error_codes_and_unlock() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let plain = Pdf::from_bytes(sample_pdf(1)).unwrap();
         let mut seed = 0x1234_5678_u64;
         let opts = EncryptOptions {
@@ -973,17 +1025,52 @@ mod tests {
             let p1 = alloc_copy(&enc);
             assert_eq!(fpdf_open(p1, enc.len()), 0);
             assert_eq!(fpdf_last_error_code(), ERR_PASSWORD_REQUIRED);
+            let msg1 = std::str::from_utf8(std::slice::from_raw_parts(fpdf_last_error_ptr(), fpdf_last_error_len())).unwrap();
+            assert_eq!(msg1, "password required");
 
             let p2 = alloc_copy(&enc);
             let bad = b"wrong";
             assert_eq!(fpdf_open_with_password(p2, enc.len(), bad.as_ptr(), bad.len()), 0);
             assert_eq!(fpdf_last_error_code(), ERR_WRONG_PASSWORD);
+            let msg2 = std::str::from_utf8(std::slice::from_raw_parts(fpdf_last_error_ptr(), fpdf_last_error_len())).unwrap();
+            assert_eq!(msg2, "wrong password");
 
             let p3 = alloc_copy(&enc);
             let good = b"secret";
             let h = fpdf_open_with_password(p3, enc.len(), good.as_ptr(), good.len());
             assert_ne!(h, 0);
             assert_eq!(fpdf_page_count(h), 1);
+            fpdf_close(h);
+        }
+    }
+
+    #[test]
+    fn extract_pages_via_wasm_abi() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = sample_pdf(3);
+        unsafe {
+            let ptr = alloc_copy(&bytes);
+            let h = fpdf_open(ptr, bytes.len());
+            assert_ne!(h, 0);
+
+            let sel: [u32; 2] = [2, 0];
+            assert_eq!(fpdf_extract_pages(h, sel.as_ptr(), sel.len()), 1);
+            let extracted = std::slice::from_raw_parts(fpdf_result_ptr(), fpdf_result_len()).to_vec();
+
+            let ep = alloc_copy(&extracted);
+            let h2 = fpdf_open(ep, extracted.len());
+            assert_ne!(h2, 0);
+            assert_eq!(fpdf_page_count(h2), 2);
+
+            assert_eq!(fpdf_page_text(h2, 0), 1);
+            let t0 = std::str::from_utf8(std::slice::from_raw_parts(fpdf_result_ptr(), fpdf_result_len())).unwrap();
+            assert!(t0.contains("Hello Page 3"), "got: {t0}");
+
+            assert_eq!(fpdf_page_text(h2, 1), 1);
+            let t1 = std::str::from_utf8(std::slice::from_raw_parts(fpdf_result_ptr(), fpdf_result_len())).unwrap();
+            assert!(t1.contains("Hello Page 1"), "got: {t1}");
+
+            fpdf_close(h2);
             fpdf_close(h);
         }
     }

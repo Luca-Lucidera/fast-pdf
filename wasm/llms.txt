@@ -261,11 +261,13 @@ try {
   - `pageCount: number`, `closed: boolean`
   - `info(): DocumentInfo` (`pageCount`, `version`, `encrypted`, `rebuilt`, `fileSize`, `title`, `author`, `subject`, `creator`, `producer`)
   - `pageSizes(): PageSize[]` (`{ width, height }` in PDF points), `pageSize(page: number): PageSize`
-  - `renderPage(page: number, scale = 1.0, options?: { copy?: boolean }): { width, height, rgba: Uint8ClampedArray }`
-  - `renderTile(page: number, scale: number, x0: number, y0: number, x1: number, y1: number, options?: { copy?: boolean }): RenderedBitmap`
-  - `renderPreview(page: number, maxDim = 320, options?: { copy?: boolean }): RenderedBitmap`
-  - `renderToCanvas(canvas: HTMLCanvasElement | OffscreenCanvas, page: number, scale = 1.0): PageSize`
-  - `renderPagePng(page: number, scale = 1.0): Uint8Array`
+  - `renderPage(page: number, scale = 1.0, options?: { copy?: boolean, annotations?: boolean }): { width, height, rgba: Uint8ClampedArray }`
+  - `renderTile(page: number, scale: number, x0: number, y0: number, x1: number, y1: number, options?: { copy?: boolean, annotations?: boolean }): RenderedBitmap`
+  - `renderPreview(page: number, maxDim = 320, options?: { copy?: boolean, annotations?: boolean }): RenderedBitmap`
+  - `renderToCanvas(canvas: HTMLCanvasElement | OffscreenCanvas, page: number, scale = 1.0, options?: { annotations?: boolean }): PageSize`
+  - `renderPagePng(page: number, scale = 1.0, options?: { annotations?: boolean }): Uint8Array`
+  - `setRenderAnnotations(enabled: boolean): void` (enabled by default; draws annotation `/AP` streams including AcroForm widgets)
+  - `extractPages(pages: ArrayLike<number>): Uint8Array` (copies 0-based page indices into a new standalone unencrypted PDF)
   - `pageText(page: number): string`
   - `pageTextLayout(page: number): { lines: Array<{ text, rect: [number, number, number, number], fontSize, origin: [number, number], dir: [number, number] }> }`
   - `search(query: string, options?: { startPage?: number, endPage?: number, caseSensitive?: boolean, maxMatches?: number }): SearchMatch[]`
@@ -273,8 +275,8 @@ try {
 
 ### `"fpdf-wasm/worker"`
 - `createFpdfWorker(options?: { workerUrl?: string | URL, wasmSource?: string | URL | ArrayBuffer | WebAssembly.Module }): Promise<FpdfWorkerClient>`
-- `FpdfWorkerClient`: `open(bytes, { password?, transfer? }): Promise<FpdfWorkerDocument>`, `registerFallbackFont(slot, bytes): Promise<boolean>`, `terminate(): void`
-- `FpdfWorkerDocument`: `pageCount`, `sizes`, `info`, `pageSize(page)`, plus async Promise equivalents of all `FpdfDocument` methods (`renderPage`, `renderTile`, `renderPreview`, `renderToCanvas`, `renderPagePng`, `pageText`, `pageTextLayout`, `search`, `setCacheLimits`, `trimCaches`, `close`).
+- `FpdfWorkerClient`: `open(bytes, { password?, transfer? }): Promise<FpdfWorkerDocument>`, `registerFallbackFont(slot, bytes): Promise<boolean>`, `attachCanvas(canvas: OffscreenCanvas): Promise<number>`, `detachCanvas(canvasId: number): Promise<boolean>`, `terminate(): void`
+- `FpdfWorkerDocument`: `pageCount`, `sizes`, `info`, `pageSize(page)`, plus async Promise equivalents of all `FpdfDocument` methods (`renderPage`, `renderTile`, `renderPreview`, `renderToCanvas`, `renderPagePng`, `setRenderAnnotations`, `extractPages`, `pageText`, `pageTextLayout`, `search`, `setCacheLimits`, `trimCaches`, `close`). `renderToCanvas` accepts an `HTMLCanvasElement`/`OffscreenCanvas` (rendered via 2D context on the caller thread) or a persistent `canvasId` returned by `attachCanvas()` (drawn directly inside the worker with zero pixel copy).
 
 ### `"fpdf-wasm/react"` (`"use client"`)
 - `useFpdfDocument(source: string | URL | Uint8Array | ArrayBuffer | null | undefined, options?: { password?, useWorker?, workerUrl?, wasmSource?, fallbackFonts? })`:
