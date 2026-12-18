@@ -3,6 +3,8 @@
 Pure-Rust, zero-dependency headless WebAssembly build of the `fpdf` PDF engine.
 Works in browsers, Web Workers, Next.js, Vite, Webpack, Node.js, Bun, and Deno.
 
+> **Using an AI coding assistant / LLM?** Point it to [`llms.txt`](./llms.txt) (also bundled in the npm package at `node_modules/fpdf-wasm/llms.txt` and importable via `fpdf-wasm/llms.txt`) for a compact, complete API reference, recipes, and pitfalls.
+
 ## Install
 
 ```bash
@@ -134,7 +136,8 @@ This produces a publish-ready npm package in `wasm/dist/`:
 - `fpdf_wasm.wasm` (compiled engine, with optional bundled SIL OFL `LiberationSans-Regular.ttf`)
 - `index.js`, `node.js`, `core.js`, `index.d.ts` (conditional browser/Node ESM exports)
 - `worker.js`, `worker-client.js`, `worker.d.ts` (bundler-friendly Web Worker client)
-- `package.json`, `README.md`, `LICENSE_LIBERATION`
+- `react.js`, `react.d.ts` (SSR-safe `"use client"` React 18/19 & Next.js components)
+- `package.json`, `README.md`, `llms.txt`, `LICENSE_LIBERATION`
 
 To pack a tarball or publish to npm:
 

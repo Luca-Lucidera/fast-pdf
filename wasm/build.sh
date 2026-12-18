@@ -24,6 +24,7 @@ fi
 
 cp "$ROOT/wasm/js/"* "$DIST/"
 cp "$ROOT/wasm/README.md" "$DIST/README.md"
+cp "$ROOT/wasm/llms.txt" "$DIST/llms.txt"
 if [[ "$NO_BUNDLED_FONT" -eq 0 ]]; then
   cp "$ROOT/wasm/fonts/LICENSE_LIBERATION" "$DIST/LICENSE_LIBERATION"
 fi

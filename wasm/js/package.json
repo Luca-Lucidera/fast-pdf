@@ -22,7 +22,8 @@
       "import": "./worker-client.js"
     },
     "./worker-entry": "./worker.js",
-    "./fpdf_wasm.wasm": "./fpdf_wasm.wasm"
+    "./fpdf_wasm.wasm": "./fpdf_wasm.wasm",
+    "./llms.txt": "./llms.txt"
   },
   "files": [
     "core.js",
@@ -36,6 +37,7 @@
     "worker.d.ts",
     "fpdf_wasm.wasm",
     "README.md",
+    "llms.txt",
     "LICENSE_LIBERATION"
   ],
   "peerDependencies": {
@@ -57,8 +59,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/Luca-Lucidera/fast-pdf.git",
+    "url": "git+https://github.com/Luca-Lucidera/fast-pdf.git",
     "directory": "wasm"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "homepage": "https://github.com/Luca-Lucidera/fast-pdf#readme",
   "bugs": {

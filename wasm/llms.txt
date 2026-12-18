@@ -1,0 +1,285 @@
+# fpdf-wasm - LLM & Coding Agent Guide
+
+> Pure-Rust headless WebAssembly PDF engine (`~423 KB` gzipped, zero JS runtime dependencies).
+> Supports Browser, Web Workers, React 18/19, Next.js 16 (Turbopack) App Router SSR, Vite, Webpack 5, Node.js >= 18, and Bun.
+
+## Install
+
+```bash
+npm install fpdf-wasm
+# or: bun add fpdf-wasm / pnpm add fpdf-wasm
+```
+
+## Entrypoints (ESM only)
+
+| Import specifier | Runtime | Main exports |
+| --- | --- | --- |
+| `"fpdf-wasm"` | Browser, Node.js, Bun, Next.js Server Components | `initFpdf`, `FpdfModule`, `FpdfDocument`, `FpdfError`, `ErrorCode`, `FallbackFontSlot` |
+| `"fpdf-wasm/worker"` | Browser (off-main-thread Web Worker) | `createFpdfWorker`, `FpdfWorkerClient`, `FpdfWorkerDocument` |
+| `"fpdf-wasm/react"` | React 18/19, Next.js App Router (`"use client"`) | `PdfViewer`, `PdfPage`, `PdfThumbnail`, `useFpdfDocument` |
+| `"fpdf-wasm/fpdf_wasm.wasm"` | Raw WASM asset URL/path | Binary `.wasm` module |
+
+Conditional package `exports` automatically select the browser entrypoint (`./index.js`, zero `node:*` imports) in browsers/bundlers and the Node entrypoint (`./node.js`) on servers.
+
+## Critical Rules & Pitfalls (Read Before Writing Code)
+
+1. **Next.js App Router & Turbopack: DO NOT add `serverExternalPackages: ["fpdf-wasm"]`.**
+   - Adding `"fpdf-wasm"` to `serverExternalPackages` also externalizes `"fpdf-wasm/react"`, breaking Next.js `"use client"` boundary handling (`Cannot read properties of null (reading 'useRef')`).
+   - Keep `next.config.*` untouched. Both server-side `initFpdf()` and client-side `fpdf-wasm/react` work out of the box with zero Next.js config changes.
+2. **Page indexing: 0-based low-level vs 1-based `<PdfViewer>` UI props.**
+   - **0-based** (`0 .. pageCount - 1`): `doc.pageSize(page)`, `doc.renderPage(page)`, `doc.renderTile(page, ...)`, `doc.renderPreview(page)`, `doc.renderToCanvas(canvas, page)`, `doc.renderPagePng(page)`, `doc.pageText(page)`, `doc.pageTextLayout(page)`, `SearchOptions.startPage` / `endPage`, `SearchMatch.page`, `<PdfPage page={0} />`, `<PdfThumbnail page={0} />`.
+   - **1-based** (`1 .. pageCount`): `<PdfViewer initialPage={1} onPageChange={(page1Based) => ...} />` and `viewerRef.current.scrollToPage(page1Based)`.
+3. **Styling `<PdfViewer>`, `<PdfPage>`, `<PdfThumbnail>`: use `className` props, NOT `style`.**
+   - Public `style` / `pageStyle` props do not exist. Style with Tailwind or CSS classes via `className`, `pageClassName`, `canvasClassName`, and `highlightClassName`.
+   - Always give `<PdfViewer>` a bounded height (e.g. `className="h-screen bg-slate-100"` or `className="flex-1 min-h-0 overflow-auto"`) so virtualization only renders visible pages.
+4. **Always close documents and manual workers.**
+   - WASM linear memory is not garbage-collected. Call `doc.close()` (sync on `FpdfDocument`, async on `FpdfWorkerDocument`) when done.
+   - `useFpdfDocument` and `<PdfViewer>` automatically close documents and manage a shared warm Web Worker pool (and terminate dedicated workers created for binary `wasmSource`).
+   - If you call `createFpdfWorker()` directly, call `worker.terminate()` when tearing down.
+5. **Scale & HiDPI (`devicePixelRatio`).**
+   - `scale = 1.0` equals 72 DPI (1 PDF point = 1 px).
+   - `<PdfPage>` and `<PdfViewer>` automatically scale the backing canvas by `Math.min(window.devicePixelRatio || 1, maxDevicePixelRatio)` (default `maxDevicePixelRatio = 2`) while keeping CSS display size at `pageWidth * scale`.
+   - Low-level `doc.renderPage(page, scale)` and `doc.renderToCanvas(canvas, page, scale)` render at the exact `scale` passed; multiply by `window.devicePixelRatio` yourself if needed.
+6. **Zero-copy bitmaps (`copy: false`).**
+   - `doc.renderPage(page, scale, { copy: false })` returns a view directly into WASM memory that is invalidated by the next WASM call. Keep default `{ copy: true }` unless you immediately consume pixels before any other call.
+7. **Non-embedded fonts (Standard 14 Helvetica/Times/Courier).**
+   - `fpdf-wasm` bundles SIL OFL `LiberationSans-Regular.ttf` by default so non-embedded Helvetica/Arial PDFs render out of the box.
+   - Register additional TrueType (`glyf` outline `.ttf`, not CFF `.otf`) fallback fonts via `fpdf.registerFallbackFont(slot, ttfBytes)` or `fallbackFonts={{ "sans-bold": bytes, serif: bytes, mono: bytes }}`.
+   - Valid slots: `"sans"`, `"sans-bold"`, `"sans-italic"`, `"sans-bold-italic"`, `"serif"`, `"serif-bold"`, `"serif-italic"`, `"serif-bold-italic"`, `"mono"`, `"mono-bold"`, `"mono-italic"`, `"mono-bold-italic"`, `"symbol"`, `"dingbats"`.
+8. **Encrypted PDFs & error handling.**
+   - Pass `{ password }` to `open()`, `useFpdfDocument()`, or `<PdfViewer>`.
+   - Inspect `err instanceof FpdfError` and compare `err.code` against `ErrorCode.PASSWORD_REQUIRED` (`1`), `ErrorCode.WRONG_PASSWORD` (`2`), `ErrorCode.UNSUPPORTED_ENCRYPTION` (`3`), `ErrorCode.OTHER` (`4`).
+9. **Coordinates for text & search highlights.**
+   - `TextLine.rect` and `SearchMatch.rects` entries are `[x0, y0, x1, y1]` in top-down PDF points (`0..pageWidth`, `0..pageHeight`). Multiply by `scale` to map to CSS pixels, or pass `SearchMatch[]` directly to `<PdfViewer highlights={hits} />`.
+
+## Canonical Recipes
+
+### 1. Next.js App Router (Zero-CLS SSR + Tailwind `<PdfViewer>`)
+
+```tsx
+// app/documents/[id]/page.tsx (Server Component, empty next.config.mjs)
+import { readFile } from "node:fs/promises";
+import { initFpdf } from "fpdf-wasm";
+import { PdfViewer } from "fpdf-wasm/react";
+
+export default async function DocumentPage() {
+  const fpdf = await initFpdf();
+  const doc = fpdf.open(await readFile("public/sample.pdf"));
+  const initialPageSizes = doc.pageSizes();
+  doc.close();
+
+  return (
+    <PdfViewer
+      src="/sample.pdf"
+      initialPageSizes={initialPageSizes}
+      fitWidth
+      className="h-screen bg-slate-200"
+      pageClassName="bg-white shadow-md"
+      highlightClassName="bg-yellow-300/45 border border-yellow-600/75 rounded-xs"
+    />
+  );
+}
+```
+
+### 2. Interactive React Viewer (Search, Highlights, Zoom, Page Jump)
+
+```tsx
+"use client";
+
+import { useRef, useState } from "react";
+import { PdfViewer, type PdfViewerHandle, type SearchMatch } from "fpdf-wasm/react";
+
+export function InteractivePdf({ src }: { src: string }) {
+  const viewerRef = useRef<PdfViewerHandle>(null);
+  const [page, setPage] = useState(1);
+  const [pageCount, setPageCount] = useState(0);
+  const [scale, setScale] = useState(1.25);
+  const [fitWidth, setFitWidth] = useState(true);
+  const [query, setQuery] = useState("");
+  const [hits, setHits] = useState<SearchMatch[]>([]);
+
+  async function runSearch(e: React.FormEvent) {
+    e.preventDefault();
+    const results = query.trim() ? await viewerRef.current?.search(query.trim()) : [];
+    setHits(results ?? []);
+    if (results && results.length > 0) {
+      // SearchMatch.page is 0-based; scrollToPage is 1-based.
+      viewerRef.current?.scrollToPage(results[0].page + 1);
+    }
+  }
+
+  return (
+    <div className="flex h-screen flex-col">
+      <form onSubmit={runSearch} className="flex items-center gap-2 border-b p-2">
+        <button type="button" onClick={() => { setFitWidth(false); setScale((s) => Math.max(0.5, s - 0.25)); }}>
+          -
+        </button>
+        <span>{Math.round(scale * 100)}%</span>
+        <button type="button" onClick={() => { setFitWidth(false); setScale((s) => Math.min(3, s + 0.25)); }}>
+          +
+        </button>
+        <button type="button" onClick={() => setFitWidth((v) => !v)}>
+          {fitWidth ? "Fixed zoom" : "Fit width"}
+        </button>
+        <span className="ml-2 text-sm">
+          Page {page} / {pageCount}
+        </span>
+        <input
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Search PDF..."
+          className="ml-auto rounded border px-2 py-1 text-sm"
+        />
+        <button type="submit" className="rounded bg-slate-900 px-3 py-1 text-sm text-white">
+          Find ({hits.length})
+        </button>
+      </form>
+
+      <PdfViewer
+        ref={viewerRef}
+        src={src}
+        fitWidth={fitWidth}
+        scale={scale}
+        highlights={hits}
+        onDocumentLoad={({ pageCount: count }) => setPageCount(count)}
+        onPageChange={setPage}
+        className="min-h-0 flex-1 bg-slate-100"
+        pageClassName="bg-white shadow"
+      />
+    </div>
+  );
+}
+```
+
+### 3. Custom React UI (`useFpdfDocument` + Thumbnails + Encrypted PDF)
+
+```tsx
+"use client";
+
+import { useState } from "react";
+import { ErrorCode, FpdfError } from "fpdf-wasm";
+import { PdfPage, PdfThumbnail, useFpdfDocument } from "fpdf-wasm/react";
+
+export function CustomPdfReader({ src }: { src: string | Uint8Array }) {
+  const [password, setPassword] = useState<string | undefined>(undefined);
+  const [activePage, setActivePage] = useState(0);
+  const { doc, pageCount, loading, error } = useFpdfDocument(src, { password });
+
+  if (error instanceof FpdfError && (error.code === ErrorCode.PASSWORD_REQUIRED || error.code === ErrorCode.WRONG_PASSWORD)) {
+    return (
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          setPassword(String(new FormData(e.currentTarget).get("pw") ?? ""));
+        }}
+      >
+        <input name="pw" type="password" placeholder="PDF password" />
+        <button type="submit">Unlock</button>
+      </form>
+    );
+  }
+  if (loading) return <p>Loading PDF...</p>;
+  if (error) return <p>Failed to load PDF: {error.message}</p>;
+
+  return (
+    <div className="flex h-screen">
+      <aside className="w-44 space-y-2 overflow-y-auto border-r p-2">
+        {Array.from({ length: pageCount }, (_, i) => (
+          <PdfThumbnail
+            key={i}
+            doc={doc}
+            page={i}
+            maxDim={160}
+            onClick={() => setActivePage(i)}
+            className={i === activePage ? "ring-2 ring-blue-500" : "opacity-80 hover:opacity-100"}
+          />
+        ))}
+      </aside>
+      <main className="flex-1 overflow-auto bg-slate-100 p-4">
+        <PdfPage doc={doc} page={activePage} scale={1.5} className="mx-auto bg-white shadow" />
+      </main>
+    </div>
+  );
+}
+```
+
+### 4. Browser Web Worker (Framework-Agnostic)
+
+```ts
+import { createFpdfWorker } from "fpdf-wasm/worker";
+
+const worker = await createFpdfWorker();
+try {
+  const pdfBytes = new Uint8Array(await fetch("/doc.pdf").then((r) => r.arrayBuffer()));
+  // transfer: true moves pdfBytes.buffer zero-copy into the worker
+  const doc = await worker.open(pdfBytes, { transfer: true });
+  try {
+    console.log(doc.pageCount, doc.sizes, doc.info);
+    await doc.renderToCanvas(canvasEl, 0, Math.min(window.devicePixelRatio || 1, 2) * 1.25);
+    const thumb = await doc.renderPreview(0, 240); // { width, height, rgba }
+    const hits = await doc.search("invoice", { caseSensitive: false, maxMatches: 100 });
+    console.log(thumb.width, hits.length);
+  } finally {
+    await doc.close();
+  }
+} finally {
+  worker.terminate();
+}
+```
+
+### 5. Node.js / Bun / Server Route (PNG Rendering, Text Extraction, Search)
+
+```ts
+import { readFile, writeFile } from "node:fs/promises";
+import { initFpdf } from "fpdf-wasm";
+
+const fpdf = await initFpdf();
+const doc = fpdf.open(await readFile("report.pdf"));
+try {
+  const info = doc.info();
+  const sizes = doc.pageSizes();
+  const text = doc.pageText(0);
+  const layout = doc.pageTextLayout(0); // { lines: [{ text, rect, fontSize, origin, dir }] }
+  const hits = doc.search("total");
+  const pngBytes = doc.renderPagePng(0, 2.0); // Uint8Array PNG
+  await writeFile("page-1.png", pngBytes);
+  console.log({ pages: info.pageCount, p0: sizes[0], chars: text.length, lines: layout.lines.length, hits: hits.length });
+} finally {
+  doc.close();
+}
+```
+
+## Compact API Reference
+
+### `"fpdf-wasm"`
+- `initFpdf(source?: string | URL | Response | ArrayBuffer | ArrayBufferView | WebAssembly.Module): Promise<FpdfModule>`
+- `FpdfModule`:
+  - `open(pdfBytes: Uint8Array | ArrayBuffer, options?: { password?: string }): FpdfDocument`
+  - `registerFallbackFont(slot: FallbackFontSlotName | number, fontBytes: Uint8Array | ArrayBuffer): void`
+  - `releaseResultBuffer(): void`
+- `FpdfDocument`:
+  - `pageCount: number`, `closed: boolean`
+  - `info(): DocumentInfo` (`pageCount`, `version`, `encrypted`, `rebuilt`, `fileSize`, `title`, `author`, `subject`, `creator`, `producer`)
+  - `pageSizes(): PageSize[]` (`{ width, height }` in PDF points), `pageSize(page: number): PageSize`
+  - `renderPage(page: number, scale = 1.0, options?: { copy?: boolean }): { width, height, rgba: Uint8ClampedArray }`
+  - `renderTile(page: number, scale: number, x0: number, y0: number, x1: number, y1: number, options?: { copy?: boolean }): RenderedBitmap`
+  - `renderPreview(page: number, maxDim = 320, options?: { copy?: boolean }): RenderedBitmap`
+  - `renderToCanvas(canvas: HTMLCanvasElement | OffscreenCanvas, page: number, scale = 1.0): PageSize`
+  - `renderPagePng(page: number, scale = 1.0): Uint8Array`
+  - `pageText(page: number): string`
+  - `pageTextLayout(page: number): { lines: Array<{ text, rect: [number, number, number, number], fontSize, origin: [number, number], dir: [number, number] }> }`
+  - `search(query: string, options?: { startPage?: number, endPage?: number, caseSensitive?: boolean, maxMatches?: number }): SearchMatch[]`
+  - `setCacheLimits(limits?: { maxPages?: number, budgetMb?: number }): void`, `trimCaches(): void`, `close(): void`
+
+### `"fpdf-wasm/worker"`
+- `createFpdfWorker(options?: { workerUrl?: string | URL, wasmSource?: string | URL | ArrayBuffer | WebAssembly.Module }): Promise<FpdfWorkerClient>`
+- `FpdfWorkerClient`: `open(bytes, { password?, transfer? }): Promise<FpdfWorkerDocument>`, `registerFallbackFont(slot, bytes): Promise<boolean>`, `terminate(): void`
+- `FpdfWorkerDocument`: `pageCount`, `sizes`, `info`, `pageSize(page)`, plus async Promise equivalents of all `FpdfDocument` methods (`renderPage`, `renderTile`, `renderPreview`, `renderToCanvas`, `renderPagePng`, `pageText`, `pageTextLayout`, `search`, `setCacheLimits`, `trimCaches`, `close`).
+
+### `"fpdf-wasm/react"` (`"use client"`)
+- `useFpdfDocument(source: string | URL | Uint8Array | ArrayBuffer | null | undefined, options?: { password?, useWorker?, workerUrl?, wasmSource?, fallbackFonts? })`:
+  - returns `{ doc, pageCount, sizes, info, loading, error, openMs, mode: "worker" | "direct" | null, reload }`
+- `<PdfPage doc page scale? maxDevicePixelRatio? highlights? className? canvasClassName? highlightClassName? onRendered? />`
+- `<PdfThumbnail doc page maxDim? className? canvasClassName? onClick? />`
+- `<PdfViewer ref? src scale? fitWidth? padding? pageGap? overscanPx? maxDevicePixelRatio? initialPageSizes? initialPage? highlights? className? pageClassName? canvasClassName? highlightClassName? onDocumentLoad? onPageChange? onError? ...useFpdfDocumentOptions />`
+  - `PdfViewerHandle`: `{ scrollToPage(page1Based: number): void, search(query: string, options?: SearchOptions): Promise<SearchMatch[]>, doc: AsyncFpdfDocument | null }`

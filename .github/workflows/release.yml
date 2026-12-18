@@ -221,6 +221,9 @@ jobs:
     name: Build Headless WASM (npm package)
     needs: resolve-version
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -233,8 +236,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
-          registry-url: "https://registry.npmjs.org"
+          node-version: "24"
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -261,22 +263,20 @@ jobs:
           TGZ=$(cd wasm/dist && npm pack --silent)
           mv "wasm/dist/${TGZ}" "dist/fpdf-wasm-${TAG}.tgz"
 
-      - name: Publish to npm (when NPM_TOKEN secret is set)
+      - name: Stage publish to npm (OIDC Trusted Publishing)
         if: ${{ needs.resolve-version.outputs.draft == 'false' }}
         working-directory: wasm/dist
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           PRERELEASE: ${{ needs.resolve-version.outputs.prerelease }}
           VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
-          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
-            if [ "${PRERELEASE}" = "true" ] || [[ "${VERSION}" == *-* ]]; then
-              npm publish --access public --tag next
-            else
-              npm publish --access public
-            fi
+          set -euo pipefail
+          npm install -g npm@latest
+          npm --version
+          if [ "${PRERELEASE}" = "true" ] || [[ "${VERSION}" == *-* ]]; then
+            npm stage publish --provenance --tag next
           else
-            echo "NPM_TOKEN not set; skipping npm publish."
+            npm stage publish --provenance
           fi
 
       - name: Upload WASM npm tarball
