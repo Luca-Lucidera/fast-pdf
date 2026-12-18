@@ -263,7 +263,7 @@ jobs:
           TGZ=$(cd wasm/dist && npm pack --silent)
           mv "wasm/dist/${TGZ}" "dist/fpdf-wasm-${TAG}.tgz"
 
-      - name: Stage publish to npm (OIDC Trusted Publishing)
+      - name: Publish to npm (OIDC Trusted Publishing)
         if: ${{ needs.resolve-version.outputs.draft == 'false' }}
         working-directory: wasm/dist
         env:
@@ -274,9 +274,9 @@ jobs:
           npm install -g npm@latest
           npm --version
           if [ "${PRERELEASE}" = "true" ] || [[ "${VERSION}" == *-* ]]; then
-            npm stage publish --provenance --tag next
+            npm publish --provenance --access public --tag next
           else
-            npm stage publish --provenance
+            npm publish --provenance --access public
           fi
 
       - name: Upload WASM npm tarball

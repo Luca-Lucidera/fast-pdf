@@ -1,6 +1,7 @@
 {
   "name": "fpdf-wasm",
   "version": "0.1.0",
+  "license": "MIT",
   "description": "Headless WebAssembly build of the pure-Rust fpdf PDF engine",
   "type": "module",
   "main": "./node.js",
@@ -38,6 +39,7 @@
     "fpdf_wasm.wasm",
     "README.md",
     "llms.txt",
+    "LICENSE",
     "LICENSE_LIBERATION"
   ],
   "peerDependencies": {
