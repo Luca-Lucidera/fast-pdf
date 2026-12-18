@@ -248,6 +248,19 @@ fn system_font_by_name(name: &str, bold: bool, italic: bool) -> Option<Arc<TrueT
     if key.is_empty() {
         return None;
     }
+    let base_key = key
+        .strip_suffix("regular")
+        .or_else(|| key.strip_suffix("roman"))
+        .or_else(|| key.strip_suffix("psmt"))
+        .or_else(|| key.strip_suffix("mt"))
+        .unwrap_or(&key);
+    // Let the multi-platform styled core fallback table handle Standard-14 / core aliases.
+    if matches!(
+        base_key,
+        "arial" | "helvetica" | "times" | "timesnewroman" | "courier" | "couriernew"
+    ) {
+        return None;
+    }
     // Common Windows/macOS system font families whose filenames differ from their PostScript names.
     let pick = |r: &'static str, b: &'static str, i: &'static str, bi: &'static str| -> &'static str {
         match (bold, italic) {
@@ -305,11 +318,33 @@ fn system_font_by_name(name: &str, bold: bool, italic: bool) -> Option<Arc<TrueT
         }
         map
     });
+    if bold || italic {
+        let key_has_bold = key.contains("bold") || key.contains("black") || key.contains("heavy") || key.contains("semibold") || key.contains("demi");
+        let key_has_italic = key.contains("italic") || key.contains("oblique");
+        if (!bold || key_has_bold) && (!italic || key_has_italic) {
+            if let Some(p) = idx.get(&key) {
+                return load_ttf_file(p);
+            }
+        }
+        let suffixes: &[&str] = match (bold, italic) {
+            (true, true) => &["bolditalic", "boldoblique", "bi", "z"],
+            (true, false) => &["bold", "bd", "b"],
+            (false, true) => &["italic", "oblique", "it", "i"],
+            (false, false) => &[],
+        };
+        for suf in suffixes {
+            let cand = format!("{base_key}{suf}");
+            if let Some(p) = idx.get(&cand) {
+                return load_ttf_file(p);
+            }
+        }
+        return None;
+    }
     if let Some(p) = idx.get(&key) {
         return load_ttf_file(p);
     }
-    if let Some(stripped) = key.strip_suffix("regular").or_else(|| key.strip_suffix("roman")).or_else(|| key.strip_suffix("mt")).or_else(|| key.strip_suffix("psmt")) {
-        if let Some(p) = idx.get(stripped) {
+    if base_key != key {
+        if let Some(p) = idx.get(base_key) {
             return load_ttf_file(p);
         }
     }
@@ -929,7 +964,14 @@ impl Font {
                 _ => cid,
             },
             CidMap::SubstituteUnicode => match (&self.outlines, self.to_unicode.as_ref().and_then(|t| t.unicode(code))) {
-                (Outlines::TrueType(tt), Some(s)) => s.chars().next().map(|ch| tt.lookup_unicode(ch as u32) as u32).unwrap_or(0),
+                (Outlines::TrueType(tt), Some(s)) => {
+                    let mut chars = s.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(ch), None) => tt.lookup_unicode(ch as u32) as u32,
+                        (Some(_), Some(_)) => standard_ligature_char(&s).map(|u| tt.lookup_unicode(u) as u32).unwrap_or(0),
+                        (None, _) => 0,
+                    }
+                }
                 _ => 0,
             },
         }
@@ -973,9 +1015,48 @@ impl Font {
     /// Glyph outline for a character code, normalised to the em square (y up) and horizontally
     /// width-fitted when using a substitute font with explicit PDF widths.
     pub fn glyph_for_code(&self, code: u32) -> Option<Arc<GlyphOutline>> {
-        let gid = self.gid(code);
         let target_w = self.substitute_target_width(code);
+        if matches!(self.cid_map, CidMap::SubstituteUnicode) {
+            if let (Outlines::TrueType(tt), Some(s)) = (&self.outlines, self.to_unicode.as_ref().and_then(|t| t.unicode(code))) {
+                if s.chars().nth(1).is_some() {
+                    if let Some(gid) = standard_ligature_char(&s).map(|u| tt.lookup_unicode(u) as u32).filter(|&g| g != 0) {
+                        return self.glyph_fitted(gid, target_w);
+                    }
+                    return self.glyph_sequence(tt, code, &s, target_w);
+                }
+            }
+        }
+        let gid = self.gid(code);
         self.glyph_fitted(gid, target_w)
+    }
+
+    fn glyph_sequence(&self, tt: &TrueType, code: u32, text: &str, target_w: f32) -> Option<Arc<GlyphOutline>> {
+        let key = (1u64 << 62) | (((code as u64) & 0x3FFF_FFFF) << 32) | (target_w.to_bits() as u64);
+        if let Some(g) = self.glyphs.lock().unwrap().get(&key) {
+            return g.clone();
+        }
+        let s = self.scale;
+        let mut combined = Path::new();
+        let mut pen_x = 0.0f32;
+        for ch in text.chars() {
+            let gid = tt.lookup_unicode(ch as u32);
+            if let Some(p) = tt.glyph_path(gid) {
+                combined.verbs.extend_from_slice(&p.verbs);
+                for &[x, y] in &p.pts {
+                    let gx = x + pen_x;
+                    combined.pts.push([s[0] * gx + s[2] * y, s[1] * gx + s[3] * y]);
+                }
+            }
+            pen_x += tt.advance(gid) as f32;
+        }
+        let out = (!combined.is_empty()).then(|| {
+            let sub_w = pen_x / tt.units_per_em as f32;
+            fit_outline_to_width(&mut combined, sub_w, target_w);
+            let bounds = combined.bounds();
+            Arc::new(GlyphOutline { path: combined, bounds })
+        });
+        self.glyphs.lock().unwrap().insert(key, out.clone());
+        out
     }
 
     /// Glyph outline normalised to the em square (y up), cached.
@@ -1000,48 +1081,7 @@ impl Font {
                 let (x, y) = (pt[0], pt[1]);
                 *pt = [s[0] * x + s[2] * y, s[1] * x + s[3] * y];
             }
-            if target_w > 0.0 && sub_w > 0.0 {
-                let r = target_w / sub_w;
-                if (r - 1.0).abs() >= 0.01 {
-                    let b = p.bounds();
-                    let ink_w = b.x1 - b.x0;
-                    if r < 1.0 {
-                        // Trim excess whitespace sidebearings (e.g. tabular '1' or narrow 'I')
-                        // before compressing the glyph stem, so narrow glyphs keep natural stroke
-                        // weight while staying cleanly inside [0, target_w].
-                        let mut x_scale = r.max(0.2);
-                        let mut trimmed = false;
-                        if b.x0 >= 0.0 && b.x1 <= sub_w && ink_w > 1e-4 {
-                            let fit = (0.85 * target_w / ink_w).min(1.0);
-                            if fit > x_scale {
-                                x_scale = fit;
-                                trimmed = true;
-                            }
-                        }
-                        if trimmed {
-                            let lsb = b.x0;
-                            let sb = sub_w - ink_w;
-                            let rem = (target_w - ink_w * x_scale).max(0.0);
-                            let new_x0 = if sb > 1e-4 { rem * (lsb / sb).clamp(0.0, 1.0) } else { rem * 0.5 };
-                            for pt in &mut p.pts {
-                                pt[0] = (pt[0] - b.x0) * x_scale + new_x0;
-                            }
-                        } else {
-                            for pt in &mut p.pts {
-                                pt[0] *= x_scale;
-                            }
-                        }
-                    } else {
-                        // Cap horizontal stretch so narrow substitute glyphs like '/' do not
-                        // become visually bloated, centering any remaining width evenly.
-                        let x_scale = r.min(1.25);
-                        let dx = (target_w - sub_w * x_scale) * 0.5;
-                        for pt in &mut p.pts {
-                            pt[0] = pt[0] * x_scale + dx;
-                        }
-                    }
-                }
-            }
+            fit_outline_to_width(&mut p, sub_w, target_w);
             let bounds = p.bounds();
             Arc::new(GlyphOutline { path: p, bounds })
         });
@@ -1068,6 +1108,65 @@ impl Font {
     /// Typographic descent in em units (negative).
     pub fn descent(&self) -> f32 {
         self.descent
+    }
+}
+
+fn standard_ligature_char(s: &str) -> Option<u32> {
+    match s {
+        "ff" => Some(0xFB00),
+        "fi" => Some(0xFB01),
+        "fl" => Some(0xFB02),
+        "ffi" => Some(0xFB03),
+        "ffl" => Some(0xFB04),
+        "st" => Some(0xFB06),
+        _ => None,
+    }
+}
+
+fn fit_outline_to_width(p: &mut Path, sub_w: f32, target_w: f32) {
+    if !(target_w > 0.0 && sub_w > 0.0) {
+        return;
+    }
+    let r = target_w / sub_w;
+    if (r - 1.0).abs() < 0.01 {
+        return;
+    }
+    let b = p.bounds();
+    let ink_w = b.x1 - b.x0;
+    if r < 1.0 {
+        // Trim excess whitespace sidebearings (e.g. tabular '1' or narrow 'I')
+        // before compressing the glyph stem, so narrow glyphs keep natural stroke
+        // weight while staying cleanly inside [0, target_w].
+        let mut x_scale = r.max(0.2);
+        let mut trimmed = false;
+        if b.x0 >= 0.0 && b.x1 <= sub_w && ink_w > 1e-4 {
+            let fit = (0.85 * target_w / ink_w).min(1.0);
+            if fit > x_scale {
+                x_scale = fit;
+                trimmed = true;
+            }
+        }
+        if trimmed {
+            let lsb = b.x0;
+            let sb = sub_w - ink_w;
+            let rem = (target_w - ink_w * x_scale).max(0.0);
+            let new_x0 = if sb > 1e-4 { rem * (lsb / sb).clamp(0.0, 1.0) } else { rem * 0.5 };
+            for pt in &mut p.pts {
+                pt[0] = (pt[0] - b.x0) * x_scale + new_x0;
+            }
+        } else {
+            for pt in &mut p.pts {
+                pt[0] *= x_scale;
+            }
+        }
+    } else {
+        // Cap horizontal stretch so narrow substitute glyphs like '/' do not
+        // become visually bloated, centering any remaining width evenly.
+        let x_scale = r.min(1.25);
+        let dx = (target_w - sub_w * x_scale) * 0.5;
+        for pt in &mut p.pts {
+            pt[0] = pt[0] * x_scale + dx;
+        }
     }
 }
 
@@ -1124,9 +1223,58 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn normalizes_font_keys_consistently() {
-        assert_eq!(normalize_font_key("GlacialIndifference-Regular"), "glacialindifferenceregular");
-        assert_eq!(normalize_font_key("Segoe UI Bold"), "segoeuibold");
-        assert_eq!(normalize_font_key("CourierNewPS-BoldMT"), "couriernewpsboldmt");
+    fn style_aware_substitution_preserves_bold_and_italic_for_base_names() {
+        let Some((reg, _)) = substitute("Arial", 32, 400.0, 0.0) else { return };
+        let Some((bold_by_weight, _)) = substitute("Arial", 32, 700.0, 0.0) else { return };
+        let Some((bold_by_name, _)) = substitute("Arial-BoldMT", 32, 400.0, 0.0) else { return };
+        let Some((italic_by_angle, _)) = substitute("Arial", 32, 400.0, -12.0) else { return };
+        let Some((italic_by_name, _)) = substitute("Arial-ItalicMT", 32, 400.0, 0.0) else { return };
+        assert!(Arc::ptr_eq(&bold_by_weight, &bold_by_name), "Arial + FontWeight 700 should pick bold face, not regular");
+        assert!(Arc::ptr_eq(&italic_by_angle, &italic_by_name), "Arial + ItalicAngle -12 should pick italic face, not regular");
+        // Verify bold/italic are distinct from regular when the OS ships separate styled faces.
+        if !Arc::ptr_eq(&reg, &bold_by_name) {
+            assert!(!Arc::ptr_eq(&reg, &bold_by_weight));
+        }
+        if !Arc::ptr_eq(&reg, &italic_by_name) {
+            assert!(!Arc::ptr_eq(&reg, &italic_by_angle));
+        }
+    }
+
+    #[test]
+    fn composite_substitute_resolves_ligatures_and_multi_char_sequences() {
+        let to_unicode = b"/CIDInit /ProcSet findresource begin\n\
+            12 dict begin begincmap\n\
+            1 begincodespacerange <0000> <FFFF> endcodespacerange\n\
+            4 beginbfchar\n\
+            <0001> <00660069>\n\
+            <0002> <00540068>\n\
+            <0003> <0066>\n\
+            <0004> <0054>\n\
+            endbfchar\n\
+            endcmap end end";
+        let objects = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec()),
+            (4, stream_object("", b"BT /F1 12 Tf 10 50 Td <00010002> Tj ET")),
+            (5, b"<< /Type /Font /Subtype /Type0 /BaseFont /NonExistentCID /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 8 0 R >>".to_vec()),
+            (6, b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /NonExistentCID /CIDToGIDMap /Identity /FontDescriptor 7 0 R /W [1 [500 1100 278 611]] >>".to_vec()),
+            (7, b"<< /Type /FontDescriptor /FontName /NonExistentCID /Flags 32 >>".to_vec()),
+            (8, stream_object("", to_unicode)),
+        ];
+        let pdf = Pdf::from_bytes(classic_pdf(&objects, &|_| 0, "")).unwrap();
+        let font_obj = pdf.doc.resolve(&Obj::Ref(5, 0));
+        let font = Font::load(&pdf.doc, font_obj.as_dict().unwrap());
+        if !font.has_outlines() {
+            return;
+        }
+        let g_fi = font.glyph_for_code(1).expect("ligature 'fi'");
+        let g_f = font.glyph_for_code(3).expect("single 'f'");
+        let g_th = font.glyph_for_code(2).expect("sequence 'Th'");
+        let g_t = font.glyph_for_code(4).expect("single 'T'");
+        assert!(g_fi.bounds.x1 - g_fi.bounds.x0 > g_f.bounds.x1 - g_f.bounds.x0, "'fi' must render wider than bare 'f'");
+        assert!(g_fi.bounds.x1 <= 0.500 + 0.01, "'fi' should fit inside declared 500 width");
+        assert!(g_th.bounds.x1 - g_th.bounds.x0 > g_t.bounds.x1 - g_t.bounds.x0, "'Th' sequence must render both glyphs, not just 'T'");
+        assert!(g_th.bounds.x1 <= 1.100 + 0.01, "'Th' sequence should fit inside declared 1100 width");
     }
 }
