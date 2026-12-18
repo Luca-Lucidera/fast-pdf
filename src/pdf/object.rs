@@ -131,7 +131,7 @@ pub fn is_delim(b: u8) -> bool {
     matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
 }
 #[inline]
-fn is_regular(b: u8) -> bool {
+pub fn is_regular(b: u8) -> bool {
     !is_white(b) && !is_delim(b)
 }
 fn hex_val(b: u8) -> Option<u8> {
@@ -420,6 +420,35 @@ impl<'a> Lexer<'a> {
     pub fn parse_object(&mut self, allow_refs: bool) -> Option<Obj> {
         let tok = self.next();
         self.parse_from(tok, allow_refs, 0)
+    }
+
+    /// Parses a dictionary that must begin with `<<` and terminate with a matching `>>`.
+    /// Returns `None` if EOF or an unexpected delimiter is reached before the closing `>>`.
+    pub fn parse_closed_dict(&mut self, allow_refs: bool) -> Option<Dict> {
+        if self.next() != Token::DictStart {
+            return None;
+        }
+        let mut d = Dict::default();
+        loop {
+            match self.next() {
+                Token::DictEnd => return Some(d),
+                Token::Eof => return None,
+                Token::Name(k) => {
+                    let vt = self.next();
+                    match vt {
+                        Token::DictEnd => return Some(d),
+                        Token::Eof => return None,
+                        _ => {
+                            if let Some(v) = self.parse_from(vt, allow_refs, 1) {
+                                d.0.push((Arc::from(k), v));
+                            }
+                        }
+                    }
+                }
+                Token::Keyword(ref k) if k == b"endobj" || k == b"stream" => return None,
+                _ => {}
+            }
+        }
     }
 
     pub fn parse_from(&mut self, tok: Token, allow_refs: bool, depth: u32) -> Option<Obj> {

@@ -9,6 +9,7 @@ export const ErrorCode = Object.freeze({
   WRONG_PASSWORD: 2,
   UNSUPPORTED_ENCRYPTION: 3,
   OTHER: 4,
+  INVALID_FORMAT: 5,
 });
 
 const ERROR_NAMES = [
@@ -17,6 +18,7 @@ const ERROR_NAMES = [
   "WRONG_PASSWORD",
   "UNSUPPORTED_ENCRYPTION",
   "OTHER",
+  "INVALID_FORMAT",
 ];
 
 export const FallbackFontSlot = Object.freeze({
