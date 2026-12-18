@@ -39,7 +39,7 @@ jobs:
             os: ubuntu-latest
             rustflags: "-D warnings -C link-arg=-fuse-ld=lld"
           - name: macOS arm64
-            os: macos-14
+            os: macos-15
             rustflags: "-D warnings"
 
     env:

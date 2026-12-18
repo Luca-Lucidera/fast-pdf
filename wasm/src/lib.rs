@@ -949,8 +949,11 @@ mod tests {
         ptr
     }
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn open_render_text_search_and_tiles() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let bytes = sample_pdf(3);
         unsafe {
             let ptr = alloc_copy(&bytes);
@@ -1001,6 +1004,7 @@ mod tests {
 
     #[test]
     fn encrypted_pdf_error_codes_and_unlock() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let plain = Pdf::from_bytes(sample_pdf(1)).unwrap();
         let mut seed = 0x1234_5678_u64;
         let opts = EncryptOptions {
@@ -1042,6 +1046,7 @@ mod tests {
 
     #[test]
     fn extract_pages_via_wasm_abi() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let bytes = sample_pdf(3);
         unsafe {
             let ptr = alloc_copy(&bytes);
